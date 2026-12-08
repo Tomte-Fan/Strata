@@ -1,0 +1,35 @@
+// gr_dequant_q8_0.comp - fused_gr.cu's gr_dequant_q8_0_kernel, behind fused_gr_dequant_q8_0: Q8_0 blocks (d half,
+// 32 int8, 34 B) to bf16, y = bf16_from_f32(d * q), one rounding each (the prompt path's Q8_0 dense matrices,
+// Unsloth's UD packs).  One thread writes one word (two bf16 of the same block: 32 is even), so no two threads
+// share a word; the rounding is bf16_bulk.comp's (ggml's rounding add, a NaN quieted).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    uint64_t n_words;   // n_blocks * 16
+    uint64_t src, dst;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+uint b8(uint64_t base, uint64_t off) { return (U32(base + (off & ~uint64_t(3))).u[0] >> (8u * uint(off & 3))) & 0xFFu; }
+
+uint bf16_bits(float v) {
+    const uint i = floatBitsToUint(v);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (i >> 16u) | 64u;
+    return ((i + ((i >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u) >> 16u;
+}
+
+void main() {
+    const uint64_t w = uint64_t(gl_GlobalInvocationID.x) + uint64_t(gl_GlobalInvocationID.y) * uint64_t(65535 * 256);
+    if (w >= pc.n_words) return;
+    const uint64_t b = w / 16, lane = (w % 16) * 2;
+    const uint64_t p = b * 34;
+    const float d = unpackHalf2x16(b8(pc.src, p) | (b8(pc.src, p + 1) << 8u)).x;
+    const int q0 = int(b8(pc.src, p + 2 + lane) << 24u) >> 24;
+    const int q1 = int(b8(pc.src, p + 3 + lane) << 24u) >> 24;
+    U32(pc.dst).u[uint(w)] = bf16_bits(d * float(q0)) | (bf16_bits(d * float(q1)) << 16u);
+}

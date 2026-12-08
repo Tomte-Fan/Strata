@@ -1,0 +1,94 @@
+// fused_gdn_step_norm.comp - fused_gdn_step_norm of kernels/cuda/fused_gdn.cu: the GDN state
+// recurrence and the output RMS norm in one kernel.
+//
+//   S <- g S + k (beta (v - g S^T k))^T      g = exp(gate[head])
+//   o  = (S^T q) / sqrt(128)
+//   y  = rmsnorm(o) * gamma * sigmoid(z)
+//
+// One 512-thread block per VALUE head, thread (row group of 32, column), exactly CUDA's shape: a row's 128
+// columns are one contiguous run of the row-major [row][head][col] state, so the block reads the head's whole
+// 128x128 slice.  The q/k heads are shared by h_v/h_k value heads (`qh = head % h_k`).
+//
+// The RMS is over the head's 128 outputs: row group 0 computes `o`, warps 0..3 hold its squares and the
+// leaders' sum is wsum[0..3]; the other twelve warps contribute zeros and are not read.  The gate compares
+// against a float64 CPU reference (the state is iterative; the CUDA kernel itself uses __expf/rsqrtf).
+//
+// Pins 32: the state reduction, the o readout and the RMS sum are CUDA's 32-lane XOR trees.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int h_k;
+    int h_v;
+    int pad0;
+    int pad1;
+    float eps;
+    int pad2;
+    uint64_t state, q, k, v, gate, beta, z, gamma, y;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+#define S 128
+#define RG 4
+#define RPG 32
+
+shared float sk[S], sq[S];
+shared float red_kv[RG * S], red_o[RG * S];
+shared float wsum[S * RG / 32];
+
+float warp_sum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint col = tid & 127u;
+    const uint rg = tid >> 7u;           // 0..3, the row group
+    const int head = int(gl_WorkGroupID.x);
+    const int qh = head % pc.h_k;
+    const uint rowbase = rg * RPG;
+    if (tid < S) {
+        sk[tid] = F32(pc.k).f[uint(qh) * S + tid];
+        sq[tid] = F32(pc.q).f[uint(qh) * S + tid];
+    }
+    const uint base = (rowbase * uint(pc.h_v) + uint(head)) * S + col;   // [row][head][col]
+    const uint stride = uint(pc.h_v) * S;
+    float s[RPG];
+    for (int r = 0; r < RPG; ++r) s[r] = F32(pc.state).f[base + uint(r) * stride];
+    barrier();
+    const float g = exp(F32(pc.gate).f[uint(head)]);
+    float kv = 0.0f;
+    for (int r = 0; r < RPG; ++r) kv = fma(s[r], sk[rowbase + uint(r)], kv);
+    red_kv[rg * S + col] = kv;
+    barrier();
+    const float kv_col = red_kv[col] + red_kv[S + col] + red_kv[2u * S + col] + red_kv[3u * S + col];
+    const float delta = (F32(pc.v).f[uint(head) * S + col] - g * kv_col) * F32(pc.beta).f[uint(head)];
+    float o = 0.0f;
+    for (int r = 0; r < RPG; ++r) {
+        s[r] = fma(g, s[r], sk[rowbase + uint(r)] * delta);
+        o = fma(s[r], sq[rowbase + uint(r)], o);
+        F32(pc.state).f[base + uint(r) * stride] = s[r];
+    }
+    red_o[rg * S + col] = o;
+    barrier();
+    float oc = 0.0f, sq_part = 0.0f;
+    if (rg == 0u) {
+        oc = (red_o[col] + red_o[S + col] + red_o[2u * S + col] + red_o[3u * S + col]) * inversesqrt(float(S));
+        sq_part = oc * oc;
+    }
+    sq_part = warp_sum(sq_part);
+    if ((tid & 31u) == 0u) wsum[tid >> 5u] = sq_part;
+    barrier();
+    if (rg == 0u) {
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float scale = inversesqrt(ss / float(S) + pc.eps);
+        const float zz = F32(pc.z).f[uint(head) * S + col];
+        F32(pc.y).f[uint(head) * S + col] = oc * scale * F32(pc.gamma).f[col] * (1.0f / (1.0f + exp(-zz)));
+    }
+}

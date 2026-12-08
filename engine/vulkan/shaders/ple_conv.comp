@@ -1,0 +1,49 @@
+// ple_conv.comp - native_ple_postops.cu's conv_residual_kernel: the dilated convolution over
+// the PLE history, its SiLU, and the block's residual sum.
+//
+//   sum  = history[c*9 + 3k] * f16(weights[c*4 + k])  for k = 0,1,2
+//          | normalized[c] * f16(weights[c*4 + 3])    for k = 3 (this token)
+//          accumulated as the first term, then one `__fadd_rn` per tap - NOT an FMA
+//   conv[c]   = silu(sum)                        (float exp)
+//   result[c] = hidden[c] + (gated[c] + conv[c]) (the CUDA association)
+//
+// The history is ROW-FASTEST: `history[channel * 9 + row]`, so the three taps are rows 0, 3 and 6 of the
+// channel's column.  `weights` is F16 in the pack's own `k + 4*c` order.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n;           // hc * n_embd
+    int pads[3];
+    uint64_t history, normalized, weights, hidden, gated, conv, result;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= uint(pc.n)) return;
+    F32 history = F32(pc.history), normalized = F32(pc.normalized), hidden = F32(pc.hidden),
+        gated = F32(pc.gated), conv = F32(pc.conv), result = F32(pc.result);
+    U32 weights = U32(pc.weights);
+    // four F16 taps start at element 4*c, i.e. word 2*c; unpackHalf2x16 decodes both halves exactly
+    const uint lo = weights.u[2u * c], hi = weights.u[2u * c + 1u];
+    float w[4];
+    w[0] = unpackHalf2x16(lo).x;
+    w[1] = unpackHalf2x16(lo).y;
+    w[2] = unpackHalf2x16(hi).x;
+    w[3] = unpackHalf2x16(hi).y;
+    float sum = 0.0f;
+    for (int k = 0; k < 4; ++k) {
+        const float x = k == 3 ? normalized.f[c] : history.f[c * 9u + uint(3 * k)];
+        const float term = x * w[k];
+        sum = k == 0 ? term : sum + term;
+    }
+    const float activation = sum / (1.0f + exp(-sum));
+    conv.f[c] = activation;
+    result.f[c] = hidden.f[c] + (gated.f[c] + activation);
+}

@@ -1,0 +1,358 @@
+// fused_gr_read.comp - the hyper-connection read in two kernels with the previous half's write folded in (the
+// native decode chain): kernels/cuda/fused_gr.cu's gr_down_kernel + gr_up_kernel, the "plain" variant
+// `fused_gr_variant()` reports when no split/staged form was chosen.
+//
+//   mode 0  down   R' = R + bo_prev * 2 sigmoid(inj_prev / hc)            (only when `apply`)
+//                  rs[c] = rsqrt(mean(R'[c]^2) + eps),  xn = R' * w_norm * rs
+//                  lo[k] = silu((w_down[k] . xn) / hc)    k < hc_lr      (one warp a row, 8 bf16 a step)
+//                  inject[c] = w_inject[c] . xn          (the 41st block)
+//   mode 1  up     R_out[i] = R'  for this block's columns (when `apply`)
+//                  mixed[d] = mean_c xn[c,d] * sigmoid(w_up[c*n_embd + d] . lo)
+//
+// 41 down blocks of 256 (40 x 8 rows of the 320, plus one for the 4 inject rows), 80 up blocks of 32 columns -
+// the CUDA's own shape, THREADS 256 and WARPS 8.  The normalised hidden row (`xn`, 10240 floats) is this module's
+// shared array: 41 KB, which every RADV device this build targets reports room for (64 KB); a device with less
+// refuses the pipeline by name rather than running without it.
+//
+// The arithmetic is the CUDA's operation for operation: the same fma folds, the same warp xor trees (32-lane, so
+// the module PINS 32), the same 8-value bf16 dot in element order 0..7, the same `acc / hc` then SiLU, and
+// `rsqrtf` written as 1 / sqrt as every other producer here does.  `sigmoidf_` is 1 / (1 + __expf(-x)), i.e.
+// iq_expf.  This is not bitwise the unfused read (gr_read's own MMA order differs, which is what G-C judges);
+// vk-gr compares the two within a bound and checks the parts that ARE exact (the fold, R_out, rs against the
+// plain norm).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define N 2560
+#define HC 4
+#define D 10240
+#define LR 320
+#define WARPS 8
+#define DOWN_BLOCKS 40
+#define UP_COLS 32
+
+layout(push_constant) uniform Pc {
+    int mode;      // 0 down, 1 up; the multi-token read: 2 norm, 3 down, 4 up (below)
+    int apply;     // fold the previous half's gr_write
+    float eps;
+    uint sR;       // token strides in floats (grid.y = the token): R and R_out
+    uint64_t R, R_out, bo_prev, inj_prev, w_norm, w_down, w_up, w_inject;
+    uint64_t lo, rs, inject_out, mixed;
+    uint sN;       // bo_prev and mixed
+    uint sHC;      // inj_prev, rs and inject_out
+    uint sLR;      // lo
+    uint pad1;     // modes 2..4: the token count T
+} pc;
+
+// token gl_WorkGroupID.y's pointers (fused_gr_read_multi: one launch per mode for the window's tokens, the weights
+// shared; every token's arithmetic is the single read's)
+uint64_t tok(uint64_t base, uint stride) { return base + uint64_t(gl_WorkGroupID.y) * uint64_t(stride) * 4ul; }
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+// xn (down) is the whole normalised row; the up mode's lo/g live in the same array (the modes never mix)
+shared float smem[D + WARPS * HC + HC];
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }
+float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
+
+float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+    return v;
+}
+
+uint w32(uint64_t base, uint off) { return U32(base).u[off >> 2u]; }
+
+// one 8-value chunk of a bf16 matrix against 8 SHARED floats, the CUDA's dot8 (elements 0..7 in order, fma each).
+// `sbase` is the element index in `smem` - xn in the down mode, lo in the up mode.
+float dot8_words(uvec4 q, uint sbase) {
+    const uint a = q.x, b = q.y, c = q.z, e = q.w;
+    float acc = 0.0f;
+    acc = fma(uintBitsToFloat(a << 16u), smem[sbase + 0u], acc);
+    acc = fma(uintBitsToFloat(a & 0xFFFF0000u), smem[sbase + 1u], acc);
+    acc = fma(uintBitsToFloat(b << 16u), smem[sbase + 2u], acc);
+    acc = fma(uintBitsToFloat(b & 0xFFFF0000u), smem[sbase + 3u], acc);
+    acc = fma(uintBitsToFloat(c << 16u), smem[sbase + 4u], acc);
+    acc = fma(uintBitsToFloat(c & 0xFFFF0000u), smem[sbase + 5u], acc);
+    acc = fma(uintBitsToFloat(e << 16u), smem[sbase + 6u], acc);
+    acc = fma(uintBitsToFloat(e & 0xFFFF0000u), smem[sbase + 7u], acc);
+    return acc;
+}
+uvec4 w128(uint64_t w, uint off) { return uvec4(w32(w, off), w32(w, off + 4u), w32(w, off + 8u), w32(w, off + 12u)); }
+float dot8_smem(uint64_t w, uint off, uint sbase) { return dot8_words(w128(w, off), sbase); }
+
+void down() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, warp = t >> 5u;
+    const uint64_t t_R = tok(pc.R, pc.sR), t_R_out = tok(pc.R_out, pc.sR), t_bo_prev = tok(pc.bo_prev, pc.sN),
+                   t_inj_prev = tok(pc.inj_prev, pc.sHC), t_lo = tok(pc.lo, pc.sLR), t_rs = tok(pc.rs, pc.sHC),
+                   t_inject_out = tok(pc.inject_out, pc.sHC), t_mixed = tok(pc.mixed, pc.sN);
+    const uint partAt = uint(D);                 // [WARPS][HC]
+    const uint rsAt = uint(D) + uint(WARPS * HC); // [HC]
+    float gw[HC];
+    for (int c = 0; c < HC; ++c) gw[c] = pc.apply != 0 ? 2.0f * sigm(F32(t_inj_prev).f[uint(c)] / float(HC)) : 0.0f;
+
+    float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
+    for (uint i = t * 4u; i < uint(D); i += 256u * 4u) {
+        const uint c = i / uint(N), d = i - c * uint(N);
+        float rx = F32(t_R).f[i], ry = F32(t_R).f[i + 1u], rz = F32(t_R).f[i + 2u], rw = F32(t_R).f[i + 3u];
+        if (pc.apply != 0) {
+            const float g = gw[c];
+            rx = fma(F32(t_bo_prev).f[d], g, rx);
+            ry = fma(F32(t_bo_prev).f[d + 1u], g, ry);
+            rz = fma(F32(t_bo_prev).f[d + 2u], g, rz);
+            rw = fma(F32(t_bo_prev).f[d + 3u], g, rw);
+        }
+        const float gx = F32(pc.w_norm).f[i], gy = F32(pc.w_norm).f[i + 1u], gz = F32(pc.w_norm).f[i + 2u],
+                    gww = F32(pc.w_norm).f[i + 3u];
+        const float sq = rx * rx + ry * ry + rz * rz + rw * rw;
+        if (c == 0u) ss0 += sq;
+        else if (c == 1u) ss1 += sq;
+        else if (c == 2u) ss2 += sq;
+        else ss3 += sq;
+        smem[i] = rx * gx;
+        smem[i + 1u] = ry * gy;
+        smem[i + 2u] = rz * gz;
+        smem[i + 3u] = rw * gww;
+    }
+    const float ss[HC] = float[HC](ss0, ss1, ss2, ss3);
+    for (int c = 0; c < HC; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0u) smem[partAt + warp * uint(HC) + uint(c)] = v;
+    }
+    barrier();
+    if (t < uint(HC)) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += smem[partAt + uint(w * HC) + t];
+        smem[rsAt + t] = 1.0f / sqrt(s / float(N) + pc.eps);
+        if (gl_WorkGroupID.x == 0u) F32(t_rs).f[t] = smem[rsAt + t];
+    }
+    barrier();
+    for (uint i = t; i < uint(D); i += 256u) smem[i] *= smem[rsAt + i / uint(N)];
+    barrier();
+
+    const bool inject_block = gl_WorkGroupID.x == uint(DOWN_BLOCKS);
+    const uint row = inject_block ? warp : gl_WorkGroupID.x * uint(WARPS) + warp;
+    if (inject_block && (pc.w_inject == uint64_t(0) || warp >= uint(HC))) return;
+    const uint64_t wmat = inject_block ? pc.w_inject : pc.w_down;
+    // four chunks' loads in flight before their dots (the loop was one dependent 16-byte load at a time on 41
+    // workgroups); the adds are the one-at-a-time loop's, in its order
+    float acc = 0.0f;
+    const uint wrow = row * uint(D) * 2u;
+    uint j = lane;
+    for (; j + 96u < uint(D) / 8u; j += 128u) {
+        const uvec4 q0 = w128(wmat, wrow + j * 16u), q1 = w128(wmat, wrow + (j + 32u) * 16u),
+                    q2 = w128(wmat, wrow + (j + 64u) * 16u), q3 = w128(wmat, wrow + (j + 96u) * 16u);
+        acc += dot8_words(q0, j * 8u);
+        acc += dot8_words(q1, (j + 32u) * 8u);
+        acc += dot8_words(q2, (j + 64u) * 8u);
+        acc += dot8_words(q3, (j + 96u) * 8u);
+    }
+    for (; j < uint(D) / 8u; j += 32u) acc += dot8_smem(wmat, wrow + j * 16u, j * 8u);
+    acc = warp_sum(acc);
+    if (lane != 0u) return;
+    if (inject_block) {
+        F32(t_inject_out).f[row] = acc;
+    } else {
+        const float x = acc / float(HC);
+        F32(t_lo).f[row] = x / (1.0f + iq_expf(-x));
+    }
+}
+
+void up() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, warp = t >> 5u;
+    const uint64_t t_R = tok(pc.R, pc.sR), t_R_out = tok(pc.R_out, pc.sR), t_bo_prev = tok(pc.bo_prev, pc.sN),
+                   t_inj_prev = tok(pc.inj_prev, pc.sHC), t_lo = tok(pc.lo, pc.sLR), t_rs = tok(pc.rs, pc.sHC),
+                   t_inject_out = tok(pc.inject_out, pc.sHC), t_mixed = tok(pc.mixed, pc.sN);
+    const uint gAt = uint(LR);    // [HC][UP_COLS]
+    const uint d0 = gl_WorkGroupID.x * uint(UP_COLS);
+    for (uint k = t; k < uint(LR); k += 256u) smem[k] = F32(t_lo).f[k];
+    barrier();
+    // four rows' loads in flight at a time (HC * UP_COLS / WARPS = 16 rows a warp); each row's sum is the
+    // one-row loop's
+    for (uint r0 = warp; r0 < uint(HC * UP_COLS); r0 += 4u * uint(WARPS)) {
+      uvec4 qa[4], qb[4];
+      for (uint u = 0u; u < 4u; ++u) {
+        const uint r = r0 + u * uint(WARPS);
+        const uint c = r / uint(UP_COLS), dd = r - c * uint(UP_COLS), i = c * uint(N) + d0 + dd;
+        qa[u] = w128(pc.w_up, i * uint(LR) * 2u + lane * 16u);
+        qb[u] = lane < uint(LR / 8 - 32) ? w128(pc.w_up, i * uint(LR) * 2u + (32u + lane) * 16u) : uvec4(0u);
+      }
+      for (uint u = 0u; u < 4u; ++u) {
+        const uint r = r0 + u * uint(WARPS);
+        const uint c = r / uint(UP_COLS), dd = r - c * uint(UP_COLS), i = c * uint(N) + d0 + dd;
+        float acc = dot8_words(qa[u], lane * 8u);
+        if (lane < uint(LR / 8 - 32)) acc += dot8_words(qb[u], (32u + lane) * 8u);
+        acc = warp_sum(acc);
+        if (lane == 0u) {
+            float rv = F32(t_R).f[i];
+            if (pc.apply != 0) {
+                rv = fma(F32(t_bo_prev).f[d0 + dd], 2.0f * sigm(F32(t_inj_prev).f[c] / float(HC)), rv);
+                F32(t_R_out).f[i] = rv;
+            }
+            const float x = rv * F32(pc.w_norm).f[i] * F32(t_rs).f[c];
+            smem[gAt + c * uint(UP_COLS) + dd] = x * sigm(acc);
+        }
+      }
+    }
+    barrier();
+    if (t < uint(UP_COLS)) {
+        float s = 0.0f;
+        for (int c = 0; c < HC; ++c) s += smem[gAt + uint(c * UP_COLS) + t];
+        F32(t_mixed).f[d0 + t] = s / float(HC);
+    }
+}
+
+// ---- the multi-token read (fused_gr.cu gr_norm_multi_kernel / gr_down_multi_kernel / gr_up_multi_kernel): T tokens with
+// every weight row read once.  Token k's pointers are its base + k * its stride (the push block's sR / sN / sHC / sLR);
+// pc.pad1 is T (2 .. MAX_T); modes 2 and 3 take the xn scratch (T x D floats) in the R_out slot, which neither uses.
+// Every token's arithmetic is the single read's above, operation for operation and in its order (the norm's loop, the
+// row's chunks in ascending order, the same dot8 and xor tree, the same epilogues), so each token's outputs are bitwise
+// its single read (vk-gr checks it).
+#define MAX_T 8
+uint64_t at_tok(uint64_t base, uint stride, uint k) { return base + uint64_t(k) * uint64_t(stride) * 4ul; }
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+// mode 2, grid (1, T): token gl_WorkGroupID.y's norm -> rs and xn (to the scratch, normalised), down()'s first half
+void norm_multi() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, warp = t >> 5u, k = gl_WorkGroupID.y;
+    const uint64_t t_R = at_tok(pc.R, pc.sR, k), t_bo_prev = at_tok(pc.bo_prev, pc.sN, k), t_inj_prev = at_tok(pc.inj_prev, pc.sHC, k),
+                   t_rs = at_tok(pc.rs, pc.sHC, k), xn = pc.R_out + uint64_t(k) * uint64_t(D) * 4ul;
+    const uint partAt = uint(D), rsAt = uint(D) + uint(WARPS * HC);
+    float gw[HC];
+    for (int c = 0; c < HC; ++c) gw[c] = pc.apply != 0 ? 2.0f * sigm(F32(t_inj_prev).f[uint(c)] / float(HC)) : 0.0f;
+    float ss0 = 0.0f, ss1 = 0.0f, ss2 = 0.0f, ss3 = 0.0f;
+    for (uint i = t * 4u; i < uint(D); i += 256u * 4u) {
+        const uint c = i / uint(N), d = i - c * uint(N);
+        float rx = F32(t_R).f[i], ry = F32(t_R).f[i + 1u], rz = F32(t_R).f[i + 2u], rw = F32(t_R).f[i + 3u];
+        if (pc.apply != 0) {
+            const float g = gw[c];
+            rx = fma(F32(t_bo_prev).f[d], g, rx);
+            ry = fma(F32(t_bo_prev).f[d + 1u], g, ry);
+            rz = fma(F32(t_bo_prev).f[d + 2u], g, rz);
+            rw = fma(F32(t_bo_prev).f[d + 3u], g, rw);
+        }
+        const float gx = F32(pc.w_norm).f[i], gy = F32(pc.w_norm).f[i + 1u], gz = F32(pc.w_norm).f[i + 2u],
+                    gww = F32(pc.w_norm).f[i + 3u];
+        const float sq = rx * rx + ry * ry + rz * rz + rw * rw;
+        if (c == 0u) ss0 += sq;
+        else if (c == 1u) ss1 += sq;
+        else if (c == 2u) ss2 += sq;
+        else ss3 += sq;
+        smem[i] = rx * gx;
+        smem[i + 1u] = ry * gy;
+        smem[i + 2u] = rz * gz;
+        smem[i + 3u] = rw * gww;
+    }
+    const float ss[HC] = float[HC](ss0, ss1, ss2, ss3);
+    for (int c = 0; c < HC; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0u) smem[partAt + warp * uint(HC) + uint(c)] = v;
+    }
+    barrier();
+    if (t < uint(HC)) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS; ++w) s += smem[partAt + uint(w * HC) + t];
+        smem[rsAt + t] = 1.0f / sqrt(s / float(N) + pc.eps);
+        F32(t_rs).f[t] = smem[rsAt + t];
+    }
+    barrier();
+    for (uint i = t; i < uint(D); i += 256u) F32(xn).f[i] = smem[i] * smem[rsAt + i / uint(N)];
+}
+
+// one 8-value chunk of a bf16 row against 8 floats of a token's xn in global memory, dot8_words' order
+float dot8_global(uvec4 q, uint64_t xn, uint e0) {
+    const vec4 a = V4(xn).v[e0 >> 2u], b = V4(xn).v[(e0 >> 2u) + 1u];
+    float acc = 0.0f;
+    acc = fma(uintBitsToFloat(q.x << 16u), a.x, acc);
+    acc = fma(uintBitsToFloat(q.x & 0xFFFF0000u), a.y, acc);
+    acc = fma(uintBitsToFloat(q.y << 16u), a.z, acc);
+    acc = fma(uintBitsToFloat(q.y & 0xFFFF0000u), a.w, acc);
+    acc = fma(uintBitsToFloat(q.z << 16u), b.x, acc);
+    acc = fma(uintBitsToFloat(q.z & 0xFFFF0000u), b.y, acc);
+    acc = fma(uintBitsToFloat(q.w << 16u), b.z, acc);
+    acc = fma(uintBitsToFloat(q.w & 0xFFFF0000u), b.w, acc);
+    return acc;
+}
+
+// mode 3, grid (DOWN_BLOCKS + 1): a warp a row as down(), each weight chunk loaded once for the T tokens
+void down_multi() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, warp = t >> 5u;
+    const uint T = pc.pad1;
+    const bool inject_block = gl_WorkGroupID.x == uint(DOWN_BLOCKS);
+    const uint row = inject_block ? warp : gl_WorkGroupID.x * uint(WARPS) + warp;
+    if (inject_block && (pc.w_inject == uint64_t(0) || warp >= uint(HC))) return;
+    const uint64_t wmat = inject_block ? pc.w_inject : pc.w_down;
+    float acc[MAX_T];
+    for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
+    const uint wrow = row * uint(D) * 2u;
+    for (uint j = lane; j < uint(D) / 8u; j += 32u) {
+        const uvec4 q = w128(wmat, wrow + j * 16u);
+        for (uint k = 0u; k < uint(MAX_T); ++k) {
+            const uint kk = min(k, T - 1u);   // a token past T reads the last one (its sum is dropped): no branch between loads
+            acc[k] += dot8_global(q, pc.R_out + uint64_t(kk) * uint64_t(D) * 4ul, j * 8u);
+        }
+    }
+    for (uint k = 0u; k < uint(MAX_T); ++k) {
+        const float s = warp_sum(acc[k]);
+        if (lane != k || k >= T) continue;   // lane k writes token k
+        if (inject_block) {
+            F32(at_tok(pc.inject_out, pc.sHC, k)).f[row] = s;
+        } else {
+            const float x = s / float(HC);
+            F32(at_tok(pc.lo, pc.sLR, k)).f[row] = x / (1.0f + iq_expf(-x));
+        }
+    }
+}
+
+// mode 4, grid UP_BLOCKS: up()'s rows with each row of w_up read once for the T tokens; lane k runs token k's epilogue
+void up_multi() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, warp = t >> 5u;
+    const uint T = pc.pad1;
+    const uint gAt = uint(MAX_T * LR);   // [T][HC][UP_COLS]
+    const uint d0 = gl_WorkGroupID.x * uint(UP_COLS);
+    for (uint e = t; e < T * uint(LR); e += 256u) smem[e] = F32(at_tok(pc.lo, pc.sLR, e / uint(LR))).f[e % uint(LR)];
+    barrier();
+    for (uint r = warp; r < uint(HC * UP_COLS); r += uint(WARPS)) {
+        const uint c = r / uint(UP_COLS), dd = r - c * uint(UP_COLS), i = c * uint(N) + d0 + dd;
+        const uvec4 qa = w128(pc.w_up, i * uint(LR) * 2u + lane * 16u);
+        const uvec4 qb = lane < uint(LR / 8 - 32) ? w128(pc.w_up, i * uint(LR) * 2u + (32u + lane) * 16u) : uvec4(0u);
+        float mine = 0.0f;
+        for (uint k = 0u; k < uint(MAX_T); ++k) {
+            const uint kk = min(k, T - 1u);
+            float acc = dot8_words(qa, kk * uint(LR) + lane * 8u);
+            if (lane < uint(LR / 8 - 32)) acc += dot8_words(qb, kk * uint(LR) + (32u + lane) * 8u);
+            acc = warp_sum(acc);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            const uint k = lane;
+            float rv = F32(at_tok(pc.R, pc.sR, k)).f[i];
+            if (pc.apply != 0) {
+                rv = fma(F32(at_tok(pc.bo_prev, pc.sN, k)).f[d0 + dd], 2.0f * sigm(F32(at_tok(pc.inj_prev, pc.sHC, k)).f[c] / float(HC)), rv);
+                F32(at_tok(pc.R_out, pc.sR, k)).f[i] = rv;
+            }
+            const float x = rv * F32(pc.w_norm).f[i] * F32(at_tok(pc.rs, pc.sHC, k)).f[c];
+            smem[gAt + (k * uint(HC) + c) * uint(UP_COLS) + dd] = x * sigm(mine);
+        }
+    }
+    barrier();
+    if (t < T * uint(UP_COLS)) {
+        const uint k = t / uint(UP_COLS), col = t % uint(UP_COLS);
+        float s = 0.0f;
+        for (int c = 0; c < HC; ++c) s += smem[gAt + (k * uint(HC) + uint(c)) * uint(UP_COLS) + col];
+        F32(at_tok(pc.mixed, pc.sN, k)).f[d0 + col] = s / float(HC);
+    }
+}
+
+void main() {
+    if (pc.mode == 1) up();
+    else if (pc.mode == 2) norm_multi();
+    else if (pc.mode == 3) down_multi();
+    else if (pc.mode == 4) up_multi();
+    else down();
+}

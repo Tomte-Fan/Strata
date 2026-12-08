@@ -1,0 +1,228 @@
+// embed_rows.comp - the token-embedding gather + dequantizer (iq_kernels.cu:5415 embed_rows_kernel and
+// 5421-5431 iq_embed_rows / iq_dequant_f32, the seam after native_expert_grouped).
+//
+// One workgroup per 256-value block, 32 threads, the same decomposition as CUDA: thread tid writes the values
+// the 32-thread kernels' dq_* write.  Two placements of the table, one shader:
+//   gather = 1  row = tokens[gl_WorkGroupID.y] of a row_bytes-strided table, out row = gl_WorkGroupID.y
+//   gather = 0  the bound table starts at the first block (iq_dequant_f32, NativeEmbed::gather_one's one row)
+//
+// The table is a DESCRIPTOR binding, not a buffer reference: NativeEmbed keeps it in pinned host memory
+// (cudaHostAlloc + import) on this backend exactly as on CUDA, and the runtime binds the imported shadow.  The
+// token ids and the fp32 output are ordinary device allocations and arrive as VkDeviceAddresses.  Reads are
+// 32-bit words at byte offsets (a Q6_K block is 210 B, not a word multiple) through the same fold as
+// iq_dots_impl.glsl's iq_rd; every buffer here is 16-B padded by the runtime/host allocator, so a word read never
+// leaves it.
+//
+// Types, each the CUDA dq_* of iq_kernels.cu transcribed (the block structs are
+// strata-quant-common.h's):
+//   14 Q6_K (210 B)   18 IQ3_XXS (98 B)   20 IQ4_NL (8 x 18 B)   21 IQ3_S (110 B)
+//   22 IQ2_S (82 B)   23 IQ4_XS (136 B)   30 BF16 (512 B)        42 Q2_0 (4 x 18 B)
+// embed_type_supported in src/engine/embed.cpp answers for exactly this set; anything else is refused there,
+// not silently dequantized as zeros.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef STRATA_DOT4_HW   // the _dot4 twin: dp4a is the hardware 4x8-bit dot (iq_dots_impl.glsl)
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int ty;          // Strata type id (the block layouts above)
+    int gather;      // 1: row = tokens[t] * row_bytes; 0: the binding starts at the first block
+    uint row_bytes;  // bytes per table row (gather only)
+    int n_embd;      // values per row (multiple of 256)
+    uint pad0;
+    uint pad1;       // keeps the three uint64s 8-byte aligned (std430)
+    uint64_t table_off;  // byte offset of the table (or of the first block) inside the bound base
+    uint64_t tok_addr;   // int32 token ids (gather only)
+    uint64_t out_addr;   // fp32 output
+} pc;
+
+layout(std430, binding = 1) readonly buffer TBL { uint table[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+
+#include "iq_tables.glsl"
+
+// byte a, unsigned / sign-extended / as the low half of an IEEE half pair (t_f16 reads a and a + 1)
+uint t_u8(uint a) { return (table[a >> 2u] >> (8u * (a & 3u))) & 0xFFu; }
+int t_s8(uint a) { return int(t_u8(a) << 24u) >> 24; }        // block_q6_K.scales is int8_t
+// IEEE half -> float, exact.  unpackHalf2x16 is core GLSL 4.50 and the hardware conversion CUDA's
+// __half2float is; no arithmetic is applied to the half word here.
+float t_f16(uint a) { return unpackHalf2x16(t_u8(a) | (t_u8(a + 1u) << 8u)).x; }
+
+// ---- the codebooks (iq_tables.glsl, generated from strata-quant-common.h) ---------------------------------
+// One byte of a packed grid point: iq2s_grid is u64 (two u32 words an entry), iq3xxs_grid / iq3s_grid u32.
+uint g2s(uint idx, uint j) { return (IQ_IQ2S_GRID[idx * 2u + (j >> 2u)] >> (8u * (j & 3u))) & 0xFFu; }
+uint g3xxs(uint idx, uint j) { return (IQ_IQ3XXS_GRID[idx] >> (8u * j)) & 0xFFu; }
+uint g3s(uint idx, uint j) { return (IQ_IQ3S_GRID[idx] >> (8u * j)) & 0xFFu; }
+uint ksig(uint i) { return (IQ_KSIGNS_IQ2XS[i >> 2u] >> (8u * (i & 3u))) & 0xFFu; }
+uint kmask(uint j) { return (IQ_KMASK_IQ2XS[j >> 2u] >> (8u * (j & 3u))) & 0xFFu; }
+float sgn(bool neg) { return neg ? -1.0f : 1.0f; }
+
+// The IQ types all write the same way as CUDA: (d * grid_value) * sign, one rounding each.
+void iq_store(FOUT dst, uint ybase, float d, uint g, bool neg) { dst.f[ybase] = (d * float(g)) * sgn(neg); }
+
+void dq_iq2_s(uint off, uint obase, int tid) {
+    const int il = tid / 8, ib = tid % 8;
+    const uint idx = t_u8(off + 2u + uint(4 * ib + il)) | ((t_u8(off + 66u + uint(ib)) << uint(8 - 2 * il)) & 0x300u);
+    const float d = t_f16(off) * (0.5f + float((t_u8(off + 74u + uint(ib)) >> uint(4 * (il / 2))) & 0xFu)) * 0.25f;
+    const uint signs = t_u8(off + 34u + uint(4 * ib + il));
+    FOUT dst = FOUT(pc.out_addr);
+    for (int j = 0; j < 8; ++j)
+        iq_store(dst, obase + uint(32 * ib + 8 * il + j), d, g2s(idx, uint(j)), (signs & kmask(uint(j))) != 0u);
+}
+
+void dq_iq3_xxs(uint off, uint obase, int tid) {
+    const int il = tid / 8, ib = tid % 8;
+    const uint q3 = off + 2u + uint(8 * ib);
+    const uint gas = off + 66u + uint(4 * ib);
+    const uint aux32 = (t_u8(gas) | (t_u8(gas + 1u) << 8u)) | ((t_u8(gas + 2u) | (t_u8(gas + 3u) << 8u)) << 16u);
+    const float d = t_f16(off) * (0.5f + float(aux32 >> 28u)) * 0.5f;
+    const uint signs = ksig((aux32 >> uint(7 * il)) & 127u);
+    FOUT dst = FOUT(pc.out_addr);
+    for (int j = 0; j < 4; ++j) {
+        iq_store(dst, obase + uint(32 * ib + 8 * il + j + 0), d, g3xxs(t_u8(q3 + uint(2 * il + 0)), uint(j)),
+                 (signs & kmask(uint(j + 0))) != 0u);
+        iq_store(dst, obase + uint(32 * ib + 8 * il + j + 4), d, g3xxs(t_u8(q3 + uint(2 * il + 1)), uint(j)),
+                 (signs & kmask(uint(j + 4))) != 0u);
+    }
+}
+
+void dq_iq3_s(uint off, uint obase, int tid) {
+    const int il = tid / 8, ib = tid % 8;
+    const uint qs = off + 2u + uint(8 * ib);
+    const uint qh = t_u8(off + 66u + uint(ib));
+    const float d = t_f16(off) * (1.0f + 2.0f * float((t_u8(off + 106u + uint(ib / 2)) >> uint(4 * (ib % 2))) & 0xFu));
+    const uint signs = t_u8(off + 74u + uint(4 * ib + il));
+    FOUT dst = FOUT(pc.out_addr);
+    for (int j = 0; j < 4; ++j) {
+        const uint i1 = t_u8(qs + uint(2 * il + 0)) | ((qh << uint(8 - 2 * il)) & 256u);
+        const uint i2 = t_u8(qs + uint(2 * il + 1)) | ((qh << uint(7 - 2 * il)) & 256u);
+        iq_store(dst, obase + uint(32 * ib + 8 * il + j + 0), d, g3s(i1, uint(j)), (signs & kmask(uint(j + 0))) != 0u);
+        iq_store(dst, obase + uint(32 * ib + 8 * il + j + 4), d, g3s(i2, uint(j)), (signs & kmask(uint(j + 4))) != 0u);
+    }
+}
+
+void dq_iq4_xs(uint off, uint obase, int tid) {
+    const int il = tid / 8, ib = tid % 8;
+    const uint q4 = off + 8u + uint(16 * ib + 4 * il);
+    const int sh = int((t_u8(off + 4u + uint(ib / 2)) >> uint(4 * (ib % 2))) & 0xFu) |
+                   (int((t_u8(off + 2u) | (t_u8(off + 3u) << 8u)) >> uint(2 * ib)) & 3) << 4;
+    const float d = t_f16(off) * float(sh - 32);
+    FOUT dst = FOUT(pc.out_addr);
+    for (int j = 0; j < 4; ++j) {
+        dst.f[obase + uint(32 * ib + 4 * il + j + 0)] = d * float(IQ_KVALUES_IQ4NL[t_u8(q4 + uint(j)) & 0xFu]);
+        dst.f[obase + uint(32 * ib + 4 * il + j + 16)] = d * float(IQ_KVALUES_IQ4NL[t_u8(q4 + uint(j)) >> 4u]);
+    }
+}
+
+void dq_iq4_nl(uint off, uint obase, int tid) {
+    const int il = tid / 8, ib = tid % 8;
+    const uint q4 = off + uint(18 * ib) + 2u + uint(4 * il);
+    const float d = t_f16(off + uint(18 * ib));
+    FOUT dst = FOUT(pc.out_addr);
+    for (int j = 0; j < 4; ++j) {
+        dst.f[obase + uint(32 * ib + 4 * il + j + 0)] = d * float(IQ_KVALUES_IQ4NL[t_u8(q4 + uint(j)) & 0xFu]);
+        dst.f[obase + uint(32 * ib + 4 * il + j + 16)] = d * float(IQ_KVALUES_IQ4NL[t_u8(q4 + uint(j)) >> 4u]);
+    }
+}
+
+void dq_q2_0(uint off, uint obase, int tid) {
+    const int b = tid / 8, part = tid % 8;          // block 0..3 of 64 values, 8 values each
+    const uint blk = off + uint(18 * b);
+    const float d = t_f16(blk);
+    FOUT dst = FOUT(pc.out_addr);
+    for (int j = 0; j < 8; ++j) {
+        const int i = part * 8 + j;
+        const int code = int((t_u8(blk + 2u + uint(i / 4)) >> uint((i % 4) * 2)) & 3u);
+        dst.f[obase + uint(b * 64 + i)] = d * float(code - 1);
+    }
+}
+
+// Q6_K, 210 B per 256 values: ql[128] qh[64] scales[16] d(half).  Thread roles as dq_q6_k: each of CUDA's 64
+// roles runs at tid and tid + 32 (ip = role / 32, il = role % 32); four values per role.
+void dq_q6_k(uint off, uint obase, int tid) {
+    const float d = t_f16(off + 208u);
+    FOUT dst = FOUT(pc.out_addr);
+    for (int tt = tid; tt < 64; tt += 32) {
+        const int ip = tt >> 5;
+        const int il = tt - 32 * ip;
+        const int is = 8 * ip + il / 16;
+        const uint ql = off + uint(64 * ip + il);
+        const uint qh = t_u8(off + 128u + uint(32 * ip + il));
+        const uint ybase = obase + uint(128 * ip + il);
+        const uint sc = off + 192u + uint(is);
+        // C's left-to-right order in iq_kernels.cu: (d * sc) * q, one rounding each - keep the parentheses
+        dst.f[ybase + 0u]  = (d * float(t_s8(sc + 0u))) *
+                             float(int((t_u8(ql + 0u) & 0xFu) | (((qh >> 0u) & 3u) << 4u)) - 32);
+        dst.f[ybase + 32u] = (d * float(t_s8(sc + 2u))) *
+                             float(int((t_u8(ql + 32u) & 0xFu) | (((qh >> 2u) & 3u) << 4u)) - 32);
+        dst.f[ybase + 64u] = (d * float(t_s8(sc + 4u))) *
+                             float(int((t_u8(ql + 0u) >> 4u) | (((qh >> 4u) & 3u) << 4u)) - 32);
+        dst.f[ybase + 96u] = (d * float(t_s8(sc + 6u))) *
+                             float(int((t_u8(ql + 32u) >> 4u) | (((qh >> 6u) & 3u) << 4u)) - 32);
+    }
+}
+
+// BF16, 512 B per 256 values: 8 values a thread, low byte first (dq_bf16)
+void dq_bf16(uint off, uint obase, int tid) {
+    FOUT dst = FOUT(pc.out_addr);
+    const uint base = off + uint(tid) * 16u;
+    for (int j = 0; j < 8; ++j) {
+        const uint h = t_u8(base + uint(2 * j)) | (t_u8(base + uint(2 * j) + 1u) << 8u);
+        dst.f[obase + uint(tid) * 8u + uint(j)] = uintBitsToFloat(h << 16u);
+    }
+}
+
+// Q8_0, 8 blocks of 34 B (d half, 32 int8) per 256 values: thread (ib = tid % 8, il = tid / 8) writes 8 values of
+// block ib, q * d one rounding (dq_q8_0) - the token embedding and head of Unsloth's UD packs
+void dq_q8_0(uint off, uint obase, int tid) {
+    FOUT dst = FOUT(pc.out_addr);
+    const int ib = tid % 8, il = tid / 8;
+    const uint blk = off + uint(ib) * 34u;
+    const float d = t_f16(blk);
+    for (int j = 0; j < 8; ++j)
+        dst.f[obase + uint(32 * ib + 8 * il + j)] = float(t_s8(blk + 2u + uint(8 * il + j))) * d;
+}
+
+void main() {
+    const uint b = gl_WorkGroupID.x;
+    // bytes one 256-value block occupies for each type (iq_row_bytes for n = 256)
+    uint bsz;
+    switch (pc.ty) {
+        case 14: bsz = 210u; break;
+        case 18: bsz = 98u;  break;
+        case 20: bsz = 144u; break;
+        case 21: bsz = 110u; break;
+        case 22: bsz = 82u;  break;
+        case 23: bsz = 136u; break;
+        case 42: bsz = 72u;  break;
+        case 8: bsz = 272u;  break;
+        default: bsz = 512u; break;                  // 30 BF16
+    }
+    uint off = uint(pc.table_off) + b * bsz;
+    uint obase = b * 256u;
+    if (pc.gather != 0) {
+        // out row = the POSITION in the call (blockIdx.y), the table row = tokens[position], exactly
+        // embed_rows_kernel: `y + t * n_embd` with `table + tokens[t] * row_bytes`
+        const int t = I32(pc.tok_addr).i[int(gl_WorkGroupID.y)];
+        off += uint(t) * pc.row_bytes;
+        obase = gl_WorkGroupID.y * uint(pc.n_embd) + b * 256u;
+    }
+    const int tid = int(gl_LocalInvocationIndex.x);
+    switch (pc.ty) {
+        case 14: dq_q6_k(off, obase, tid); break;
+        case 18: dq_iq3_xxs(off, obase, tid); break;
+        case 20: dq_iq4_nl(off, obase, tid); break;
+        case 21: dq_iq3_s(off, obase, tid); break;
+        case 22: dq_iq2_s(off, obase, tid); break;
+        case 23: dq_iq4_xs(off, obase, tid); break;
+        case 42: dq_q2_0(off, obase, tid); break;
+        case 8: dq_q8_0(off, obase, tid); break;
+        default: dq_bf16(off, obase, tid); break;
+    }
+}

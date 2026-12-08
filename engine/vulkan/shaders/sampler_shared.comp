@@ -1,0 +1,77 @@
+// shaders/sampler_shared.comp - shared-memory (LDS) reduction sampler (smoke kernel "sampler",
+// the LDS-capacity test).
+//
+// out: argmax[row] = index of the row's maximum (first wins on ties, the sampler's rule);
+//      denom[row]  = sum(exp(v - max)) - reading every shared value back, so the LDS path is exercised in
+//      full, not just written.
+//
+// The point of the kernel: its shared declaration fills the LDS - row[] is 16256 floats
+// (65024 B) plus the per-wave arrays, just inside RDNA2/RDNA3's maxComputeSharedMemorySize of 65536 B; an
+// RDNA1-class 32 KiB device fails vkCreateComputePipelines at init with this module in the set, which is the
+// "wrong number is not just slower" class the gate exists to catch.  Every byte matters here: a declaration
+// that merely REACHES 65536 B overshoots it once the wave arrays are counted, so the row is sized to leave
+// the tail.  The runtime records the pipeline-creation outcome, not a numeric, for this one.
+//
+// Wave-size honesty: glslc's GLSL front-end cannot declare required_subgroup_size (verified on SDK 1.4.363),
+// so the kernel is written WAVE-SIZE AGNOSTIC with the gl_SubgroupID / gl_NumSubgroups / gl_SubgroupSize
+// built-ins: the per-wave arrays are indexed by the actual subgroup id and the fold loops run over the actual
+// subgroup count.  It is correct whether RADV runs this workgroup as one 64-wide wave (its max here) or two
+// 32-wide ones, and the smoke test checks the numeric against the CPU reference under either execution.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { int rows; int cols; } params;   // cols <= 16256
+layout(set = 0, binding = 1) readonly buffer Src { float data[]; } src;
+layout(set = 0, binding = 2) buffer OutA { float argmax[]; } outa;   // one unsized member per buffer: GLSL's rule
+layout(set = 0, binding = 3) buffer OutD { float denom[]; }  outd;
+
+shared float row[16256];
+shared float wave_max[8];     // one slot per possible wave in the workgroup (<= 8 at 8-lane waves)
+shared int   wave_idx[8];
+shared float wave_sum[8];
+
+void main() {
+    int rowid = int(gl_WorkGroupID.x);
+    uint tid = gl_LocalInvocationID.x;
+    if (rowid >= params.rows) return;
+
+    for (int c = int(tid); c < params.cols; c += 64) row[c] = src.data[rowid * params.cols + c];
+    barrier();
+
+    // per-thread argmax over its stride
+    int   best = 0;
+    float bestv = row[0];
+    for (int c = int(tid); c < params.cols; c += 64) {
+        float v = row[c];
+        if (v > bestv) { bestv = v; best = c; }
+    }
+    // wavefold: max within the wave, and the lowest index among this wave's maxima
+    float m = subgroupMax(bestv);
+    int   mi = int(subgroupMin(m == bestv ? float(best) : 1e30));
+    int   wave = int(gl_SubgroupID);
+    if ((int(tid) % int(gl_SubgroupSize)) == 0) { wave_max[wave] = m; wave_idx[wave] = mi; }
+    barrier();
+
+    // fold the waves (gl_NumSubgroups is the ACTUAL count for this execution)
+    float total_max = wave_max[0];
+    for (uint w = 1u; w < gl_NumSubgroups; ++w) total_max = max(total_max, wave_max[w]);
+    int total_idx = -1;
+    for (uint w = 0u; w < gl_NumSubgroups; ++w)
+        if (wave_max[w] == total_max) total_idx = (total_idx < 0) ? wave_idx[w] : min(total_idx, wave_idx[w]);
+
+    // softmax denominator through LDS (forces the full read path)
+    float dsum = 0.0;
+    for (int c = int(tid); c < params.cols; c += 64) dsum += exp(row[c] - total_max);
+    dsum = subgroupAdd(dsum);
+    if ((int(tid) % int(gl_SubgroupSize)) == 0) wave_sum[wave] = dsum;
+    barrier();
+    if (tid == 0) {
+        float dtotal = 0.0;
+        for (uint w = 0u; w < gl_NumSubgroups; ++w) dtotal += wave_sum[w];
+        outa.argmax[rowid] = float(total_idx);
+        outd.denom[rowid]  = dtotal;
+    }
+}

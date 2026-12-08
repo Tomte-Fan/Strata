@@ -1,0 +1,26 @@
+// shaders/moe_sum.comp - the MoE expert combiner (part of the smoke shader set; an early port preview, kept
+// so the shader set the smoke test runs stays complete).
+//
+// out[tok][h] = sum_e  w[tok][e] * expert[e][tok][h]  - the weighted sum over top-k expert outputs the
+// routing layer's output feeds.  One workgroup (64 lanes) per (tok,h) tile of 64 h values; weights and
+// experts are plain f32 (quantised expert layouts are the GEMM port's business).
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { int tokens; int hidden; int topk; } params;
+layout(set = 0, binding = 1) readonly buffer Exp  { float data[]; } ex;   // [topk][tokens*hidden]
+layout(set = 0, binding = 2) readonly buffer W    { float data[]; } wt;   // [tokens][topk]
+layout(set = 0, binding = 3) buffer Out           { float data[]; } outb; // [tokens][hidden]
+
+void main() {
+    int tok = int(gl_WorkGroupID.x);
+    int hbase = int(gl_WorkGroupID.y) * 64;
+    int h = hbase + int(gl_LocalInvocationID.x);
+    if (tok >= params.tokens || h >= params.hidden) return;
+    float acc = 0.0;
+    for (int e = 0; e < params.topk; ++e) {
+        acc += wt.data[tok * params.topk + e] * ex.data[e * params.tokens * params.hidden + tok * params.hidden + h];
+    }
+    outb.data[tok * params.hidden + h] = acc;
+}
