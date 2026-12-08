@@ -87,7 +87,7 @@ def backend_of(build: dict) -> str | None:
     value = str(build.get("backend") or "").strip().lower()
     if value:
         return {"rocm": "hip", "amd": "hip", "nvidia": "cuda", "intel": "sycl"}.get(value, value)
-    for key, family in (("cuda", "cuda"), ("hip", "hip"), ("rocm", "hip"), ("sycl", "sycl"), ("oneapi", "sycl"), ("metal", "metal")):
+    for key, family in (("cuda", "cuda"), ("hip", "hip"), ("rocm", "hip"), ("sycl", "sycl"), ("oneapi", "sycl"), ("metal", "metal"), ("vulkan", "vulkan")):
         if build.get(key):
             return family
     return None
@@ -135,12 +135,12 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
     build = _build_record(folder)
     family = (backend or backend_of(build) or "").strip().lower()
     if not family:
-        raise AddBuildError("the build does not say which kind of graphics card it is for (no BUILD.json): add --backend cuda, hip, sycl, metal or cpu", 2)
+        raise AddBuildError("the build does not say which kind of graphics card it is for (no BUILD.json): add --backend cuda, hip, vulkan, sycl, metal or cpu", 2)
     target = host_platform()
     ok, why = backend_supported(family, target)
     if not ok:
         raise AddBuildError(f"a {family} engine cannot run on this computer ({why})", 5)
-    if detected and family not in (detected, "cpu"):
+    if detected and family not in (detected, "cpu") and ec.make_of(family) != detected:   # a vulkan engine is for the AMD cards a hip one is
         raise AddBuildError(f"this is a {family} engine, and this computer's graphics card needs a {detected} engine", 5)
     version = _version_of(exe, folder)
     archs = archs_of(build, family)
@@ -148,6 +148,8 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         archs = list(ec.cuda_archs_present())            # built here, for this PC's cards (setup --build builds for them)
     elif not archs and family == "hip":
         archs = list(ec.hip_archs_present())
+    elif not archs and family == "vulkan":
+        archs = ["spirv"]                                # SPIR-V: compiled by the driver (RADV) for the card it runs on
     if not archs and family != "cpu":
         raise AddBuildError("the build does not say which cards it has code for (no archs in BUILD.json), and this PC's cards could not be read", 2)
     name = f"{version}-{target}-{family}{LOCAL_SUFFIX}"

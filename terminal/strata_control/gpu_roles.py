@@ -533,18 +533,26 @@ def amd_render_minors(sysfs: str = "/sys") -> list[int]:
 
 def env_amd_card(indexes: list[int], environ: dict | None = None, sysfs: str = "/sys") -> tuple[int | None, str]:
     """The AMD card the environment chose for a start that names none (no --gpu), and the variable that chose it: (its number in HIP's numbering, the one
-    `--gpu` and setup's card list use, "HIP_VISIBLE_DEVICES").  `indexes`: every AMD card's number, in HIP's order.
-    The engine runs on the first card HIP_VISIBLE_DEVICES leaves visible.  Setup has to know that card:
+    `--gpu` and setup's card list use, "STRATA_VULKAN_RENDER_NODE" / "HIP_VISIBLE_DEVICES").  `indexes`: every AMD card's number, in HIP's order.
+    The engine takes its card in this order: STRATA_VULKAN_RENDER_NODE (the AMD Vulkan engine: renderD129 or 129) first, then the first card
+    HIP_VISIBLE_DEVICES leaves visible (engine/vulkan/src/gpu/runtime.cpp select_physical; the HIP engine reads the second).  Setup has to know that card:
     the run config's "gpu" becomes the server's HIP_VISIBLE_DEVICES, so a config that named the largest card moved the engine and the picture reader off the
-    card the person chose, and the picture rule read the wrong card's memory.  (None, "") when it names no card, and when ROCR_VISIBLE_DEVICES is set
+    card the person chose, and the picture rule read the wrong card's memory.  (None, "") when neither names a card, and when ROCR_VISIBLE_DEVICES is set
     (it renumbers the cards HIP sees, which the server's HIP_VISIBLE_DEVICES does not follow: left as it was)."""
     import os
+    import re
     env = os.environ if environ is None else environ
     if env.get("ROCR_VISIBLE_DEVICES") is not None:
         return None, ""
     have = {int(i) for i in indexes}
     minors = amd_render_minors(sysfs)
     hip = list(range(len(minors))) if minors else sorted(have)   # HIP's numbers: every GPU node, also a card the caller's list leaves out (an iGPU)
+    node = str(env.get("STRATA_VULKAN_RENDER_NODE") or "").strip()
+    if node:
+        m = re.search(r"\d+", node)
+        if m and int(m.group(0)) in minors and minors.index(int(m.group(0))) in have:
+            return minors.index(int(m.group(0))), "STRATA_VULKAN_RENDER_NODE"
+        return None, ""                                      # a node that is no card here: the engine says so at its start
     vis = _ordinals(env.get("HIP_VISIBLE_DEVICES"), hip)
     if vis and vis[0] in have:
         return vis[0], "HIP_VISIBLE_DEVICES"
