@@ -1,4 +1,4 @@
-"""The AMD card HIP_VISIBLE_DEVICES chose (gpu_roles.env_amd_card): setup names it in the run config and the picture rule reads its memory, so the engine, the
+"""The AMD card the environment chose (gpu_roles.env_amd_card): setup names it in the run config and the picture rule reads its memory, so the engine, the
 picture reader and the server's HIP_VISIBLE_DEVICES stay on the card the person chose (an RX 6900 XT beside an RX 7900 XTX: the 16 GB card keeps the CPU reader)."""
 from __future__ import annotations
 
@@ -36,6 +36,13 @@ class EnvAmdCard(unittest.TestCase):
         self.assertEqual(gpu_roles.env_amd_card([0, 1], {"HIP_VISIBLE_DEVICES": "5"}, sysfs), (None, ""))   # no such card
         self.assertEqual(gpu_roles.env_amd_card([0, 1], {"HIP_VISIBLE_DEVICES": "-1"}, sysfs), (None, ""))
 
+    def test_the_render_node_wins_as_in_the_engine(self):
+        sysfs = topology(RIG)
+        for node in ("renderD129", "129", "/dev/dri/renderD129"):
+            self.assertEqual(gpu_roles.env_amd_card([0, 1], {"STRATA_VULKAN_RENDER_NODE": node, "HIP_VISIBLE_DEVICES": "0"}, sysfs),
+                             (1, "STRATA_VULKAN_RENDER_NODE"), node)
+        self.assertEqual(gpu_roles.env_amd_card([0, 1], {"STRATA_VULKAN_RENDER_NODE": "renderD140"}, sysfs), (None, ""))
+
     def test_rocr_visible_devices_is_left_as_it_was(self):
         self.assertEqual(gpu_roles.env_amd_card([0, 1], {"ROCR_VISIBLE_DEVICES": "1", "HIP_VISIBLE_DEVICES": "0"}, topology(RIG)), (None, ""))
 
@@ -44,10 +51,12 @@ class EnvAmdCard(unittest.TestCase):
         sysfs = topology([(0, 0), (120001, 128), (100306, 129)])
         self.assertEqual(gpu_roles.env_amd_card([0], {"HIP_VISIBLE_DEVICES": "0"}, sysfs), (0, "HIP_VISIBLE_DEVICES"))
         self.assertEqual(gpu_roles.env_amd_card([0], {"HIP_VISIBLE_DEVICES": "1"}, sysfs), (None, ""))       # the iGPU: not a card of the list
+        self.assertEqual(gpu_roles.env_amd_card([0], {"STRATA_VULKAN_RENDER_NODE": "renderD128"}, sysfs), (0, "STRATA_VULKAN_RENDER_NODE"))
 
     def test_without_a_topology_the_list_is_hips_order(self):
         missing = str(Path(tempfile.mkdtemp()) / "none")
         self.assertEqual(gpu_roles.env_amd_card([0, 1], {"HIP_VISIBLE_DEVICES": "1"}, missing), (1, "HIP_VISIBLE_DEVICES"))
+        self.assertEqual(gpu_roles.env_amd_card([0, 1], {"STRATA_VULKAN_RENDER_NODE": "renderD129"}, missing), (None, ""))
 
 
 class PictureRuleCard(unittest.TestCase):

@@ -254,7 +254,7 @@ class Where(unittest.TestCase):
     def test_backend_override_is_validated(self):
         self.assertEqual(ec.detect_backend({"STRATA_ENGINE_BACKEND": "HIP"}), ("hip", "environment"))
         with self.assertRaises(ec.ComponentProblem):
-            ec.detect_backend({"STRATA_ENGINE_BACKEND": "vulkan"})
+            ec.detect_backend({"STRATA_ENGINE_BACKEND": "opencl"})   # (vulkan is a family: the AMD Vulkan engine)
 
     def test_detection_runs_only_read_only_tools(self):
         calls = []
