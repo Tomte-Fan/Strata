@@ -1,0 +1,11 @@
+# Build directories for the standalone Vulkan project (kept out of the tree's history).
+build*/
+# Dev-time tool caches.
+__pycache__/
+build*/
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+CTestTestfile.cmake
+Makefile
+Testing/
