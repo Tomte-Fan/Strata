@@ -1,0 +1,357 @@
+// gr_q8.comp - HIP's gfx11 hyper-connection read from the Q8_0 copies (STRATA_HC_Q8; kernels/cuda/fused_gr.cu
+// launch_q8_t with STRATA_TSUM=1 and STRATA_GR_Q8_PFS=1, HIP's gfx11 defaults): gr_down_q8_fast_kernel<T, RPW, true> then
+// gr_up_q8_fast_kernel<T, false>.  Half the weight bytes of the bf16 read.
+//
+//   gr_q8_down_p{1,2,4}, gr_q8 (8)  grid (LR / (8 RPW) + 1, 16 chunks of 640 columns), 256 threads: the chunk's R' * w_norm for the
+//                          tokens staged with every token's loads issued together (PFS), each warp's RPW rows (RPW 1 for
+//                          one token, 4 for a window) dotted against it; the last row group is the inject rows (bf16, or
+//                          Q8_0 under STRATA_HC_Q8_INJECT).  part[(k * 16 + chunk) * PR + row], ssg[k * 16 + chunk].
+//   gr_q8_up_p{1,2,4,8}    grid N / 16: rs per stream from ssg, lo = silu(sum_c rs[c] * part_c / HC) (inject_out from
+//                          block 0), then 8 up rows a warp (16 columns x 4 streams) against lo and the epilogue.
+// GRQ8_P is the token count rounded up to a power of two: the T per-token sums of a row are one transposed butterfly
+// (s26_tsum.cuh tsum), whose sum k ends in lane tsum_lane(k).  The scratch (binding 1): part [T][16][PR], then ssg
+// [T][16].  Not bitwise the bf16 read (other weights, other order); vk-gr holds it to HIP's bound against the bf16 read
+// on weights whose Q8_0 values are bf16-exact.
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define N 2560
+#define HC 4
+#define D 10240
+#define LR 320
+#define PR 324
+#define WARPS 8
+#define KC 640                  // Q8_KC: columns a chunk
+#define NKC 16                  // Q8_NKC
+#define CPS 4                   // chunks a stream
+#define SPB 5                   // steps of 4 blocks along a chunk
+#define UPS 3                   // steps of 128 values along an up row
+#define UCOLS 16                // UPM_COLS
+#define Q8B 34
+
+// GRQ8_CFG (one define a module, shaders/CMakeLists.txt): the token count rounded up (1, 2, 4, 8), plus 16 for the up pass.
+// The plain build (gr_q8) is the down pass for 8.
+#ifndef GRQ8_CFG
+#define GRQ8_CFG 8
+#endif
+#if GRQ8_CFG >= 32
+#define GRQ8_MID 1
+#define P 8
+#elif GRQ8_CFG >= 16
+#define GRQ8_UP 1
+#define P (GRQ8_CFG - 16)
+#else
+#define P GRQ8_CFG
+#endif
+#if P == 1
+#define RPW 1
+#define LOGP 0
+#elif P == 2
+#define RPW 4
+#define LOGP 1
+#elif P == 4
+#define RPW 4
+#define LOGP 2
+#else
+#define RPW 4
+#define LOGP 3
+#endif
+
+layout(push_constant) uniform Pc {
+    uint T;
+    int apply;
+    float eps;
+    int inj_q8;                 // w_inject holds Q8_0 rows (STRATA_HC_Q8_INJECT), else bf16
+    uint sR, sN, sHC, sLR;      // token strides in floats: R / R_out, bo_prev / mixed, inj_prev / rs / inject_out, lo
+    uint64_t R, R_out, bo_prev, inj_prev, w_norm, q8_down, q8_up, w_inject;
+    uint64_t lo, rs, inject_out, mixed;
+} pc;
+
+layout(std430, binding = 1) buffer SCR { float scr[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U2 { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v; };
+
+uint64_t tok(uint64_t base, uint stride, uint k) { return base + uint64_t(k) * uint64_t(stride) * 4ul; }
+vec4 ld4f(uint64_t base, uint elem) { return V4(base + uint64_t(elem) * 4ul).v; }
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }   // __expf
+// a / b in float, refined with fmas (a reciprocal, one Newton step, the residual correction): within an ulp of the
+// correctly rounded quotient.  The fp64 division this replaced (rdna_gr.comp forms HIP's exact quotients that way) is
+// a long sequence at RDNA3's fp64 rate, and the up pass runs two a row on its owner lane, eight rows a warp in turn:
+// a one-token up pass 23 -> ~12 us.  This read is held to a tolerance (vk-gr), not to HIP's bits.
+float div_fma(float a, float b) {
+    float r = 1.0f / b;
+    // b infinite (1 + exp(-x) for a very negative x) or zero: the refinement would form inf * 0 = NaN; a * (1 / b)
+    // is then the quotient (0, or an infinity)
+    if (!(abs(b) <= 3.4028234e38f) || b == 0.0f) return a * r;
+    r = fma(fma(-b, r, 1.0f), r, r);
+    const float q = a * r;
+    return fma(fma(-b, q, a), r, q);
+}
+float sigm(float x) { return div_fma(1.0f, 1.0f + iq_expf(-x)); }
+
+// four Q8_0 codes at a 2-aligned address: one aligned word (odd blocks) or the halves of two (even blocks); the second
+// word's address is clamped to the matrix's last word, which only an odd block (one word) could have passed
+uint ld_q4(uint64_t a, uint64_t end) {
+    const uint64_t a4 = a & ~3ul;
+    const uint w0 = U1(a4).v;
+    const uint w1 = U1(min(a4 + 4ul, end - 4ul)).v;
+    return (a & 2ul) != 0ul ? ((w0 >> 16u) | (w1 << 16u)) : w0;
+}
+// a block's fp16 scale (2-aligned): the half of the aligned word that holds it
+float ld_d(uint64_t blk) {
+    const uint w = U1(blk & ~3ul).v;
+    return unpackHalf2x16((blk & 2ul) != 0ul ? (w >> 16u) : w).x;
+}
+vec4 q8_four(uint q, float d) {
+    return vec4(d * float(int(q << 24u) >> 24), d * float(int(q << 16u) >> 24), d * float(int(q << 8u) >> 24),
+                d * float(int(q) >> 24));
+}
+
+// s26_tsum.cuh: P per-lane values -> P sums, value tsum_token(lane)'s left in this lane
+float tsum(inout float v[P], uint lane) {
+    [[unroll]] for (uint lv = 0u; lv < uint(LOGP); ++lv) {
+        const uint O = 16u >> lv, H = uint(P) >> (lv + 1u);
+        const bool hi = (lane & O) != 0u;
+        [[unroll]] for (uint j = 0u; j < H; ++j) {
+            const float send = hi ? v[j] : v[j + H];
+            const float keep = hi ? v[j + H] : v[j];
+            v[j] = keep + subgroupShuffleXor(send, O);
+        }
+    }
+    [[unroll]] for (uint O = 16u >> uint(LOGP); O >= 1u; O >>= 1u) v[0] += subgroupShuffleXor(v[0], O);
+    return v[0];
+}
+uint tsum_token(uint lane) {
+    uint k = 0u;
+    [[unroll]] for (uint b = 0u; b < uint(LOGP); ++b) k = (k << 1u) | ((lane >> (4u - b)) & 1u);
+    return k;
+}
+uint tsum_lane(uint k) {
+    uint lane = 0u;
+    [[unroll]] for (uint b = 0u; b < uint(LOGP); ++b) lane |= ((k >> (uint(LOGP) - 1u - b)) & 1u) << (4u - b);
+    return lane;
+}
+
+#if !defined(GRQ8_UP) && !defined(GRQ8_MID)
+// ------------------------------------------------------------------------------------------------- the down pass
+shared vec4 xs[P * (KC / 4)];
+shared float red[WARPS][P];
+
+void main() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, warp = t >> 5u;
+    const uint rg = gl_WorkGroupID.x, kc = gl_WorkGroupID.y, c = kc / uint(CPS);
+    const uint T = pc.T;
+    const uint RG_ = uint(LR / (WARPS * RPW));
+    const bool inj = rg == RG_;
+    const bool has_inj = pc.w_inject != 0ul;
+    const bool inj_bf16 = inj && pc.inj_q8 == 0;
+    const uint nrows = inj ? ((has_inj && warp < uint(HC)) ? 1u : 0u) : uint(RPW);
+    const uint row0 = inj ? warp : (rg * uint(WARPS) + warp) * uint(RPW);
+    const uint64_t wb = inj ? pc.w_inject : pc.q8_down;
+    const uint64_t wend = wb + (inj ? uint64_t(HC) : uint64_t(LR)) * uint64_t(D / 32 * Q8B);
+    const uint sub = lane & 7u, bl = lane >> 3u;
+    const uint tk = tsum_token(lane);
+    const bool owner = lane == tsum_lane(tk) && tk < T;
+
+    uint q[RPW][SPB];
+    float dq[RPW][SPB];
+    [[unroll]] for (uint r = 0u; r < uint(RPW); ++r) {
+        const bool live = r < nrows && !inj_bf16;
+        const uint64_t row = wb + uint64_t(row0 + (live ? r : 0u)) * uint64_t(D / 32 * Q8B) + uint64_t(kc * uint(KC / 32 * Q8B));
+        [[unroll]] for (uint s = 0u; s < uint(SPB); ++s) {
+            const uint64_t blk = row + uint64_t((4u * s + bl) * uint(Q8B));
+            q[r][s] = live ? ld_q4(blk + 2ul + uint64_t(4u * sub), wend) : 0u;
+            dq[r][s] = live ? ld_d(blk) : 0.0f;
+        }
+    }
+    float ssp[P];
+    [[unroll]] for (uint k = 0u; k < uint(P); ++k) ssp[k] = 0.0f;
+    if (t < uint(KC / 4)) {   // PFS: every token's staging loads issued together
+        const uint col = kc * uint(KC) + 4u * t;
+        vec4 rr[P], bb[P];
+        float gwk[P];
+        const vec4 gn = ld4f(pc.w_norm, col);
+        [[unroll]] for (uint k = 0u; k < uint(P); ++k) {
+            const uint kk = min(k, T - 1u);
+            rr[k] = ld4f(tok(pc.R, pc.sR, kk), col);
+            gwk[k] = 0.0f;
+            bb[k] = vec4(0.0f);
+            if (pc.apply != 0) {
+                bb[k] = ld4f(tok(pc.bo_prev, pc.sN, kk), col - c * uint(N));
+                gwk[k] = 2.0f * sigm(F32(tok(pc.inj_prev, pc.sHC, kk)).f[c] / float(HC));
+            }
+        }
+        [[unroll]] for (uint k = 0u; k < uint(P); ++k) {
+            if (k >= T) break;
+            vec4 r = rr[k];
+            if (pc.apply != 0) {
+                const vec4 b = bb[k];
+                r = vec4(fma(b.x, gwk[k], r.x), fma(b.y, gwk[k], r.y), fma(b.z, gwk[k], r.z), fma(b.w, gwk[k], r.w));
+            }
+            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            xs[k * uint(KC / 4) + t] = vec4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
+        }
+    }
+    {
+        const float v = tsum(ssp, lane);
+        if (owner) red[warp][tk] = v;
+    }
+    barrier();
+    if (rg == 0u && t < T) {
+        float s = 0.0f;
+        for (uint w = 0u; w < uint(WARPS); ++w) s += red[w][t];
+        scr[T * uint(NKC * PR) + t * uint(NKC) + kc] = s;
+    }
+    if (nrows == 0u) return;
+    [[unroll]] for (uint r = 0u; r < uint(RPW); ++r) {
+        if (r >= nrows) break;
+        float acc[P];
+        [[unroll]] for (uint k = 0u; k < uint(P); ++k) acc[k] = 0.0f;
+        [[unroll]] for (uint s = 0u; s < uint(SPB); ++s) {
+            const uint v = 32u * (4u * s + bl) + 4u * sub;
+            vec4 w;
+            if (inj_bf16) {
+                const uvec2 b = U2(pc.w_inject + (uint64_t(row0) * uint64_t(D) + uint64_t(kc * uint(KC) + v)) * 2ul).v;
+                w = vec4(uintBitsToFloat(b.x << 16u), uintBitsToFloat(b.x & 0xffff0000u), uintBitsToFloat(b.y << 16u),
+                         uintBitsToFloat(b.y & 0xffff0000u));
+            } else {
+                w = q8_four(q[r][s], dq[r][s]);
+            }
+            [[unroll]] for (uint k = 0u; k < uint(P); ++k) {
+                if (k >= T) break;
+                const vec4 x = xs[k * uint(KC / 4) + (v >> 2u)];
+                acc[k] = fma(w.x, x.x, acc[k]); acc[k] = fma(w.y, x.y, acc[k]);
+                acc[k] = fma(w.z, x.z, acc[k]); acc[k] = fma(w.w, x.w, acc[k]);
+            }
+        }
+        const uint prow = inj ? uint(LR) + warp : row0 + r;
+        const float v = tsum(acc, lane);
+        if (owner) scr[(tk * uint(NKC) + kc) * uint(PR) + prow] = v;
+    }
+}
+
+#elif defined(GRQ8_MID)
+// ---------------------------------------------------------------------------------------------- the mid pass
+// grid T: token k's rs (from the chunks' sums of squares) and lo = silu(sum_c rs[c] * part_c / HC) (and inject_out),
+// into the outputs and after ssg in the scratch: lo [T][LR], then rs [T][HC]
+shared float rsS[HC];
+void main() {
+    const uint t = gl_LocalInvocationIndex, k = gl_WorkGroupID.x;
+    const uint T = pc.T;
+    const uint sbase = T * uint(NKC * PR), mbase = sbase + T * uint(NKC);
+    if (t < uint(HC)) {
+        float ss = 0.0f;
+        for (uint j = 0u; j < uint(CPS); ++j) ss += scr[sbase + k * uint(NKC) + t * uint(CPS) + j];
+        const float r = inversesqrt(div_fma(ss, float(N)) + pc.eps);
+        rsS[t] = r;
+        scr[mbase + T * uint(LR) + k * uint(HC) + t] = r;
+        F32(tok(pc.rs, pc.sHC, k)).f[t] = r;
+    }
+    barrier();
+    for (uint r = t; r < uint(PR); r += 256u) {
+        if (r >= uint(LR) && pc.w_inject == 0ul) continue;
+        float sum = 0.0f;
+        for (uint c = 0u; c < uint(HC); ++c) {
+            float p = 0.0f;
+            for (uint j = 0u; j < uint(CPS); ++j) p += scr[(k * uint(NKC) + c * uint(CPS) + j) * uint(PR) + r];
+            sum = fma(rsS[c], p, sum);
+        }
+        if (r < uint(LR)) {
+            const float x = sum / float(HC);
+            const float l = div_fma(x, 1.0f + iq_expf(-x));
+            scr[mbase + k * uint(LR) + r] = l;
+            F32(tok(pc.lo, pc.sLR, k)).f[r] = l;
+        } else {
+            F32(tok(pc.inject_out, pc.sHC, k)).f[r - uint(LR)] = sum;
+        }
+    }
+}
+
+#else
+// --------------------------------------------------------------------------------------------------- the up pass
+#define RPW8 (HC * UCOLS / WARPS)   // 8 rows a warp
+shared vec4 lo4[P * (LR / 4)];
+shared float rsS[P][HC];
+shared float g[P][HC][UCOLS];
+
+void main() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, warp = t >> 5u;
+    const uint d0 = gl_WorkGroupID.x * uint(UCOLS);
+    const uint T = pc.T;
+    const uint tk = tsum_token(lane);
+    const bool owner = lane == tsum_lane(tk) && tk < T;
+    const uint64_t uend = pc.q8_up + uint64_t(HC * N) * uint64_t(LR / 32 * Q8B);
+    const uint sbase = T * uint(NKC * PR);
+    // the owner lane's per-row values for all eight rows, loaded once up front: inside the row loop they waited a
+    // memory round trip after every row's dot (one token: 24 us an up pass against the bf16 RDNA up's 9)
+    float rvA[RPW8], wnA[RPW8], boA[RPW8], ipA[RPW8];
+    [[unroll]] for (uint qq = 0u; qq < uint(RPW8); ++qq) {
+        const uint r = warp + qq * uint(WARPS);
+        const uint c = r / uint(UCOLS), dd = r - c * uint(UCOLS), i = c * uint(N) + d0 + dd;
+        const uint kk = min(tk, T - 1u);
+        rvA[qq] = F32(tok(pc.R, pc.sR, kk)).f[i];
+        wnA[qq] = F32(pc.w_norm).f[i];
+        boA[qq] = pc.apply != 0 ? F32(tok(pc.bo_prev, pc.sN, kk)).f[d0 + dd] : 0.0f;
+        ipA[qq] = pc.apply != 0 ? F32(tok(pc.inj_prev, pc.sHC, kk)).f[c] : 0.0f;
+    }
+    // rs and lo from the mid pass (gr_q8_mid): computed once a token instead of once a workgroup
+    const uint mbase = sbase + T * uint(NKC);
+    if (t < T * uint(HC)) rsS[t / uint(HC)][t % uint(HC)] = scr[mbase + T * uint(LR) + t];
+    for (uint i = t; i < T * uint(LR / 4); i += 256u) {
+        const uint e = mbase + 4u * i;
+        lo4[i] = vec4(scr[e], scr[e + 1u], scr[e + 2u], scr[e + 3u]);
+    }
+    barrier();
+    [[unroll]] for (uint qq = 0u; qq < uint(RPW8); ++qq) {
+        const uint r = warp + qq * uint(WARPS);
+        const uint c = r / uint(UCOLS), dd = r - c * uint(UCOLS), i = c * uint(N) + d0 + dd;
+        const uint64_t row = pc.q8_up + uint64_t(i) * uint64_t(LR / 32 * Q8B);
+        vec4 w[UPS];
+        [[unroll]] for (uint s = 0u; s < uint(UPS); ++s) {
+            const uint v = min(4u * lane + 128u * s, uint(LR) - 4u);
+            const uint64_t blk = row + uint64_t((v >> 5u) * uint(Q8B));
+            w[s] = q8_four(ld_q4(blk + 2ul + uint64_t(v & 31u), uend), ld_d(blk));
+            if (4u * lane + 128u * s >= uint(LR)) w[s] = vec4(0.0f);
+        }
+        float rv = rvA[qq], wn = wnA[qq], bo = boA[qq], ip = ipA[qq];
+        float acc[P];
+        [[unroll]] for (uint k = 0u; k < uint(P); ++k) acc[k] = 0.0f;
+        [[unroll]] for (uint k = 0u; k < uint(P); ++k) {
+            if (k >= T) break;
+            [[unroll]] for (uint s = 0u; s < uint(UPS); ++s) {
+                const uint v = 4u * lane + 128u * s;
+                if (v < uint(LR)) {
+                    const vec4 x = lo4[k * uint(LR / 4) + (v >> 2u)];
+                    acc[k] = fma(w[s].x, x.x, acc[k]); acc[k] = fma(w[s].y, x.y, acc[k]);
+                    acc[k] = fma(w[s].z, x.z, acc[k]); acc[k] = fma(w[s].w, x.w, acc[k]);
+                }
+            }
+        }
+        const float mine = tsum(acc, lane);
+        if (owner) {
+            if (pc.apply != 0) {
+                rv = fma(bo, 2.0f * sigm(ip / float(HC)), rv);
+                F32(tok(pc.R_out, pc.sR, tk)).f[i] = rv;
+            }
+            const float x = rv * wn * rsS[tk][c];
+            g[tk][c][dd] = x * sigm(mine);
+        }
+    }
+    barrier();
+    for (uint i = t; i < T * uint(UCOLS); i += 256u) {
+        const uint k = i / uint(UCOLS), col = i - k * uint(UCOLS);
+        float sum = 0.0f;
+        for (uint c = 0u; c < uint(HC); ++c) sum += g[k][c][col];
+        F32(tok(pc.mixed, pc.sN, k)).f[d0 + col] = sum / float(HC);
+    }
+}
+#endif

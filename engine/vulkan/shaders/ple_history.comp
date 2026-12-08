@@ -1,0 +1,30 @@
+// ple_history.comp - ple.cu's history_advance_kernel: the PLE's conv history shifts one row
+// per token and takes the newly normalized row.
+//
+//   column[0..7] = column[1..8];  column[8] = normalized[channel]
+//
+// The layout is ROW-FASTEST inside a channel (`history[channel * 9 + row]`, from
+// `ggml_reshape_3d(state, d_conv-1, conv_channels, n_seqs)`), so this is a STRIDED per-channel copy and NOT a
+// flat memmove - a flat shift would scramble the channels.  One thread per channel.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n;      // hc * n_embd channels
+    int rows;   // 9
+    uint64_t history, normalized;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    if (c >= uint(pc.n)) return;
+    F32 history = F32(pc.history);
+    const uint base = c * uint(pc.rows);
+    for (int row = 0; row + 1 < pc.rows; ++row) history.f[base + uint(row)] = history.f[base + uint(row) + 1u];
+    history.f[base + uint(pc.rows) - 1u] = F32(pc.normalized).f[c];
+}

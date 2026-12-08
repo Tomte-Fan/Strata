@@ -1,0 +1,60 @@
+// ple_gate.comp - native_ple_postops.cu's gate_kernel: one value per PLE stream from the
+// per-stream dot of the normalized key and query.
+//
+// The CUDA kernel is SUM_ROWS' shape, kept operation for operation: 512 threads, each with EIGHT accumulators
+// strided by 512 (so 4096 >= N and the surplus lanes contribute +0), the eight summed in order, the 32-lane
+// xor tree, the 16 warp leaders in shared, one more tree, and lane 0 writing
+// `sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))` with the dot scaled by `fma(scale, sum, +0)`.
+//
+// `s`'s sign is carried separately and the sqrt is on the MAGNITUDE, which is what makes the gate symmetric
+// about 0.5; `max(|s|, 1e-6)` only bites near zero.  The products are `__fmul_rn`, never an FMA into the
+// accumulator - the CUDA comment says "materialized MUL rounding" and it changes the last bits.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    float scale;   // 1 / sqrt(n_embd)
+    int n_embd;
+    int pad0;
+    int pad1;
+    uint64_t key, query, gate;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+shared float partials[32];
+
+float warp_sum_xor(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleXor(v, uint(off));
+    return v;
+}
+
+void main() {
+    const uint t = gl_LocalInvocationIndex;
+    const uint c = gl_WorkGroupID.x;
+    const uint base = c * uint(pc.n_embd);
+    float sums[8] = float[8](0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);   // CUDA: `float sums[8] = {}`
+    for (int j = 0; j < 8; ++j) {
+        const uint d = t + uint(j) * 512u;
+        const float p = d < uint(pc.n_embd) ? F32(pc.key).f[base + d] * F32(pc.query).f[base + d] : 0.0f;
+        sums[j] += p;
+    }
+    float sum = 0.0f;
+    for (int j = 0; j < 8; ++j) sum += sums[j];
+    sum = warp_sum_xor(sum);
+    const uint lane = t % 32u;
+    if (lane == 0u) partials[t / 32u] = sum;
+    barrier();
+    sum = lane < 16u ? partials[lane] : 0.0f;
+    sum = warp_sum_xor(sum);
+    if (t == 0u) {
+        const float s = fma(pc.scale, sum, 0.0f);   // ggml SCALE's zero bias
+        const float mag = sqrt(max(abs(s), 1e-6f));
+        const float sign = (s > 0.0f ? 1.0f : 0.0f) - (s < 0.0f ? 1.0f : 0.0f);
+        F32(pc.gate).f[c] = 1.0f / (1.0f + exp(-(sign * mag)));
+    }
+}

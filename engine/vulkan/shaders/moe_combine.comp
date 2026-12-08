@@ -1,0 +1,65 @@
+// moe_combine.comp - native_moe.cu's two combine kernels, chosen by the `vec4` flag exactly
+// where CUDA chooses them:
+//
+//   vec4 (k == 10, shared present, n_embd % 4 == 0, 16-byte aligned - the real geometry):
+//       sum = p0 * w0                       one ROUNDED multiply
+//       sum = fmaf(p_e, w_e, sum)           e = 1..9, in order
+//       sum = sum + shared                  plain add
+//   scalar (anything else):
+//       sum = p0 * w0; sum += p_e * w_e; then + shared if present
+//
+// The first product being rounded and the rest fused is the contract native_moe.cu spells out ("the documented
+// contract spelled out"): a build that fuses the first product too differs from the float4 kernel on gfx1151.
+// One thread per column; the shared output is added PLAIN, never router-weighted.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_embd;
+    int k;
+    int k10;       // 1: the k10 float4 arithmetic; 0: the scalar kernel's
+    int has_shared;
+    int has_gate;  // the hits-gated form: `sh` is scaled by sigmoid(gate[tk]) with a ROUNDED multiply (#5100)
+    int pad0;
+    int pad1;
+    int pad2;
+    uint64_t parts, weights, sh, dst, gate;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+void main() {
+    const uint col = gl_GlobalInvocationID.x;
+    if (col >= uint(pc.n_embd)) return;
+    // workgroup y is the token of a multi-token launch (native_moe_combine_multi's blockIdx.y); row 0 of the
+    // launch is the single-token call, so one expression serves both.
+    const uint64_t tk = gl_WorkGroupID.y;
+    const uint64_t ne = uint64_t(pc.n_embd), kk = uint64_t(pc.k);
+    F32 parts = F32(pc.parts + tk * kk * ne * 4u);
+    F32 weights = F32(pc.weights + tk * kk * 4u);
+    F32 dst = F32(pc.dst + tk * ne * 4u);
+    const uint64_t sh_at = pc.sh + tk * ne * 4u;
+    const uint n = uint(pc.n_embd), k = uint(pc.k);
+    float sum = parts.f[col] * weights.f[0];
+    for (uint e = 1u; e < k; ++e) {
+        const float p = parts.f[e * n + col];
+        const float w = weights.f[e];
+        sum = pc.k10 != 0 ? fma(p, w, sum) : sum + p * w;
+    }
+    if (pc.has_shared != 0) {
+        float sh = F32(sh_at).f[col];
+        if (pc.has_gate != 0) {
+            // combine's GATED block: the product is rounded on its own (CUDA's __fmul_rn by hand, #5100), then
+            // added - not contracted into the add.
+            const precise float g = 1.0f / (1.0f + exp(-F32(pc.gate).f[uint(tk)]));
+            const precise float prod = sh * g;
+            sum += prod;
+        } else {
+            sum += sh;
+        }
+    }
+    dst.f[col] = sum;
+}

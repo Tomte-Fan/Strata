@@ -1,0 +1,239 @@
+// indexer_append.comp - native_qsa_indexer_append of kernels/cuda/native_qsa_indexer.cu: one
+// raw indexer key appended to the cache, and the pooled block key when this cell completes a block.
+//
+// One workgroup of 256, the first 128 threads holding the 128-wide key.  Mode 4 is the window's multi-cell
+// form (`append_body` with n_steps > 1): the same body in a loop, with CUDA's barrier between cells; mode 0 is
+// that body once, which is what a decode step asks for.  Either way:
+// the raw key is rounded through F16 (`SET_ROWS`' store and `GET_ROWS`' widening), slots 0..2 go to the raw
+// tail, and on a completion (pos % 4 == 3, or cell 0) the four keys are summed in chronological order, RMS-
+// normed with gamma, rotated at the block's FIRST cell's position, and stored as `pooled[b]`; the constant
+// spare key (cell 0's) is copied to `pooled[b + 1]`.
+//
+// The rotation is native_rope.cu's analytic formula and, with STRATA_ROPE_TABLE=1, the session's float64 table.
+// The formula is transcribed here rather than shared with native_rope.comp because that module's SPIR-V is
+// gated byte for byte (vk_rope_test); the two are the same arithmetic and the same table lookup.  `mrope_pos` is the
+// vision path's per-cell table, as everywhere else.
+//
+// Pins 32: both RMS reductions are CUDA's 32-lane XOR butterflies.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define D 128
+#define R 4
+#define ROT 64
+
+layout(push_constant) uniform Pc {
+    int mode;          // 0 = one cell (the decode step), 1 = first, 2 = completed blocks, 3 = the tail
+    int arg32;         // mode 0: max_cells; modes 2 / 3: n, the batch's cell count
+    int pos_base;
+    int tab_max;       // > 0: STRATA_ROPE_TABLE=1 and its bound (0 = the analytic angle)
+    float epsilon;
+    float theta_scale;
+    float freq_scale;
+    float corr_low;
+    float corr_high;
+    float ext_factor;
+    float mscale;
+    int pad0;
+    uint64_t raw;      // the batch's first row is cell p0
+    uint64_t pos_dev;  // mode 0: the position word; modes 2 / 3: p0
+    uint64_t gamma;
+    uint64_t tail;
+    uint64_t dead;
+    uint64_t pooled;
+    uint64_t block_pos;
+    uint64_t mtab;
+    uint64_t tab_cos;
+    uint64_t tab_sin;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+#include "f16_rne.glsl"
+
+shared float values[D];
+shared float partials[32];
+
+float warp_sum(float x) {
+    for (uint o = 16u; o > 0u; o >>= 1u) x += subgroupShuffleXor(x, o);
+    return x;
+}
+
+// mrope.hpp's mrope_pos: the vision path's per-cell table, three positions per sequence position.
+int mrope_pos(int p, int pair) {
+    if (pc.mtab == uint64_t(0)) return p;
+    return I32(pc.mtab).i[uint(p) * 3u + uint(pair % 3)];
+}
+
+// rope_scaling.hpp's rope_yarn_ramp / rope_scaled_angle, the same transcription native_rope.comp carries.
+float rope_yarn_ramp(float low, float high, int pair) {
+    const float y = (float(pair) - low) / (high - low > 0.001f ? high - low : 0.001f);
+    const float clamped = y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y);
+    return 1.0f - clamped;
+}
+void scaled_angle(float theta_extrap, int pair, out float cos_out, out float sin_out) {
+    float theta = pc.freq_scale * theta_extrap;
+    float mscale = pc.mscale;
+    if (pc.ext_factor != 0.0f) {
+        const float ramp_mix = rope_yarn_ramp(pc.corr_low, pc.corr_high, pair) * pc.ext_factor;
+        theta = theta * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * log(1.0f / pc.freq_scale);
+    }
+    cos_out = cos(theta) * mscale;
+    sin_out = sin(theta) * mscale;
+}
+
+
+// keys -> pooled: the four-key mean is the caller's, this is the RMS norm (CUDA's two warp butterflies), gamma,
+// and the rotation at `rope_pos` (`zero`: the spare key, whose angle is 0 and whose magnitude the mscale carries)
+float append_pool(int d, float mean, int rope_pos, bool zero) {
+    const int lane = d & 31;
+    float square = d < D ? mean * mean : 0.0f;
+    square = warp_sum(square);
+    if (lane == 0) partials[d / 32] = square;
+    barrier();
+    square = lane < 8 ? partials[lane] : 0.0f;
+    square = warp_sum(square);
+    const float scale = inversesqrt(square / float(D) + pc.epsilon);
+    if (d < D) values[d] = scale * mean * F32(pc.gamma).f[uint(d)];
+    barrier();
+    if (d >= D) return 0.0f;
+    float y = values[d];
+    if (d < ROT) {
+        const int pair = d % (ROT / 2);
+        const int p = zero ? 0 : mrope_pos(rope_pos, pair);
+        float c, s;
+        if (pc.tab_max > 0 && p >= 0 && p < pc.tab_max) {
+            c = F32(pc.tab_cos).f[uint(p) * 32u + uint(pair)];
+            s = F32(pc.tab_sin).f[uint(p) * 32u + uint(pair)];
+        } else {
+            scaled_angle(float(p) * pow(pc.theta_scale, float(pair)), pair, c, s);
+        }
+        const float a = values[pair], z = values[pair + ROT / 2];
+        y = d < ROT / 2 ? fma(a, c, -(z * s)) : fma(a, s, z * c);
+    }
+    return y;
+}
+
+// one cell of the append body (CUDA's append_body loop body): the raw key through F16, the raw tail slots, and
+// on a completion the four-key mean, the norm/gamma and the rotation.  `raw_at` is the cell's 128 floats.
+void append_one(int d, int pos, uint64_t raw_at) {
+    const int slot = pos % R;
+    float incoming = 0.0f;
+    if (d < D) {
+        incoming = unpackHalf2x16(f16_rtne_(F32(raw_at).f[uint(d)]) & 0xFFFFu).x;
+        if (slot < R - 1) F32(pc.tail).f[uint(slot) * uint(D) + uint(d)] = incoming;
+    }
+    if (pos != 0 && slot != R - 1) return;
+    float mean = 0.0f;
+    if (d < D) {
+        float sum = pos == 0 ? incoming : F32(pc.tail).f[uint(d)];
+        for (int j = 1; j < R; ++j)
+            sum = sum + ((pos == 0 || j == R - 1) ? incoming : F32(pc.tail).f[uint(j) * uint(D) + uint(d)]);
+        mean = fma(0.25f, sum, 0.0f);
+    }
+    const int b = pos / R;
+    const float y = append_pool(d, mean, pos == 0 ? 0 : pc.pos_base + R * b, pos == 0);
+    if (d >= D) return;
+    F32(pc.pooled).f[uint(b) * uint(D) + uint(d)] = y;
+    if (pos == 0) {
+        F32(pc.dead).f[uint(d)] = y;
+    } else {
+        F32(pc.pooled).f[uint(b + 1) * uint(D) + uint(d)] = F32(pc.dead).f[uint(d)];
+        if (d == 0) I32(pc.block_pos).i[0] = pc.pos_base + R * b;
+    }
+}
+
+void main() {
+    const int d = int(gl_LocalInvocationIndex);
+    const int lane = d & 31;
+
+    if (pc.mode == 3) {   // append_tail: slot s holds the batch's last cell with cell % R == s
+        const int s = int(gl_WorkGroupID.x);
+        if (d >= D) return;
+        const int64_t p0 = int64_t(pc.pos_dev);
+        const int64_t last = p0 + int64_t(pc.arg32) - 1;
+        const int64_t cell = last - (((last % R) - int64_t(s) + R) % R);
+        if (cell < p0) return;
+        const uint64_t at = uint64_t(cell - p0) * uint64_t(D) + uint64_t(d);
+        F32(pc.tail).f[uint(s) * uint(D) + uint(d)] =
+            unpackHalf2x16(f16_rtne_(F32(pc.raw).f[uint(at)]) & 0xFFFFu).x;
+        return;
+    }
+
+    if (pc.mode == 0) {   // the decode step's one cell (the decode form, unchanged)
+        const int pos = I32(pc.pos_dev).i[0];
+        if (pos < 0 || pos >= pc.arg32) return;
+        append_one(d, pos, pc.raw);
+        return;
+    }
+
+    if (pc.mode == 4) {   // the window's multi-cell append (append_body): n_steps cells in order, one workgroup
+        // pad0 = (pos_stride << 8) | n_steps (the block is at the 128-byte ceiling; the host refuses a stride
+        // or count that does not fit).  arg32 is max_cells, the same guard mode 0 uses.
+        const int n_steps = pc.pad0 & 0xFF;
+        const int pos_stride = pc.pad0 >> 8;
+        for (int i = 0; i < n_steps; ++i) {
+            const int pos = I32(pc.pos_dev).i[uint(i) * uint(pos_stride)];
+            if (pos >= 0 && pos < pc.arg32)
+                append_one(d, pos, pc.raw + uint64_t(i) * uint64_t(D) * uint64_t(4));
+            // CUDA's `if (n_steps > 1) __syncthreads();`: the tail/values written by this cell are the next
+            // cell's input, and the shared arrays are reused
+            if (n_steps > 1) barrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 1) {   // append_first: cell 0 of the sequence, written to pooled[0] and dead.  NO tail store:
+        //                 the batch's append_tail decides which slots this batch actually owns
+        float incoming = 0.0f;
+        if (d < D) incoming = unpackHalf2x16(f16_rtne_(F32(pc.raw).f[uint(d)]) & 0xFFFFu).x;
+        float mean = 0.0f;
+        if (d < D) {
+            float sum = incoming;
+            for (int j = 1; j < R; ++j) sum = sum + incoming;
+            mean = fma(0.25f, sum, 0.0f);
+        }
+        const float y = append_pool(d, mean, 0, true);
+        if (d >= D) return;
+        F32(pc.pooled).f[uint(d)] = y;
+        F32(pc.dead).f[uint(d)] = y;
+        return;
+    }
+
+    // mode 2: a block completed by this batch; the workgroups run over [first, last], both derived from p0 and n
+    {
+        const int64_t p0 = int64_t(pc.pos_dev);
+        const int64_t n = int64_t(pc.arg32);
+        const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
+        const int64_t last = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
+        const int64_t b = first + int64_t(gl_WorkGroupID.x);
+        float mean = 0.0f;
+        if (d < D) {
+            // cell j of the block: this batch's row when it is >= p0, else the tail the previous batch left
+            float sum = 0.0f;
+            for (int j = 0; j < R; ++j) {
+                const int64_t cell = b * int64_t(R) + int64_t(j);
+                float v;
+                if (cell >= p0) v = unpackHalf2x16(f16_rtne_(F32(pc.raw).f[uint(uint64_t(cell - p0) * uint64_t(D) +
+                                                                               uint64_t(d))]) & 0xFFFFu).x;
+                else v = F32(pc.tail).f[uint(j) * uint(D) + uint(d)];
+                sum = j == 0 ? v : sum + v;
+            }
+            mean = fma(0.25f, sum, 0.0f);
+        }
+        const int rope_pos = pc.pos_base + R * int(b);
+        const float y = append_pool(d, mean, rope_pos, false);
+        if (d >= D) return;
+        F32(pc.pooled).f[uint(b) * uint(D) + uint(d)] = y;
+        if (b == last) {
+            F32(pc.pooled).f[uint(b + 1) * uint(D) + uint(d)] = F32(pc.dead).f[uint(d)];
+            if (d == 0) I32(pc.block_pos).i[0] = rope_pos;
+        }
+    }
+}

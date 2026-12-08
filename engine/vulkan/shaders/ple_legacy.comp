@@ -1,0 +1,64 @@
+// ple_legacy.comp - ple.cu's two non-native helpers, the PLE's default value projection.
+//
+//   mode 0  to_bf16_kernel:  y[i] = bf16_bits(x[i])   - the rounding add is ggml's, with its NaN quieting
+//   mode 1  bf16_gemv_kernel: y[o] = (float) sum_i (double)bf16(x[i]) * (double)bf16(w[o*n_in+i])
+//
+// Mode 1 is the LEGACY contract: both operands are BF16-valued, so every product is exact in double and the
+// whole result is the sum in ggml's own sequential order, widened.  It is one thread per output row by
+// construction (`<<<n_out/256, 256>>>`), which the CUDA file's own history calls out as slow; it is kept
+// exact rather than made fast because this is the path `--native-bf16-extra` replaces, not the one it is.
+//
+// fp64 is required for mode 1 (shaderFloat64); a device without it refuses that pipeline, which is the
+// honest answer - f32 would not be the kernel.
+//
+// MODE 0 WRITES ONE WORD (two bf16) A THREAD.  CUDA writes one uint16 a thread, but two GLSL threads writing
+// the two halves of one word is a read-modify-write race, so the halves are paired here; the caller guarantees
+// an even element count (n_embd is 2560), and the count is checked where the call is made.
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;    // 0 = to_bf16, 1 = the legacy BF16xBF16 GEMV
+    int n_in;
+    int n_out;
+    int pad0;
+    uint64_t x, w, y;   // x: F32 (mode 0) | BF16 (mode 1); w: BF16; y: BF16 (mode 0) | F32 (mode 1)
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+float bf16_word(uint64_t base, uint index) {   // base: the word of element 0, i.e. ptr >> 2 for a 4-byte aligned bf16 array
+    const uint word = U32(base).u[index >> 1u];
+    return uintBitsToFloat((((index & 1u) != 0u ? (word >> 16u) : word) & 0xFFFFu) << 16u);
+}
+
+// ggml_compute_fp32_to_bf16: the rounding add is `((i >> 16) & 1) + 0x7FFF` (bit 16 is the lowest kept bit),
+// and a NaN keeps its sign and top mantissa bits with the quiet bit set instead of being carried into -0/inf.
+uint bf16_bits(float v) {
+    const uint i = floatBitsToUint(v);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (i >> 16u) | 64u;
+    return ((i + ((i >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u) >> 16u;
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (pc.mode == 0) {
+        const uint at = 2u * i;                       // one output word: elements at, at+1
+        if (uint(pc.n_in) <= at) return;
+        const uint lo = bf16_bits(F32(pc.x).f[at]);
+        const uint hi = (at + 1u < uint(pc.n_in)) ? bf16_bits(F32(pc.x).f[at + 1u]) : 0u;
+        U32(pc.y).u[i] = lo | (hi << 16u);
+        return;
+    }
+    if (i >= uint(pc.n_out)) return;
+    const uint base = i * uint(pc.n_in);
+    const uint64_t xb = pc.x, wb = pc.w;
+    double acc = 0.0;
+    for (int k = 0; k < pc.n_in; ++k) acc += double(bf16_word(xb, uint(k))) * double(bf16_word(wb, base + uint(k)));
+    F32(pc.y).f[i] = float(acc);
+}

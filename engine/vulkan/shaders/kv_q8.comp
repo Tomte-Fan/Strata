@@ -1,0 +1,284 @@
+// kv_q8.comp - the int8 KV cache's append and gather, kernels/cuda/kv_q8.cu on Vulkan.
+//
+// Two modes, one module, because they are one call pattern: the writer produces the blocks and the reader
+// dequantizes them back to the fp16 scratch attention already reads.
+//
+//   mode 0  append  kv_append_q8_step / kv_append_q8_steps.  One workgroup per (KV head, token, K-or-V), one
+//                   64-thread group per 64-value block (`groups = head_dim / 64`), all groups of a head in ONE
+//                   workgroup so the scale run of a row is written by one lane as whole 32-bit words.  CUDA
+//                   uses grid (n_head_kv, groups, 2) with 64 threads a block and writes one uint16 scale each;
+//                   the layout is identical, but a byte/half-word store would be a read-modify-write race
+//                   between two workgroups sharing a word (two scales per word), which is why the reduction
+//                   and the scale store are grouped here instead.  The arithmetic is unchanged: max |x| over
+//                   the 64 values, scale = f16_rtne_(amax / 127), quantize against the STORED scale, clamp to
+//                   [-127, 127].
+//
+//                   The window's multi-cell form is the same kernel with a token dimension: grid.y is
+//                   `2 * n_tok`, token j reads step + j * step_stride and its rows at kcur / vcur +
+//                   j * cur_stride (CUDA's MULTI template argument).  The single call is the same dispatch
+//                   with n_tok = 1 and both strides 0, so there is one transcription and not two.
+//
+//   mode 1  gather  kv_gather_q8_step.  One invocation per 4 consecutive values of one cell and head, exactly
+//                   the CUDA kernel: the grid is sized by the capacity `max_ids`, the real count comes from
+//                   step[kStepWidth], and invocations past it return.  A 4-value group reads one aligned
+//                   uint32 of codes and one f16 scale (4 divides 64, so all four share the group's scale)
+//                   and stores four halves as two words.
+//
+//   mode 2  fp16 append   kv_append_step (qsa.cu:122): the FP16 pools, one thread a (head, dim) element,
+//                   `f16_from_f32(kcur[i])` into the resident page's cell.  No reduction and no scale - the
+//                   default --kv format's writer.
+//   mode 3  fp16 gather   kv_gather_step (qsa.cu:406): a pure uint2 copy of the selected cells from the pool
+//                   into the fp16 scratch, four halves (8 bytes) an invocation.  No arithmetic at all, so the
+//                   gate is bitwise.
+//
+// The position, the page and the real width come from DEVICE memory (`step`), never from a host argument, so
+// the pair captures into a graph (qsa.hpp's step-state note; a frozen position would write every token to
+// cell 0 silently).
+//
+// Layouts (include/strata/kernels/kv_q8.hpp): codes `[page][kv_head][page_size][head_dim]`, scales
+// `[page][kv_head][page_size][head_dim/64]`, both in the units their C++ types name.  Reading a uint16 array
+// through a uint32 word assumes little-endian storage, as CUDA's `uint16_t*` does on every card this build
+// runs on.
+//
+// The host refuses a populated `KvHostPools` (KV streaming's pinned host mirror is not ported) and accepts the
+// engine's default `&st.host` with every pointer null, which is what a fully resident decode step passes.
+//
+// No subgroup operation is used (the reduction is shared-memory, the four-code pack reads shared memory), so
+// the pipeline is not pinned; the four-byte gather stays inside one subgroup at any wave size because 4
+// divides 32 and 64.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// qsa.hpp's QsaStep: the four int32 words the graph-safe step state holds.  The host wrapper pins these two
+// values against the enum, because this module cannot include the C++ header.
+#define STEP_POS 0
+#define STEP_WIDTH 3
+
+layout(push_constant) uniform Pc {
+    int mode;          // 0 = append, 1 = gather
+    int n_head_kv;
+    int head_dim;
+    int page_size;
+    int groups;        // head_dim / 64
+    int step_stride;   // append: int32 words between two tokens' step records (0 for one token)
+    int cur_stride;    // append: float words between two tokens' kcur / vcur rows (0 for one token)
+    int n_cols;        // fp16 modes: kv_heads * head_dim (the element count of one cell)
+    uint64_t k_q;
+    uint64_t v_q;
+    uint64_t k_scale;
+    uint64_t v_scale;
+    uint64_t table;    // page_table: logical page -> physical page
+    uint64_t b0;       // append: step          gather: ids
+    uint64_t b1;       // append: kcur          gather: step
+    uint64_t b2;       // append: vcur          gather: k_scratch
+    uint64_t b3;       // append: the host copy's k codes (fp16: k_pool) for KV streaming, 0 = none   gather: v_scratch
+    uint64_t h_v;      // append with a host copy: its v codes (fp16: v_pool), k scales, v scales
+    uint64_t h_ks;
+    uint64_t h_vs;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32B { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32B { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32B { float f[]; };
+
+#include "f16_rne.glsl"
+
+// one 64-value group's max |x|; all 256 lanes hit every barrier, inactive groups only skip the work
+shared float red[256];
+shared int sq[256];
+shared uint sscale[4];
+
+// sign-extend one byte of a packed code word
+int s8(uint w, uint byte) { const int v = int((w >> (8u * byte)) & 0xFFu); return v >= 128 ? v - 256 : v; }
+
+void append_cell(uint tid, uint gt, uint group, bool live, int h, bool is_v, uint64_t step_at,
+                 uint64_t kcur_at, uint64_t vcur_at) {
+    const int pos = I32B(step_at).i[STEP_POS];
+    float x = 0.0f;
+    if (live) {
+        const uint at = uint(h) * uint(pc.head_dim) + group * 64u + gt;
+        x = is_v ? F32B(vcur_at).f[at] : F32B(kcur_at).f[at];
+    }
+    red[tid] = live ? abs(x) : 0.0f;
+    barrier();
+    for (int off = 32; off > 0; off >>= 1) {
+        if (live && gt < uint(off)) red[tid] = max(red[tid], red[tid + uint(off)]);
+        barrier();
+    }
+    const float amax = red[group * 64u];
+    int q = 0;
+    uint sbits = 0u;
+    if (live) {
+        // `precise`: CUDA divides amax / 127.0f in IEEE round-to-nearest (kv_q8.cu has no fast-math), so the
+        // driver may not substitute the reciprocal multiply that moves the low bit of a scale
+        const precise float d = amax / 127.0f;
+        sbits = f16_rtne_(d);
+        const float sf = unpackHalf2x16(sbits).x;   // quantize against the STORED scale, as CUDA does
+        if (sf > 0.0f) {
+            const precise float t = x / sf;
+            q = int(roundEven(t));                  // __float2int_rn: nearest, ties to even
+            q = q < -127 ? -127 : (q > 127 ? 127 : q);
+        }
+        sq[tid] = q;
+        if (gt == 0u) sscale[group] = sbits;
+    } else {
+        sq[tid] = 0;
+    }
+    barrier();
+    if (!live) return;
+
+    // KV streaming (kv_q8.cu): the VRAM page only if the block is resident, the host copy (identity layout) always
+    const int page = I32B(pc.table).i[uint(pos / pc.page_size)];
+    const uint hrow = uint(((pos / pc.page_size) * pc.n_head_kv + h) * pc.page_size + pos % pc.page_size);
+    const uint word = (uint(sq[tid]) & 0xFFu) | ((uint(sq[(tid + 1u) & 255u]) & 0xFFu) << 8u) |
+                      ((uint(sq[(tid + 2u) & 255u]) & 0xFFu) << 16u) | ((uint(sq[(tid + 3u) & 255u]) & 0xFFu) << 24u);
+    if (page >= 0) {
+        const uint row = uint((page * pc.n_head_kv + h) * pc.page_size + pos % pc.page_size);
+        // four codes of one word come from four adjacent lanes: one lane writes the packed word
+        if ((gt & 3u) == 0u) {
+            const uint idx = row * uint(pc.head_dim) + group * 64u + gt;
+            if (is_v) U32B(pc.v_q).u[idx >> 2u] = word;
+            else U32B(pc.k_q).u[idx >> 2u] = word;
+        }
+        // one lane writes the row's whole scale run: groups is even, so every row starts on a word
+        if (tid == 0u) {
+            const uint base = row * uint(pc.groups);
+            for (int i = 0; i < pc.groups; i += 2) {
+                const uint sw = sscale[i] | (sscale[i + 1] << 16u);
+                if (is_v) U32B(pc.v_scale).u[(base + uint(i)) >> 1u] = sw;
+                else U32B(pc.k_scale).u[(base + uint(i)) >> 1u] = sw;
+            }
+        }
+    }
+    if (pc.b3 != 0ul) {
+        if ((gt & 3u) == 0u) {
+            const uint idx = hrow * uint(pc.head_dim) + group * 64u + gt;
+            U32B(is_v ? pc.h_v : pc.b3).u[idx >> 2u] = word;
+        }
+        if (tid == 0u) {
+            const uint base = hrow * uint(pc.groups);
+            for (int i = 0; i < pc.groups; i += 2) {
+                const uint sw = sscale[i] | (sscale[i + 1] << 16u);
+                U32B(is_v ? pc.h_vs : pc.h_ks).u[(base + uint(i)) >> 1u] = sw;
+            }
+        }
+    }
+}
+
+void gather_cells() {
+    const int n_ids = I32B(pc.b1).i[STEP_WIDTH];
+    const uint per = uint(pc.head_dim) / 4u;
+    const uint stride = uint(pc.n_head_kv) * per;
+    const uint total = uint(n_ids) * stride;
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;   // the grid is sized by the capacity; the real count is on the device
+
+    const uint id = i / stride;
+    const uint rem = i - id * stride;
+    const uint h = rem / per, q4 = rem - h * per;
+    const int cell = I32B(pc.b0).i[id];
+    const int page = I32B(pc.table).i[uint(cell / pc.page_size)];
+    const uint row = uint((page * pc.n_head_kv + int(h)) * pc.page_size + cell % pc.page_size);
+    const uint d = q4 * 4u;
+    const uint sc = row * uint(pc.groups) + d / 64u;   // 4 divides 64: one scale serves the four values
+
+    const uint kw = U32B(pc.k_q).u[(row * uint(pc.head_dim) + d) >> 2u];
+    const uint vw = U32B(pc.v_q).u[(row * uint(pc.head_dim) + d) >> 2u];
+    const uint ksw = U32B(pc.k_scale).u[sc >> 1u];
+    const uint vsw = U32B(pc.v_scale).u[sc >> 1u];
+    const float ks = unpackHalf2x16((sc & 1u) != 0u ? (ksw >> 16u) : ksw).x;
+    const float vs = unpackHalf2x16((sc & 1u) != 0u ? (vsw >> 16u) : vsw).x;
+
+    const uint kh0 = f16_rtne_(float(s8(kw, 0u)) * ks), kh1 = f16_rtne_(float(s8(kw, 1u)) * ks);
+    const uint kh2 = f16_rtne_(float(s8(kw, 2u)) * ks), kh3 = f16_rtne_(float(s8(kw, 3u)) * ks);
+    const uint vh0 = f16_rtne_(float(s8(vw, 0u)) * vs), vh1 = f16_rtne_(float(s8(vw, 1u)) * vs);
+    const uint vh2 = f16_rtne_(float(s8(vw, 2u)) * vs), vh3 = f16_rtne_(float(s8(vw, 3u)) * vs);
+    const uint dst = (id * uint(pc.n_head_kv) + h) * per + q4;   // four halves = two words
+    U32B(pc.b2).u[dst * 2u] = kh0 | (kh1 << 16u);
+    U32B(pc.b2).u[dst * 2u + 1u] = kh2 | (kh3 << 16u);
+    U32B(pc.b3).u[dst * 2u] = vh0 | (vh1 << 16u);
+    U32B(pc.b3).u[dst * 2u + 1u] = vh2 | (vh3 << 16u);
+}
+
+// qsa.cu:122 - the FP16 writer: one thread a (head, dim) element of this cell.
+void append_fp16() {
+    const int pos = I32B(pc.b0).i[STEP_POS];
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.n_cols)) return;
+    const int h = int(i) / pc.head_dim, d = int(i) - h * pc.head_dim;
+    const int page = I32B(pc.table).i[uint(pos / pc.page_size)];
+    // K and V are SEPARATE pools, each a uint16 row: one half a thread, so two lanes share a 32-bit word and a
+    // plain word store would clobber the neighbour.  The two lanes of a pair take turns (even lane writes the
+    // word from both halves) - the layout is [head][dim], so `d` and `d + 1` are adjacent and share a word.
+    if ((d & 1) == 0) {
+        const uint e = i + 1u;
+        const bool has_e = (d + 1) < pc.head_dim;
+        const uint kh = f16_rtne_(F32B(pc.b1).f[i]);
+        const uint vh = f16_rtne_(F32B(pc.b2).f[i]);
+        const uint kw = has_e ? (kh | (f16_rtne_(F32B(pc.b1).f[e]) << 16u)) : kh;
+        const uint vw = has_e ? (vh | (f16_rtne_(F32B(pc.b2).f[e]) << 16u)) : vh;
+        // KV streaming (qsa.cu): the VRAM page only if the block is resident, the host copy (identity layout) always
+        if (page >= 0) {
+            const uint at = uint((page * pc.n_head_kv + h) * pc.page_size + pos % pc.page_size) * uint(pc.head_dim) + uint(d);
+            U32B(pc.k_q).u[at >> 1u] = kw;
+            U32B(pc.v_q).u[at >> 1u] = vw;
+        }
+        if (pc.b3 != 0ul) {
+            const uint at = uint(((pos / pc.page_size) * pc.n_head_kv + h) * pc.page_size + pos % pc.page_size) *
+                            uint(pc.head_dim) + uint(d);
+            U32B(pc.b3).u[at >> 1u] = kw;
+            U32B(pc.h_v).u[at >> 1u] = vw;
+        }
+    }
+}
+
+// qsa.cu:406 - the FP16 reader: a pure uint2 copy of the selected cells (four halves an invocation).
+void gather_fp16() {
+    const int n_ids = I32B(pc.b1).i[STEP_WIDTH];
+    const uint per = uint(pc.head_dim) / 4u;
+    const uint stride = uint(pc.n_head_kv) * per;
+    const uint total = uint(n_ids) * stride;
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;
+    const uint id = i / stride, rem = i - id * stride;
+    const uint h = rem / per, q4 = rem - h * per;
+    const int cell = I32B(pc.b0).i[id];
+    const int page = I32B(pc.table).i[uint(cell / pc.page_size)];
+    const uint row = uint((page * pc.n_head_kv + int(h)) * pc.page_size + cell % pc.page_size);
+    const uint src = (row * uint(pc.head_dim) + q4 * 4u) >> 1u;   // word index: 4 halves = 2 words
+    const uint dst = ((id * uint(pc.n_head_kv) + h) * per + q4) * 2u;
+    U32B(pc.b2).u[dst] = U32B(pc.k_q).u[src];
+    U32B(pc.b2).u[dst + 1u] = U32B(pc.k_q).u[src + 1u];
+    U32B(pc.b3).u[dst] = U32B(pc.v_q).u[src];
+    U32B(pc.b3).u[dst + 1u] = U32B(pc.v_q).u[src + 1u];
+}
+
+void main() {
+    if (pc.mode == 2) {
+        append_fp16();
+        return;
+    }
+    if (pc.mode == 3) {
+        gather_fp16();
+        return;
+    }
+    if (pc.mode == 1) {
+        gather_cells();
+        return;
+    }
+    const uint tid = gl_LocalInvocationIndex;
+    const uint gt = tid & 63u, group = tid >> 6u;
+    const bool live = tid < uint(pc.groups) * 64u;
+    const int h = int(gl_WorkGroupID.x);
+    // grid.y = 2 * n_tok: the low bit picks K or V, the rest is the token (CUDA's blockIdx.z)
+    const uint wid = gl_WorkGroupID.y;
+    const bool is_v = (wid & 1u) == 1u;
+    const uint64_t j = uint64_t(wid >> 1u);
+    const uint64_t step_at = pc.b0 + j * uint64_t(pc.step_stride) * uint64_t(4);
+    const uint64_t kcur_at = pc.b1 + j * uint64_t(pc.cur_stride) * uint64_t(4);
+    const uint64_t vcur_at = pc.b2 + j * uint64_t(pc.cur_stride) * uint64_t(4);
+    append_cell(tid, gt, group, live, h, is_v, step_at, kcur_at, vcur_at);
+}

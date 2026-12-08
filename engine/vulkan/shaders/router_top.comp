@@ -1,0 +1,101 @@
+// router_top.comp - native_router.cu's `route`: the 512-expert / top-10 softmax router.
+//
+// CUDA launches `<<<1, dim3(32, 8)>>>` and only row zero of the block works (the other seven are the multi-token
+// kernel's).  This module is 256 threads with `tid = y*32 + x`, so the same 32 lanes are lanes 0..31 of subgroup
+// zero - which is why the runtime PINS 32 here: every reduction is `__shfl_xor_sync(.., 32)`.
+//
+// The arithmetic, in order: 16 values a lane (512 experts), the max over them then the xor tree, `expf(v-max)`,
+// the sum and its reciprocal, `values *= reciprocal` with a NaN mapped to -FLT_MAX, then TEN selection rounds.
+// A round takes each lane's best over its 16 (`>` only, so the lowest index of a tie inside a lane wins), then
+// the xor tree with the explicit tie rule `other > best || (other == best && other_id < expert)`, then the
+// winner's lane erases its value and records `ids[rank]` and adds to `selected_sum` - BY WINNING EXPERT LANE,
+// not by rank, which the CUDA comment says is deliberate.  `selected` is lane r's rank-r value, and the weights
+// are `selected / max(sum, 6.103515625e-5)` - the clamp is 2^-14.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_tok;      // 1: the decode token (route); > 1: the window's rows (route_multi, 8 tokens a launch)
+    int pad0;
+    int pad1;
+    int pad2;
+    uint64_t logits, ids, weights;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+float warp_max_xor(float v) {
+    for (int off = 16; off > 0; off >>= 1) v = max(v, subgroupShuffleXor(v, uint(off)));
+    return v;
+}
+float warp_sum_xor(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleXor(v, uint(off));
+    return v;
+}
+
+void main() {
+    // ONE WARP A TOKEN is CUDA's shape for both entry points: `route` launches <<<1, dim3(32,8)>>> and only row
+    // zero works; `route_multi` launches <<<(n+7)/8, dim3(32,8)>>> and every row is a token.  Here workgroup x is
+    // the token, so 8 workgroups are the multi form's one block of 8 rows and one workgroup is `route`.
+    const uint t = gl_LocalInvocationIndex;
+    if ((t >> 5u) != 0u) return;   // one warp a workgroup: rows 1..7 of the CUDA block are other tokens here
+    const uint lane = t & 31u;
+    const uint tok = gl_WorkGroupID.x;
+    if (int(tok) >= pc.n_tok) return;
+    F32 logits = F32(pc.logits + uint64_t(tok) * uint64_t(512 * 4));
+    I32 ids = I32(pc.ids + uint64_t(tok) * uint64_t(10 * 4));
+    F32 weights = F32(pc.weights + uint64_t(tok) * uint64_t(10 * 4));
+
+    float values[16];
+    for (int i = 0; i < 16; ++i) values[i] = logits.f[lane + uint(i) * 32u];
+
+    float maximum = -uintBitsToFloat(0x7F800000u);   // -INFINITY
+    for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max_xor(maximum);
+
+    float sum = 0.0f;
+    for (int i = 0; i < 16; ++i) {
+        values[i] = exp(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum_xor(sum);
+    for (int i = 0; i < 16; ++i) {
+        values[i] *= reciprocal;
+        if (isnan(values[i])) values[i] = -3.402823466e38f;   // -FLT_MAX
+    }
+
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < 10; ++rank) {
+        float best = values[0];
+        int expert = int(lane);
+        for (int i = 1; i < 16; ++i) {
+            if (values[i] > best) {
+                best = values[i];
+                expert = int(lane) + i * 32;
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) {
+            const float other = subgroupShuffleXor(best, uint(off));
+            const int other_id = int(subgroupShuffleXor(float(expert), uint(off)));
+            if (other > best || (other == best && other_id < expert)) {
+                best = other;
+                expert = other_id;
+            }
+        }
+        if ((expert & 31) == int(lane)) {
+            values[expert / 32] = -uintBitsToFloat(0x7F800000u);   // -INFINITY
+            ids.i[rank] = expert;
+            // Deliberately accumulate by WINNING EXPERT lane, not output rank.
+            selected_sum += best;
+        }
+        if (rank == int(lane)) selected = best;
+    }
+    selected_sum = max(warp_sum_xor(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < 10u) weights.f[lane] = selected * inverse_selected_sum;
+}

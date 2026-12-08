@@ -1,0 +1,76 @@
+// norm_qsa.comp - the two QSA RMS norms of kernels/cuda/native_qsa.cu: native_qsa_rms_norm_weighted
+// and native_qsa_rms_norm_grouped.
+//
+// One workgroup per row, exactly as `norm<BlockSize>` / `norm_grouped<BlockSize>`: every participating thread
+// accumulates its stride-`block` share, the warp xor-tree reduces (native_qsa.cu's `warp_sum`, 16,8,4,2,1), the
+// warp leaders meet in shared memory, the first `block/32` lanes reduce again, and every thread writes
+// `scale * input[c] * gamma[c]` - scale from lane 0's reciprocal, one association, in that order.
+//
+// **`block` IS A PUSH CONSTANT, NOT THE WORKGROUP SIZE.**  native_qsa.cu picks 256 threads below 1024 columns
+// and 1024 at or above it, and the block size IS the accumulation stride, so the two choices sum the row in
+// different orders.  This module always launches 1024 threads and lets `block` select 256 or 1024 at run time:
+// with 256, threads 256..1023 contribute a zero and sum nothing, so the tree is bit-for-bit the 256-thread
+// kernel's - including the second stage, which reads `block/32` leaders and zeroes the rest exactly as CUDA's
+// `lane < BlockSize / 32 ? sums[lane] : 0.0f` does.
+//
+// mode 0: gamma is `cols` floats (row r reads all of it).  mode 1: gamma is `groups * cols`, row r reads the
+// slice of group r % groups - norm_grouped's one line of difference.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;      // 0 weighted (gamma = cols), 1 grouped (gamma = groups * cols)
+    int cols;
+    int groups;
+    int block;     // 256 or 1024: the accumulation stride AND the number of participating threads
+    float eps;
+    int pad0;
+    uint64_t src;    // rows x cols   (`in` is a keyword: the fields are src/dst, the order is what matters)
+    uint64_t gamma;
+    uint64_t dst;    // rows x cols (may be the same allocation as src)
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+float warp_sum_xor(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleXor(v, uint(off));
+    return v;
+}
+
+shared float sums[1024 / 32];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint bench = uint(pc.block);
+    const uint lane = tid % 32u;
+    const uint row = gl_WorkGroupID.x;
+    const uint off = row * uint(pc.cols);   // 32-bit index: the dispatcher refuses rows*cols beyond 2^32
+
+    F32 src = F32(pc.src), dst = F32(pc.dst), g = F32(pc.gamma);
+    const uint goff = pc.mode == 1 ? (row % uint(pc.groups)) * uint(pc.cols) : 0u;
+
+    // Threads beyond `block` must contribute nothing: they would otherwise re-sum a share of the row.
+    float partial = 0.0f;
+    if (tid < bench)
+        for (int c = int(tid); c < pc.cols; c += int(bench)) {
+            const float v = src.f[off + uint(c)];
+            partial = fma(v, v, partial);
+        }
+
+    partial = warp_sum_xor(partial);
+    if (lane == 0u) sums[tid / 32u] = partial;
+    barrier();
+    // native_qsa.cu: `partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;` then one more warp sum.
+    partial = lane < bench / 32u ? sums[lane] : 0.0f;
+    partial = warp_sum_xor(partial);
+
+    const float mean = partial / float(pc.cols);
+    const float scale = 1.0 / sqrt(mean + pc.eps);   // see rms_norm.comp: IEEE 1/sqrt, not rsqrtf's approximation
+    if (tid < bench)
+        for (int c = int(tid); c < pc.cols; c += int(bench))
+            dst.f[off + uint(c)] = scale * src.f[off + uint(c)] * g.f[goff + uint(c)];
+}

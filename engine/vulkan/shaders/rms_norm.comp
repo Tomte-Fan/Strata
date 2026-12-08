@@ -1,0 +1,66 @@
+// rms_norm.comp - rms_norm_weighted of kernels/elementwise.cu.
+//
+// The CUDA shape is kept exactly: ONE WARP PER ROW, lane-strided accumulation, `__shfl_down_sync`'s 16,8,4,2,1
+// tree, lane 0 computing `rsqrtf(mean + eps)` and broadcasting the reciprocal so all 32 lanes multiply by the
+// same bits, then `(w ? x*w : x) * inv`.  That last association is the reference's: the weight multiplies before
+// the reciprocal does, one rounding each.
+//
+// The runtime pins this module to 32 lanes (VK_EXT_subgroup_size_control).  The row guard is the bug
+// elementwise.cu's comment records (rows not a multiple of the warps per block wrote past the end), so it is
+// here too: a block is 8 warps and the guard is per row, not per block.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int has_w;     // 1 when `w` is the weight row, 0 when the CUDA call passed nullptr
+    int64_t rows;
+    int64_t cols;
+    float eps;
+    uint64_t x;    // rows x cols, in place
+    uint64_t w;    // cols
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+// elementwise.cu's reduction, lane for lane: `for (off = 16; off > 0; off >>= 1) acc += __shfl_down_sync`.
+float warp_sum_down(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleDown(v, uint(off));
+    return v;
+}
+
+void main() {
+    const uint64_t row = uint64_t(gl_WorkGroupID.x) * (gl_WorkGroupSize.x / 32u) + uint64_t(gl_SubgroupID);
+    if (row >= uint64_t(pc.rows)) return;   // see the row guard above
+    const uint lane = gl_SubgroupInvocationID;
+
+    F32 x = F32(pc.x);
+    F32 w = F32(pc.w);
+    // a buffer_reference array indexes with a 32-bit integer (glslc refuses a 64-bit one), and these rows are
+    // small: the dispatcher refuses rows*cols beyond 2^32.
+    const uint base = uint(row) * uint(pc.cols);
+
+    float acc = 0.0f;
+    for (int c = int(lane); c < pc.cols; c += 32) {
+        const float v = x.f[base + uint(c)];
+        acc = fma(v, v, acc);   // elementwise.cu's `acc += r[c]*r[c]` as nvcc contracts it
+    }
+    acc = warp_sum_down(acc);
+
+    float inv = 0.0f;
+    // 1/sqrt, not inversesqrt: CUDA's rsqrtf is an approximation (<= 2 ulp) and the device's inversesqrt is
+    // another one, so neither can be held to a bit-exact reference.  The IEEE composition is the same
+    // quantity, computed the same way on both sides of the gate.
+    if (lane == 0u) inv = 1.0 / sqrt(acc / float(pc.cols) + pc.eps);
+    inv = subgroupBroadcast(inv, 0u);
+
+    for (int c = int(lane); c < pc.cols; c += 32) {
+        const uint at = base + uint(c);
+        x.f[at] = (pc.has_w != 0 ? x.f[at] * w.f[uint(c)] : x.f[at]) * inv;
+    }
+}

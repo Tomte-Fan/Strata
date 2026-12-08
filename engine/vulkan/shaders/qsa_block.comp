@@ -1,0 +1,189 @@
+// qsa_block.comp - the QSA prompt's block selection (the last of the prompt's path):
+// kernels/cuda/qsa_select.cu's block_scores_kernel and block_topk_kernel.
+//
+//   mode 0  scores  one warp a block: the 128-wide pooled key (or the `dead` key for the incomplete block n_bid)
+//                   against the query's four indexer heads, each dot through CUDA's 32-lane XOR tree, relu per
+//                   head, summed.  The incomplete block takes +1e9 when n_kv % R != 0, so it is always selected.
+//   mode 1  topk    one workgroup a query: a weighted radix select over the block scores - weights R a completed
+//                   block and n_kv - n_bid*R for the last one - 8 bits a pass, the largest threshold whose
+//                   weight reaches the selection width, then the cells at or above it in block order.
+//
+// The scores are the warp kernel's, not the tensor-core one: `qsa_block_scores_tc` answers false on this backend
+// (no mma.sync, no TF32), which is its own contract - the caller then runs this kernel, exactly as the CUDA's
+// fallback chain is written.  `qsa_block_topk`'s register/wide/cluster variants are documented as producing the
+// same ids, so the one-CTA kernel is the one ported.
+//
+// Pins 32: the score's dot is CUDA's 32-lane xor tree.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define IDX_DIM 128
+#define IDX_HEADS 4
+#define RB 4
+#define SCORE_WARPS 8
+#define TOPK_T 256
+#define STEP_NKV 1
+#define STEP_NBID 2
+#define STEP_WIDTH 3
+#define STEP_COUNT 4
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int pad0;
+    int64_t max_blocks;
+    int64_t cap;
+    uint64_t pooled, dead, q_idx, steps, dst;   // `out` is a GLSL keyword
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+shared int hist[256];
+shared int s_a[TOPK_T];
+shared int s_b[TOPK_T];
+shared int s_digit;
+shared int s_above;
+
+// qsa_select.cu:30 - a float's order, monotone in the unsigned domain, NaN lowest
+uint order_key(float s) {
+    const float v = s + 0.0f;
+    if (!(v == v)) return 0u;
+    const uint b = floatBitsToUint(v);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+int step(int64_t qi, int which) { return I32(pc.steps).i[uint(qi * int64_t(STEP_COUNT) + int64_t(which))]; }
+
+void scores() {
+    const uint tid = gl_LocalInvocationIndex, lane = tid & 31u;
+    const int64_t qi = int64_t(gl_WorkGroupID.y);
+    const int64_t n_kv = step(qi, STEP_NKV), n_bid = step(qi, STEP_NBID);
+    const int64_t b = int64_t(gl_WorkGroupID.x) * int64_t(SCORE_WARPS) + int64_t(tid >> 5u);
+    if (b > n_bid || b >= pc.max_blocks) return;
+    const uint64_t key = b == n_bid ? pc.dead : pc.pooled + uint64_t(b) * uint64_t(IDX_DIM) * 4u;
+    float k[4];
+    for (int j = 0; j < 4; ++j) k[j] = F32(key).f[lane * 4u + uint(j)];
+    float score = 0.0f;
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const uint m = uint(h * IDX_DIM) + lane * 4u;
+        float d = k[0] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m))] +
+                  k[1] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m + 1u))] +
+                  k[2] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m + 2u))] +
+                  k[3] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m + 3u))];
+        for (int o = 16; o > 0; o >>= 1) d += subgroupShuffleXor(d, uint(o));
+        score += d > 0.0f ? d : 0.0f;
+    }
+    if (lane == 0u) {
+        if (b == n_bid && (n_kv % int64_t(RB)) != 0) score += 1e9f;
+        F32(pc.dst).f[uint(qi * pc.max_blocks + b)] = score;
+    }
+}
+
+void topk() {
+    const uint t = gl_LocalInvocationIndex;
+    const int64_t qi = int64_t(gl_WorkGroupID.x);
+    const int64_t n_kv = step(qi, STEP_NKV), n_bid = step(qi, STEP_NBID), width = step(qi, STEP_WIDTH);
+    I32 Ids = I32(pc.dst);
+    // mode 1 reuses the `pooled` slot for the SCORES and `dst` for the ids (the two shapes never run together)
+    const uint64_t scores = pc.pooled;
+    if (n_kv <= width) {   // everything is selected: the identity, ascending
+        for (int64_t j = int64_t(t); j < n_kv; j += int64_t(TOPK_T)) Ids.i[uint(qi * pc.cap + j)] = int(j);
+        return;
+    }
+    const int64_t nb = n_bid + 1;   // blocks 0..n_bid, the last possibly empty
+    const int64_t per = (nb + int64_t(TOPK_T) - 1) / int64_t(TOPK_T);
+    const int64_t b0 = int64_t(t) * per;
+    const int64_t b1 = (b0 + per < nb) ? b0 + per : nb;
+    // weights: R for a completed block, n_kv - n_bid*R for the block n_bid
+    // radix select: the largest key thr with (cells with key >= thr) >= width, 8 bits at a time
+    uint prefix = 0u;
+    int above = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[t] = 0;
+        barrier();
+        const uint hi_mask = shift == 24 ? 0u : (0xFFFFFFFFu << uint(shift + 8));
+        for (int64_t b = b0; b < b1; ++b) {
+            const int w = int(b < n_bid ? RB : (n_kv - n_bid * int64_t(RB)));
+            if (w == 0) continue;
+            const uint k = order_key(F32(scores).f[uint(qi * pc.max_blocks + b)]);
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(hist[(k >> uint(shift)) & 255u], w);
+        }
+        barrier();
+        if (t == 0u) {
+            int cum = above, d = 255;
+            for (; d > 0; --d) {
+                if (cum + hist[d] >= int(width)) break;
+                cum += hist[d];
+            }
+            s_digit = d;
+            s_above = cum;
+        }
+        barrier();
+        prefix |= uint(s_digit) << uint(shift);
+        above = s_above;
+        barrier();
+    }
+    const uint thr = prefix;
+    const int64_t eq_budget = width - int64_t(above);
+    int gt = 0, eq = 0;
+    for (int64_t b = b0; b < b1; ++b) {
+        const int w = int(b < n_bid ? RB : (n_kv - n_bid * int64_t(RB)));
+        if (w == 0) continue;
+        const uint k = order_key(F32(scores).f[uint(qi * pc.max_blocks + b)]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+    s_a[t] = gt;
+    s_b[t] = eq;
+    barrier();
+    if (t == 0u) {
+        int ag = 0, ae = 0;
+        for (int i = 0; i < TOPK_T; ++i) {
+            const int g = s_a[i], e = s_b[i];
+            s_a[i] = ag;
+            s_b[i] = ae;
+            ag += g;
+            ae += e;
+        }
+    }
+    barrier();
+    const int64_t eq_before = int64_t(s_b[t]);
+    int64_t my_eq = eq_budget - eq_before;
+    if (my_eq < 0) my_eq = 0;
+    if (my_eq > int64_t(eq)) my_eq = int64_t(eq);
+    const int sel = gt + int(my_eq);
+    barrier();
+    s_a[t] = sel;
+    barrier();
+    if (t == 0u) {
+        int a = 0;
+        for (int i = 0; i < TOPK_T; ++i) {
+            const int c = s_a[i];
+            s_a[i] = a;
+            a += c;
+        }
+    }
+    barrier();
+    int64_t wpos = int64_t(s_a[t]);
+    int64_t eq_left = my_eq;
+    for (int64_t b = b0; b < b1; ++b) {
+        const int w = int(b < n_bid ? RB : (n_kv - n_bid * int64_t(RB)));
+        if (w == 0) continue;
+        const uint k = order_key(F32(scores).f[uint(qi * pc.max_blocks + b)]);
+        if (k > thr) {
+            for (int c = 0; c < w; ++c) Ids.i[uint(qi * pc.cap + wpos++)] = int(b * int64_t(RB) + int64_t(c));
+        } else if (k == thr) {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left)
+                Ids.i[uint(qi * pc.cap + wpos++)] = int(b * int64_t(RB) + int64_t(c));
+        }
+    }
+}
+
+void main() {
+    if (pc.mode == 1) topk();
+    else scores();
+}

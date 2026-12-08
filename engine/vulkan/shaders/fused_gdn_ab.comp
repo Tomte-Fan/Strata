@@ -1,0 +1,102 @@
+// fused_gdn_ab.comp - fused_gdn_ab of kernels/cuda/fused_gdn.cu: the GDN layer's alpha and beta
+// projections against the FP32 activation, with their epilogues in the same kernel.
+//
+//   beta  = sigmoid(acc)                    (ssm_beta.weight)
+//   gate  = softplus(acc + dt) * ssm_a      (ssm_alpha.weight)
+//
+// One warp per row, eight rows a 256-thread workgroup, CUDA's shape.  The weights are packed BF16: each uint32
+// holds two half words, and CUDA turns them into floats by `w << 16` (the low element) and `w & 0xffff0000`
+// (the high one) - a left shift into the f32 exponent, NOT a half decode.  The activation is read as float4s
+// at j*8, eight values a uint4, and the lane strides j = lane, lane + 32, ... exactly as the CUDA kernel.
+//
+// softplus matches `v > 20 ? v : log1pf(exp(v))`; GLSL has no log1p, so the shader uses
+// log1p(x) = 2 atanh(x / (2 + x)) as a series for x <= 1 and log(1 + x) above.  The v <= 20 branch means
+// x = exp(v) <= 4.85e8; the series keeps the very negative branch (x tiny) that log(1 + x) would flush to 0.
+//
+// Pins 32: the dot reduction is CUDA's 32-lane XOR tree.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n;       // n_embd
+    int h_v;     // ssm_v_heads: rows 0..h_v-1 are alpha, rows h_v..2*h_v-1 beta
+    int n_tok;   // tokens (1..8; 0 = 1): x, gate and beta at strides n and h_v - gdn_ab_multi's window in one dispatch
+    int pad1;
+    uint64_t x, wa, wb, dt, ssm_a, gate, beta;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+float warp_sum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+// log1p(x) for x >= 0: 2 atanh(x/(2+x)) for x <= 1, log(1+x) above (where 1+x keeps the argument's precision)
+float log1p_(float x) {
+    if (x > 1.0f) return log(1.0f + x);
+    const float t = x / (2.0f + x);
+    const float t2 = t * t;
+    float p = t, s = t;
+    p *= t2; s += p / 3.0f;
+    p *= t2; s += p / 5.0f;
+    p *= t2; s += p / 7.0f;
+    p *= t2; s += p / 9.0f;
+    p *= t2; s += p / 11.0f;
+    p *= t2; s += p / 13.0f;
+    return 2.0f * s;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int row = int(gl_WorkGroupID.x) * 8 + int(tid >> 5u);
+    const uint lane = tid & 31u;
+    if (row >= 2 * pc.h_v) return;
+    const bool is_beta = row >= pc.h_v;
+    const int r = is_beta ? row - pc.h_v : row;
+    const uint base = uint(r) * uint(pc.n) / 2u;   // the row starts on a u32 word (n is a multiple of 8)
+    const int T = clamp(pc.n_tok, 1, 8);
+    // each token's sum is the single-token kernel's: the same fmas in the same order (j ascending), only the weight
+    // words are read once for all the tokens
+    float acc[8];
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+    const int groups = pc.n / 8;
+    for (int j = int(lane); j < groups; j += 32) {
+        const uint w0 = U32(is_beta ? pc.wb : pc.wa).u[base + uint(j) * 4u + 0u];
+        const uint w1 = U32(is_beta ? pc.wb : pc.wa).u[base + uint(j) * 4u + 1u];
+        const uint w2 = U32(is_beta ? pc.wb : pc.wa).u[base + uint(j) * 4u + 2u];
+        const uint w3 = U32(is_beta ? pc.wb : pc.wa).u[base + uint(j) * 4u + 3u];
+        for (int t = 0; t < 8; ++t) {
+            if (t >= T) break;
+            const uint xa = uint(t) * uint(pc.n) + uint(j) * 8u;
+            float a = acc[t];
+            a = fma(uintBitsToFloat(w0 << 16u), F32(pc.x).f[xa + 0u], a);
+            a = fma(uintBitsToFloat(w0 & 0xFFFF0000u), F32(pc.x).f[xa + 1u], a);
+            a = fma(uintBitsToFloat(w1 << 16u), F32(pc.x).f[xa + 2u], a);
+            a = fma(uintBitsToFloat(w1 & 0xFFFF0000u), F32(pc.x).f[xa + 3u], a);
+            a = fma(uintBitsToFloat(w2 << 16u), F32(pc.x).f[xa + 4u], a);
+            a = fma(uintBitsToFloat(w2 & 0xFFFF0000u), F32(pc.x).f[xa + 5u], a);
+            a = fma(uintBitsToFloat(w3 << 16u), F32(pc.x).f[xa + 6u], a);
+            a = fma(uintBitsToFloat(w3 & 0xFFFF0000u), F32(pc.x).f[xa + 7u], a);
+            acc[t] = a;
+        }
+    }
+    for (int t = 0; t < 8; ++t) {
+        if (t >= T) break;
+        const float sum = warp_sum(acc[t]);
+        if (lane != 0u) continue;
+        const uint o = uint(t) * uint(pc.h_v) + uint(r);
+        if (is_beta) {
+            F32(pc.beta).f[o] = 1.0f / (1.0f + exp(-sum));
+        } else {
+            const float v = sum + F32(pc.dt).f[uint(r)];
+            const float sp = v > 20.0f ? v : log1p_(exp(v));
+            F32(pc.gate).f[o] = sp * F32(pc.ssm_a).f[uint(r)];
+        }
+    }
+}

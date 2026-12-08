@@ -1,0 +1,60 @@
+// fused_gdn_conv_l2.comp - fused_gdn_conv_l2 of kernels/cuda/fused_gdn.cu: the GDN layer's 4-tap
+// causal conv + SiLU over all channels, then the L2 norm of each of the first `qk_heads` 128-channel heads.
+//
+// One workgroup per 128-channel head, 128 threads, exactly the CUDA kernel: channel c reads its own history
+// cell (hist[c*3 .. +2]) and the four conv weights (w[c*4 .. +3]), writes the updated history, applies SiLU,
+// and for the q and k heads divides by sqrt(sum of squares + eps) (the sum is over the head's 128 channels, not
+// a mean).  The v heads (block >= qk_heads) skip the norm; the branch is uniform per workgroup, so its barrier
+// is safe.
+//
+// The conv sum is written as the CUDA source writes it; the gate bounds the exp/inversesqrt class rather than
+// claiming bits.  Pins 32: the L2 sum is CUDA's 32-lane XOR tree.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int channels;
+    int qk_heads;   // 2 * ssm_k_heads: q then k
+    float eps;
+    int pad0;
+    uint64_t history, qkv, conv_w, h;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+shared float part[4];
+
+float warp_sum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int block = int(gl_WorkGroupID.x);
+    const int c = block * 128 + int(tid);
+    if (c >= pc.channels) return;
+    const uint u = uint(c);
+    F32 hist = F32(pc.history);
+    const float v0 = hist.f[u * 3u], v1 = hist.f[u * 3u + 1u], v2 = hist.f[u * 3u + 2u];
+    const float x = F32(pc.qkv).f[u];
+    const float sum = v0 * F32(pc.conv_w).f[u * 4u] + v1 * F32(pc.conv_w).f[u * 4u + 1u] +
+                      v2 * F32(pc.conv_w).f[u * 4u + 2u] + x * F32(pc.conv_w).f[u * 4u + 3u];
+    hist.f[u * 3u] = v1;
+    hist.f[u * 3u + 1u] = v2;
+    hist.f[u * 3u + 2u] = x;
+    float y = sum / (1.0f + exp(-sum));   // SiLU
+    if (block < pc.qk_heads) {
+        float sq = y * y;
+        sq = warp_sum(sq);
+        if ((tid & 31u) == 0u) part[tid >> 5u] = sq;
+        barrier();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        y *= inversesqrt(ss + pc.eps);
+    }
+    F32(pc.h).f[u] = y;
+}

@@ -1,0 +1,95 @@
+// native_rope.comp - native_rope_apply of kernels/cuda/native_rope.cu, the analytic rotation.
+//
+// One invocation per (row, pair), the shape the CUDA kernel launches: grid.y is the row, grid.x covers head_dim/2
+// pairs with 128 threads.  A pair at or past n_rot/2 belongs to the untouched tail and only copies.
+//
+// The angle is native_rope.cu's: `theta_extrap = mrope_pos(pos) * pow(theta_scale, pair)` with theta_scale
+// computed on the HOST (`powf(freq_base, -2/n_rot)`, as that launcher does), then `rope_scaled_angle` - the
+// interpolation `freq_scale * theta`, the YaRN ramp mix when ext_factor != 0, and the mscale magnitude including
+// ggml's log term.  Transcribed from rope_scaling.hpp line for line, including the 0.001 floor in the ramp.
+//
+// `use_tab` is the TAB path (STRATA_ROPE_TABLE=1): when the session registered a table built with this scaling,
+// cos and sin come from it instead of from cos()/sin(), which is what makes the table path bit-exact against the
+// float64 reference.  The CUDA build compiles that read out of the default kernel; here it is one branch, because
+// this backend has one module per kernel rather than a template pair.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int head_dim;
+    int n_rot;
+    int use_tab;
+    int tab_max;
+    float theta_scale;
+    float freq_scale;
+    float corr_low;
+    float corr_high;
+    float ext_factor;
+    float mscale;
+    uint64_t x, dst, pos, mtab, tab_cos, tab_sin;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+// mrope_pos (mrope.hpp): the vision path's per-cell table, three positions per sequence position.
+// (An `if`, not a ternary: this glslc cannot parse a buffer_reference constructor inside `? :`.)
+int mrope_pos(int p, int pair) {
+    if (pc.mtab == uint64_t(0)) return p;
+    return I32(pc.mtab).i[uint(p) * 3u + uint(pair % 3)];
+}
+
+// rope_scaling.hpp's rope_yarn_ramp, verbatim (its 0.001 floor included: corr_dims can produce low == high).
+float rope_yarn_ramp(float low, float high, int pair) {
+    const float y = (float(pair) - low) / (high - low > 0.001f ? high - low : 0.001f);
+    const float clamped = y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y);
+    return 1.0f - clamped;
+}
+
+// rope_scaling.hpp's rope_scaled_angle, verbatim, including the mscale handling.
+void rope_scaled_angle(float theta_extrap, int pair, out float cos_out, out float sin_out) {
+    float theta = pc.freq_scale * theta_extrap;
+    float mscale = pc.mscale;
+    if (pc.ext_factor != 0.0f) {
+        const float ramp_mix = rope_yarn_ramp(pc.corr_low, pc.corr_high, pair) * pc.ext_factor;
+        theta = theta * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * log(1.0f / pc.freq_scale);
+    }
+    cos_out = cos(theta) * mscale;
+    sin_out = sin(theta) * mscale;
+}
+
+void main() {
+    const uint row = gl_WorkGroupID.y;
+    const uint pair = gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex;
+    if (pair >= uint(pc.head_dim / 2)) return;
+    F32 x = F32(pc.x);
+    F32 o = F32(pc.dst);
+    const uint start = row * uint(pc.head_dim);
+
+    if (pair >= uint(pc.n_rot / 2)) {   // the partial rotation's tail
+        if (pc.x != pc.dst) {
+            o.f[start + 2u * pair] = x.f[start + 2u * pair];
+            o.f[start + 2u * pair + 1u] = x.f[start + 2u * pair + 1u];
+        }
+        return;
+    }
+
+    const int p = mrope_pos(I32(pc.pos).i[row], int(pair));
+    float c, s;
+    if (pc.use_tab != 0 && p >= 0 && p < pc.tab_max) {
+        const uint at = uint(p) * 32u + pair;   // n_rot is 64 on this path, so a table row is 32 pairs
+        c = F32(pc.tab_cos).f[at];
+        s = F32(pc.tab_sin).f[at];
+    } else {
+        rope_scaled_angle(float(p) * pow(pc.theta_scale, float(pair)), int(pair), c, s);
+    }
+
+    const float a = x.f[start + pair];
+    const float b = x.f[start + pair + uint(pc.n_rot / 2)];
+    o.f[start + pair] = fma(a, c, -(b * s));
+    o.f[start + pair + uint(pc.n_rot / 2)] = fma(a, s, b * c);
+}

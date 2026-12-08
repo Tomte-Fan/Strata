@@ -1,0 +1,55 @@
+// fwht256.comp - fwht256_cuda of kernels/cuda/kv_q4.cu: the orthonormal 256-point Walsh-
+// Hadamard transform that `--kv q4_0` and K8V4 put around K/V, the query and the attention output.
+//
+// One workgroup (32 lanes) per row, exactly CUDA's one warp per row: lane `l` holds elements l, l+32, ... in
+// eight registers, the low five index bits move across lanes with the XOR butterfly (h = 1, 2, 4, 8, 16) and
+// the high three across each lane's registers (h = 32, 64, 128).  The scale is 1/sqrt(256) = 1/16, applied
+// first, so H is orthonormal and its own inverse.
+//
+// The shuffle pairing is CUDA's `__shfl_xor_sync` lane for lane, so the module PINS 32 (a wave64 subgroup
+// would exchange different lanes).  The gate compares against a host transcription of the same warp.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int64_t rows;
+    uint64_t src;
+    uint64_t dst;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (int64_t(row) >= pc.rows) return;
+    const uint lane = gl_LocalInvocationIndex;
+    F32 x = F32(pc.src);
+    F32 o = F32(pc.dst);
+    const uint base = row * 256u;   // a buffer_reference array takes a 32-bit index
+
+    float reg[8];
+    for (int i = 0; i < 8; ++i) reg[i] = x.f[base + uint(i) * 32u + lane] * 0.0625f;   // 1/16, as the launcher
+
+    for (uint h = 1u; h < 32u; h <<= 1u) {   // the low five index bits, across lanes
+        for (int j = 0; j < 8; ++j) {
+            const float val = reg[j];
+            const float other = subgroupShuffleXor(val, h);
+            reg[j] = (lane & h) == 0u ? val + other : other - val;
+        }
+    }
+    for (uint h = 32u; h < 256u; h <<= 1u) {   // the high three, across each lane's registers
+        const int step = int(h / 32u);
+        for (int j = 0; j < 8; j += 2 * step) {
+            for (int k = 0; k < step; ++k) {
+                const float a = reg[j + k], b = reg[j + k + step];
+                reg[j + k] = a + b;
+                reg[j + k + step] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 8; ++i) o.f[base + uint(i) * 32u + lane] = reg[i];
+}

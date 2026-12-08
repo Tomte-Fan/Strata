@@ -1,0 +1,53 @@
+// logits_nonfinite.comp - kernels/cuda/verify_kernels.cu's logits_nonfinite_kernel on Vulkan.
+//
+// #879's guard: flags[row * 16 + b] = 1 when slice b of the row's n logits holds a NaN or an infinity.  Grid
+// (16, rows), 256 threads: each thread's strided OR over its slice, then the block's OR through shared memory.
+// The test is on the BITS (exponent all ones), as CUDA's `__float_as_uint(...) & 0x7f800000u` is, so a fast-math
+// re-association cannot fold it away.
+//
+// No pin: an OR is associative and commutative, so any reduction order is the same answer (CUDA's
+// `__syncthreads_or` is a block-wide OR with no order to reproduce).
+//
+// The destination is a BINDING, not a buffer reference: the verify window's flag array is pinned host memory
+// (mapped, `cudaHostGetDevicePointer` is the identity here), which has no device address.  A descriptor at
+// offset 0 with the byte offset in the push block serves a device allocation and a host import alike.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define NONFINITE_BLOCKS 16
+
+layout(push_constant) uniform Pc {
+    int n;         // logits a row
+    int per_block; // (n + 15) / 16, the CUDA launcher's slice
+    uint flag_off; // byte offset of the flag row inside the bound array
+    int pad0;
+    uint64_t logits;
+} pc;
+
+layout(std430, binding = 1) buffer FLAGS { uint flags[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32B { float f[]; };
+
+shared uint ored[256];
+
+void main() {
+    const int row = int(gl_WorkGroupID.y), b = int(gl_WorkGroupID.x);
+    const uint tid = gl_LocalInvocationIndex;
+    const int lo = b * pc.per_block;
+    const int hi = min(pc.n, lo + pc.per_block);
+    const uint base = uint(row) * uint(pc.n);
+    uint bad = 0u;
+    for (int v = lo + int(tid); v < hi; v += 256)
+        bad |= ((floatBitsToUint(F32B(pc.logits).f[base + uint(v)]) & 0x7f800000u) == 0x7f800000u) ? 1u : 0u;
+    ored[tid] = bad;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (int(tid) < s) ored[tid] |= ored[tid + uint(s)];
+        barrier();
+    }
+    if (tid == 0u)
+        flags[(pc.flag_off >> 2u) + uint(row) * uint(NONFINITE_BLOCKS) + uint(b)] = ored[0] != 0u ? 1u : 0u;
+}

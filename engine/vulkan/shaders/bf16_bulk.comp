@@ -1,0 +1,41 @@
+// bf16_bulk.comp - elementwise.cu's to_bf16_kernel, behind f32_to_bf16_bulk.
+//
+//   y[i] = bf16_from_f32(x[i])
+//
+// The rounding add and the NaN quieting are ggml's (see bf16_bits.hpp).  One thread writes ONE WORD (two bf16):
+// two GLSL threads writing the two halves of a word is a read-modify-write race, so the halves are paired; for
+// an odd count the last thread keeps the high half it read, exactly as CUDA leaves y[n] alone.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n;
+    int pad0;
+    uint64_t x, y;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+uint bf16_bits(float v) {
+    const uint i = floatBitsToUint(v);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (i >> 16u) | 64u;
+    return ((i + ((i >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u) >> 16u;
+}
+
+void main() {
+    const uint w = gl_GlobalInvocationID.x;
+    const uint at = 2u * w;
+    if (uint(pc.n) <= at) return;
+    const uint lo = bf16_bits(F32(pc.x).f[at]);
+    uint hi;
+    if (at + 1u < uint(pc.n)) {
+        hi = bf16_bits(F32(pc.x).f[at + 1u]);
+    } else {
+        hi = U32(pc.y).u[w] >> 16u;   // CUDA leaves y[at+1] untouched; keep the half that was there
+    }
+    U32(pc.y).u[w] = lo | (hi << 16u);
+}

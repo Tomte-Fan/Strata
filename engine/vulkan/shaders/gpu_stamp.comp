@@ -1,0 +1,24 @@
+// gpu_stamp.comp - verify_kernels.cu's gpu_stamp (STRATA_VERIFY_PROFILE's stage stamps): one thread writes the
+// device's realtime clock, in nanoseconds, to a 64-bit word.  Recorded like any dispatch, so it runs after the
+// commands queued before it (the runtime's barrier) and a captured window replays it - the window's GPU stages
+// are then timed on the card, as CUDA's wall-clock stamps are.  Needs VK_KHR_shader_clock's shaderDeviceClock;
+// without it the runtime refuses the module and verify_small.cpp keeps its host stamp.
+#version 450
+#extension GL_EXT_shader_realtime_clock : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+
+layout(push_constant) uniform P {
+    uint64_t addr;   // the stamp word
+    uint64_t mul;    // ns = ticks * mul / div (the device's timestampPeriod, in thousandths)
+    uint64_t div;
+} p;
+
+void main() {
+    const uint64_t t = packUint2x32(clockRealtime2x32EXT());
+    U64(p.addr).v[0] = t * p.mul / p.div;
+}

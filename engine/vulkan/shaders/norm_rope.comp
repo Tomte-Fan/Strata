@@ -1,0 +1,124 @@
+// norm_rope.comp - native_qsa_rms_norm_rope of kernels/cuda/native_rope.cu: the fused QSA k-norm and
+// rotation, one workgroup of 256 threads per row.
+//
+// The bottleneck the CUDA kernel removes is a round trip: it normalizes a row of head_dim, multiplies by gamma,
+// and rotates the first n_rot of it, all while the row is in registers.  Its shape is kept exactly - the row sum
+// with stride 256, one warp xor tree, the 8 warp leaders in shared memory, a second xor tree, `mean = sum/n_cols`
+// and `scale = rsqrt(mean + eps)`, then
+//     tid in [n_rot, n_cols)        out[tid] = (scale * x[tid]) * gamma[tid]
+//     tid in [0, half_rot)          (a, b) = normalized pair, then a*c - b*s / a*s + b*c
+// - the same two associations, so the rotation sees exactly the values the norm produced.
+//
+// **IN STRIDE IS NOT THE OUTPUT WIDTH**: `x` rows are `in_stride` long and `out` rows are head_dim, which is how
+// the caller hands over a packed q buffer.
+//
+// The angle is native_rope.comp's (rope_scaled_angle, transcribed there); `use_tab` is the STRATA_ROPE_TABLE=1
+// path, exact by construction because cos and sin come from the session's float64 table.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int head_dim;
+    int n_rot;
+    int in_stride;
+    int use_tab;
+    int tab_max;
+    float eps;
+    float theta_scale;
+    float freq_scale;
+    float corr_low;
+    float corr_high;
+    float ext_factor;
+    float mscale;
+    uint64_t x, gamma, dst, pos, mtab, tab_cos, tab_sin;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+shared float sums[256 / 32];
+
+// mrope_pos (mrope.hpp): the vision path's per-cell table, three positions per sequence position.
+// (An `if`, not a ternary: this glslc cannot parse a buffer_reference constructor inside `? :`.)
+int mrope_pos(int p, int pair) {
+    if (pc.mtab == uint64_t(0)) return p;
+    return I32(pc.mtab).i[uint(p) * 3u + uint(pair % 3)];
+}
+
+float rope_yarn_ramp(float low, float high, int pair) {
+    const float y = (float(pair) - low) / (high - low > 0.001f ? high - low : 0.001f);
+    const float clamped = y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y);
+    return 1.0f - clamped;
+}
+void rope_scaled_angle(float theta_extrap, int pair, out float cos_out, out float sin_out) {
+    float theta = pc.freq_scale * theta_extrap;
+    float mscale = pc.mscale;
+    if (pc.ext_factor != 0.0f) {
+        const float ramp_mix = rope_yarn_ramp(pc.corr_low, pc.corr_high, pair) * pc.ext_factor;
+        theta = theta * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * log(1.0f / pc.freq_scale);
+    }
+    cos_out = cos(theta) * mscale;
+    sin_out = sin(theta) * mscale;
+}
+
+float warp_sum_xor(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleXor(v, uint(off));
+    return v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = tid % 32u;
+    const uint row = gl_WorkGroupID.x;
+    F32 x = F32(pc.x);
+    F32 o = F32(pc.dst);
+    F32 g = F32(pc.gamma);
+    const uint in_base = row * uint(pc.in_stride);
+    const uint out_base = row * uint(pc.head_dim);
+
+    float partial = 0.0f;
+    for (int col = int(tid); col < pc.head_dim; col += 256) {
+        const float xv = x.f[in_base + uint(col)];
+        partial = fma(xv, xv, partial);
+    }
+    // The two source values the row needs are read before the barrier, as CUDA reads them, so the rotation does
+    // not depend on a re-read of a row another thread may already have written.
+    const float x_tid = tid < uint(pc.head_dim) ? x.f[in_base + tid] : 0.0f;
+    const float x_hi = tid < uint(pc.n_rot / 2) ? x.f[in_base + tid + uint(pc.n_rot / 2)] : 0.0f;
+
+    partial = warp_sum_xor(partial);
+    if (lane == 0u) sums[tid / 32u] = partial;
+    barrier();
+    partial = lane < 256u / 32u ? sums[lane] : 0.0f;
+    partial = warp_sum_xor(partial);
+
+    const float mean = partial / float(pc.head_dim);
+    const float scale = 1.0 / sqrt(mean + pc.eps);   // see rms_norm.comp: IEEE 1/sqrt, not rsqrtf's approximation
+
+    if (tid >= uint(pc.n_rot) && tid < uint(pc.head_dim)) {
+        o.f[out_base + tid] = (scale * x_tid) * g.f[tid];
+        return;
+    }
+    if (tid >= uint(pc.n_rot / 2)) return;
+    const int pair = int(tid);
+    const int p = mrope_pos(I32(pc.pos).i[row], pair);
+    float c, s;
+    if (pc.use_tab != 0 && p >= 0 && p < pc.tab_max) {
+        const uint at = uint(p) * 32u + uint(pair);
+        c = F32(pc.tab_cos).f[at];
+        s = F32(pc.tab_sin).f[at];
+    } else {
+        rope_scaled_angle(float(p) * pow(pc.theta_scale, float(pair)), pair, c, s);
+    }
+    const float a = (scale * x_tid) * g.f[uint(pair)];
+    const float b = (scale * x_hi) * g.f[uint(pair + int(pc.n_rot / 2))];
+    const float bs = b * s;
+    const float bc = b * c;
+    o.f[out_base + uint(pair)] = fma(a, c, -bs);                          // a*c - b*s
+    o.f[out_base + uint(pair + int(pc.n_rot / 2))] = fma(a, s, bc);       // a*s + b*c
+}
