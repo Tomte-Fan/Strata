@@ -760,6 +760,18 @@ void kv_lazy_refresh_min_cells() {
 }
 
 bool kv_host_lazy_env() {
+#if defined(STRATA_GPU_VULKAN)
+    // The kernels address a layer's host copy through one device address per array.  Ranges registered step by step
+    // have no common device address in Vulkan (no unified addressing), so the copy is always pinned whole.
+    static const bool asked = [] {
+        const char* v = std::getenv("STRATA_KV_HOST_LAZY");
+        const bool on = v != nullptr && v[0] == '1';
+        if (on) std::fprintf(stderr, "strata: STRATA_KV_HOST_LAZY=1 is not supported by the Vulkan engine; ignoring\n");
+        return on;
+    }();
+    (void) asked;
+    return false;
+#endif
     const char* e = std::getenv("STRATA_KV_HOST_LAZY");
     if (e != nullptr && e[0] != '\0') {
         if (e[0] != '1') return false;

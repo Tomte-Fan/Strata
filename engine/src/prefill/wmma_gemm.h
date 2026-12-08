@@ -29,6 +29,10 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 #if defined(STRATA_USE_HIP)
 bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
                            int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream = nullptr);
+#elif defined(STRATA_GPU_VULKAN)
+// the Vulkan engine's (engine/vulkan/src/engine/prefill_hcd.cpp): the one product on the float16 matrices, else the two
+bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
+                           int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream = nullptr);
 #else
 // wmma_gemm.cu is part of the AMD builds only: another build has no such kernel (prefill.cpp then stops with its error)
 inline bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t, float*, float*,

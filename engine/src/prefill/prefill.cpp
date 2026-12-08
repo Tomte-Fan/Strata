@@ -64,6 +64,10 @@
 #include "strata/prefill/rtx30_pf_exp.hpp"
 #endif  // STRATA_RTX30_CUDA
 #endif
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/gpu/vulkan.hpp"   // stream_own_queue: the expert uploads off the compute queue
+#include "strata/prefill/vulkan_forms.hpp"   // vk_upmix_default: the fused hyper-connection read's per-card answer
+#endif
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -87,6 +91,9 @@
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/kernels/elementwise.hpp"   // copy_i32_from_mapped: the routed stream's offsets into mapped memory
+#endif
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #if defined(STRATA_HAVE_Q4S)
@@ -174,6 +181,9 @@ bool ple_batch_enabled() {
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#if defined(STRATA_GPU_VULKAN)
+#include <string_view>   // vk_q4_floor
+#endif
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -224,7 +234,23 @@ bool swiglu_quant_ok(int) { return false; }
 void swiglu_quant(const float*, void*, int64_t, bool, void*) {}
 void swiglu_scaled(const float*, float*, int64_t, int64_t, const int32_t*, int, const float*, int64_t, void*) {}
 void down_row_scales(float*, const int32_t*, int, const float*, int64_t, void*) {}
+#if defined(STRATA_GPU_VULKAN)
+// The identity row table (0, 1, ..., n-1) is not MMQ's alone: the OWN-I8 groups read it as their entries' output rows
+// (ids_identity), so the Vulkan build (no MMQ) writes it too, from the host in stream order (a few KB once per prompt).
+// An empty body left the table as the allocation found it and the grouped kernels wrote through it (a GPU fault).
+void iota(int32_t* p, int64_t n, void* s) {
+    if (p == nullptr || n <= 0) return;
+    static thread_local std::vector<int32_t> h;   // kept: the copy may read it after this returns
+    if ((int64_t) h.size() < n) {
+        const size_t old = h.size();
+        h.resize((size_t) n);
+        for (size_t i = old; i < h.size(); ++i) h[i] = (int32_t) i;
+    }
+    cudaMemcpyAsync(p, h.data(), (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) s);
+}
+#else
 void iota(int32_t*, int64_t, void*) {}
+#endif
 bool tab_built() { return false; }
 bool tab_fits(int, int64_t) { return false; }
 size_t overread_bytes(int, int64_t) { return 0; }
@@ -242,21 +268,29 @@ bool gfx12_iq2s_default() { return false; }   // AMD-Q: a HIP build without the 
 bool available() { return false; }
 bool enabled() { return false; }
 bool requested() { return false; }
+#if !defined(STRATA_GPU_VULKAN)   // the Vulkan build's own: engine/vulkan/src/engine/fused_native.cpp
 size_t act_bytes(int64_t, int64_t) { return 0; }
 size_t group_bytes(int64_t, int) { return 0; }
+#endif
 void quantize_act(const float*, int64_t, int64_t, void*, void*) {}
+#if !defined(STRATA_GPU_VULKAN)
 void group(const int32_t*, int64_t, int, int, void*, int32_t*, int32_t*, void*) {}
 void group_bounds(const int32_t*, int, void*, void*) {}
+#endif
 void experts(const Batch&, int, int64_t, const void*, const void*, const int32_t*, void*, float*, void*) {}
+#if !defined(STRATA_GPU_VULKAN)
 bool native_supported(int, int) { return false; }
 void quantize_act_native(const float*, int64_t, int64_t, void*, void*) {}
 void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
+#endif
 bool native_wide() { return false; }
-#if !defined(STRATA_GPU_METAL)   // (the Metal engine has its own want_dm_f16: metal/src/engine/stubs_prompt_f16.cpp)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)   // (the Metal engine has its own want_dm_f16: metal/src/engine/stubs_prompt_f16.cpp; the Vulkan build's are fused_native.cpp's)
 void want_dm_f16(bool) {}   // STRATA_PF_DM16: prefill.cpp calls these; moe_fused_iq.cu is not built here
 #endif
+#if !defined(STRATA_GPU_VULKAN)
 bool dm_f16_used() { return false; }
+#endif
 void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 void set_down_rotation(bool, const float*) {}
@@ -359,6 +393,9 @@ bool ple_compact_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PLE_COMPACT");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
+#if defined(STRATA_GPU_VULKAN)
+        return true;   // AMD Vulkan: on (RX 7900 XTX Flash-Next 16K: the PLE wait 481 -> 4 ms, 3183 -> 3454 tok/s, 2026-12-22); IQ4_NL tables only
+#endif
         return strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_COMPACT", true);
     }();
     return on;
@@ -400,6 +437,32 @@ using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
 // the shape the engine is compiled for (include/strata/core/geometry.hpp; -DSTRATA_GEOMETRY picks it)
 constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC, LR = strata::core::kCompiledGeometry.hc_lr, K = strata::core::kCompiledGeometry.n_expert_used, NE = strata::core::kCompiledGeometry.n_expert;
+
+#if defined(STRATA_GPU_VULKAN)
+// STRATA_PF_TRACE=DIR (debug, the Vulkan build): the first prompt chunk's buffers at named points of the first
+// STRATA_PF_TRACE_LAYERS layers (default 3), one file per point, DIR/<tag>.bin = {int64 count} + count floats.  Two
+// backends' DIRs are compared point by point (engine/vulkan/tools/cmp_pf_trace.py) to find the first stage where
+// they part.  Off: one static load per call site.
+void pf_trace(const char* tag, int64_t layer, int half, const float* dev, int64_t count, cudaStream_t cs) {
+    static const char* dir = std::getenv("STRATA_PF_TRACE");
+    static const int64_t max_l = [] { const char* e = std::getenv("STRATA_PF_TRACE_LAYERS"); return e ? std::atoll(e) : 3; }();
+    if (dir == nullptr || dev == nullptr || count <= 0 || layer >= max_l) return;
+    std::vector<float> h((size_t) count);
+    cudaStreamSynchronize(cs);
+    if (cudaMemcpy(h.data(), dev, (size_t) count * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    char path[1024];
+    if (layer < 0) std::snprintf(path, sizeof path, "%s/%s.bin", dir, tag);
+    else std::snprintf(path, sizeof path, "%s/L%02lldh%d_%s.bin", dir, (long long) layer, half, tag);
+    if (std::FILE* f = std::fopen(path, "wb")) {
+        std::fwrite(&count, sizeof count, 1, f);
+        std::fwrite(h.data(), sizeof(float), h.size(), f);
+        std::fclose(f);
+    }
+}
+#endif
 constexpr int64_t C = strata::core::kCompiledGeometry.ssm_conv_channels, ZV = strata::core::kCompiledGeometry.ssm_value_dim, HV = strata::core::kCompiledGeometry.ssm_v_heads;
 // widths the buffers and kernel arguments below are written in (int, as the literals they replace were)
 constexpr int kEmbd = (int) strata::core::kCompiledGeometry.n_embd, kFF = (int) strata::core::kCompiledGeometry.n_ff, kFF2 = 2 * kFF;
@@ -490,6 +553,9 @@ inline bool stager_sleep() {
     return v;
 }
 constexpr int RING_MAX = 1024;          // the arrays; the ring itself is ring_slots(), at most ring_cap()
+#if defined(STRATA_GPU_VULKAN)
+constexpr int kUsedNone = RING_MAX;      // used_of's value for a slot the compute stream never read (Impl::used)
+#endif
 // The chunk size from which every expert streams: 1024 since 0.1.30 (was 2048).  Measured on the 5070, Q2_0 / IQ2_XS,
 // fixed cache: 1,500-token prompts 621 -> 785 / 612 -> 735 tok/s, 2,000 727 -> 934 / 712 -> 892, 4,000 (its last
 // chunk) 779 -> 912 / 766 -> 844, the same output.  Below ~1,000 tokens the output changed on Q2_0 (a smaller chunk
@@ -559,10 +625,16 @@ inline bool staged_fo_on() {
 // A layer on which the CPU share took experts (rows_cpu > 0) in a build without MMQ keeps the staged fused entry and the int8 kernels for the GPU's own experts: their rows, bounds and scratch come
 // from `order` / `off`, the CPU's rows are the last block of Dm and the GPU never writes them (share_own_rule.hpp).  A build with MMQ keeps the old rule (MMQ's groups take the layer).
 // STRATA_PF_SHARE_OWN=0 is the old rule everywhere, =1 the new one in a build with MMQ too (research).
+#if defined(STRATA_GPU_VULKAN)
+bool g_vk_share_disarmed = false;   // disarm_default_cpu_share ran: vk_q4_floor's staged walk has no share
+bool g_vk_share_own = false;   // the Vulkan Qwen4 floor rule armed the share (vk_q4_floor): its layers keep the int8 kernels
+#endif
 inline bool share_keeps_own_kernels(int64_t rows_cpu) {
     static const char* const env = std::getenv("STRATA_PF_SHARE_OWN");
 #if defined(STRATA_PF_OWN_ONLY)
     constexpr bool own_only = true;
+#elif defined(STRATA_GPU_VULKAN)
+    const bool own_only = g_vk_share_own;   // (STRATA_PF_SHARE_OWN=0 still keeps the old rule)
 #else
     constexpr bool own_only = false;
 #endif
@@ -758,9 +830,46 @@ inline bool plain_discrete_floor_now() {
 }
 inline double cpu_share_explicit();
 inline bool fused_ring();
+#if defined(STRATA_GPU_VULKAN)
+// The Vulkan engine's Qwen4-35B-A3B build (q4_lite) on a card whose prompt experts run on the fused kernels (fused_ring(): RX 7000 / 9000):
+// the floor from which a prompt chunk streams every expert the card does not hold, from the card's own counts (set_card_expert_share), in
+// place of the fixed 1,024.  The streamed walk costs about its copy, F = X x blob / link ms (X experts not held, before the ring's loan);
+// the floor is where 150 ms + 0.28 ms a token reaches F, on a 64-token step, at least 16 and at most 1,024 - constants that put the
+// crossing where the RX 9070 XT measured it (the staged walk with the CPU share, armed with this floor as its limit by arm_cpu_share,
+// against the streamed one: 511 tokens 331-349 against 359-360 ms, 639 373-387 against 365).  A card that holds every expert streams
+// nothing: its floor is 16.  Measured 2026-12-17, UD-Q4_K_XL, prompt ms, today's floor -> this rule (with split-k products, prefill_gemm.cpp):
+//   RX 9070 XT (16 GB, 4,062 of 10,240 experts not held, 26.7 GB/s, 2.09 MB experts: floor 576, the share below it at a fixed 0.9 -
+//   arm_cpu_share - with a Ryzen 7 7800X3D), HIP 0.1.81 beside: 16 tokens 195 -> 103 (HIP 125-144), 64 296 -> 182 (170),
+//     128 388 -> 199-201 (201-222), 256 405 -> 219-223 (236-237), 384 436 -> 279-280 (277-279), 640 -> 357-365 (363-365),
+//     961 560-568 -> 368-370 (442), 1,500 and up unchanged (already streamed);
+//   RX 7900 XTX (24 GB, every expert held: floor 16): 32 tokens 163 -> 119-121, 64 206 -> 133, 128 241-243 -> 149-150,
+//     256 217 -> 168, 512 262 -> 206, 961 328 -> 272 (HIP 0.1.81: 207 at 16 tokens, 266 at 64, 277 at 128, 450 at 961).
+// Not on other builds or cards (not measured); STRATA_VK_PF_FLOOR=0 keeps 1,024, STRATA_PREFILL_STREAM_MIN sets a floor by hand.  The share
+// set by hand keeps this floor (=0: 128, where the staged walk alone stops winning).
+// The share's fixed 0.9 against its measured balance (`auto`, which hands the CPU 0.65-0.89 here), same card, ms: 16 tokens 148-165 ->
+// 106-108, 64 234-249 -> 213, 128 252-276 -> 246-262, 256 278-293 -> 251-266, 384 327-344 -> 324-337 (from ~128 tokens both reach the
+// share's cap: only experts of up to 8 tokens go to the CPU).  STRATA_PREFILL_CPU_SHARE=auto takes the measured balance.
+inline int64_t vk_q4_floor() {
+    static const bool off = [] { const char* e = std::getenv("STRATA_VK_PF_FLOOR"); return e != nullptr && e[0] == '0' && e[1] == '\0'; }();
+    if (off || std::string_view(strata::core::kGeometryName) != "q4_lite" || !switch_point_known()) return 0;
+    const int64_t res = g_sp_resident.load(std::memory_order_acquire), tot = g_sp_total.load(std::memory_order_acquire);
+    if (tot <= 0 || !fused_ring()) return 0;
+    const int64_t x = std::max<int64_t>(0, tot - res);
+    if (x == 0) return 16;
+    if (cpu_share_explicit() == 0.0 || (cpu_share_explicit() == -2.0 && g_vk_share_disarmed)) return 128;   // the share off by hand (or disarmed): the staged walk alone wins below ~100 tokens (9070 XT: 64 296 -> 355 ms streamed, 128 388 -> 352)
+    if (!(g_sp_blob_mb > 0.0 && g_sp_link_gbps > 0.0)) return 0;
+    const double f_ms = (double) x * g_sp_blob_mb / g_sp_link_gbps;
+    const double t = (f_ms - 150.0) / 0.28;
+    if (t <= 32.0) return 16;
+    return std::min<int64_t>(kStreamAllMinDefault, (int64_t) std::llround(t / 64.0) * 64);
+}
+#endif
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
+#if defined(STRATA_GPU_VULKAN)
+    if (const int64_t v = vk_q4_floor(); v > 0) return v;
+#endif
     if (strata::core::rdna23_active() && cpu_share_explicit() == -2.0 && fused_ring())
         return default_stream_floor();
 #if defined(STRATA_PF_OWN_ONLY)
@@ -855,6 +964,18 @@ inline int cpu_share_nt() {
     if (!explicit_nt && rdna23 && n <= strata::kernels::cpu::MAXT) n = 384;
     return n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(n, max_nt);
 }
+#if defined(STRATA_GPU_VULKAN)
+bool g_vk_share_nt_t = false;   // the Vulkan Qwen4 floor rule armed the share (vk_q4_floor): its expert width follows the chunk
+// The CPU share's expert width for a chunk of T tokens: cpu_share_nt(), but on the Vulkan Qwen4 build's default-armed share
+// (arm_cpu_share, vk_q4_floor) 8 below 320 tokens, 10 below 448 and 12 above: RX 9070 XT, UD-Q4_K_XL, ms, widths 8 / 10 / 12
+// (3 runs each, interleaved): 128 tokens 180-187 / 186-188 / 196-197, 256 218-223 / 222-224 / 234-237, 384 280-283 / 257-274 /
+// 275-280, 512 329-330 / 314 / 306-310.  STRATA_PREFILL_CPU_SHARE_NT sets one width by hand.
+inline int cpu_share_nt_for(int64_t T) {
+    static const bool explicit_nt = std::getenv("STRATA_PREFILL_CPU_SHARE_NT") != nullptr;
+    if (g_vk_share_nt_t && !explicit_nt && g_share_default && cpu_share_explicit() == -2.0) return T < 320 ? 8 : T < 448 ? 10 : 12;
+    return cpu_share_nt();
+}
+#endif
 constexpr int64_t kShareRowsMax = 16384;   // the CPU share's rows a layer may take (wide groups): 16384 x 2560 floats = 160 MiB of pinned rows
 inline int64_t share_rows_max() {
     return strata::core::rdna23_active() ? int64_t(49152) : kShareRowsMax;
@@ -941,6 +1062,38 @@ inline bool fused_ring_impl(bool allow_mxf) {
 // MXFP8 uses the fused buffer layout but does not require the deeper expert ring.
 inline bool fused_ring() { return fused_ring_impl(true); }
 inline bool fused_ring_deep() { return fused_ring_impl(false); }
+#if defined(STRATA_GPU_VULKAN)
+// The Vulkan build's routed stream (the rs_vk walk below): STRATA_PREFILL_ROUTED_STREAM when it is set (0 off, 1 on); unset,
+// on where every layer runs its prompt experts on the native fused kernels (fused_native.cpp: RX 7000 / 9000 with the
+// IQ3_S pack), the only layers its split walk is written for; elsewhere (RX 6000, a pack with an MMQ layer) off, as before.
+// The same bits: the first logits are identical with and without it, and a server's replies too with repeatable output
+// (fixed draft costs); with live draft costs a faster prompt can change a window size, and so which missed experts the
+// CPU computes, as any change of speed can.  Qwen3.8-Flash-Next IQ3_S, off -> on, 2026-12-08:
+// RX 7900 XTX: server turns of real source (1,500-2,150 new tokens) 1,386-1,430 -> 1,159-1,309 ms, of random words
+//   1,402-1,404 -> 1,038-1,070 ms; 6,000 tokens in 2,000-token chunks 3,706-3,708 -> 3,365-3,367 ms.
+// RX 9070 XT: real source 1,639-1,720 -> 1,409-1,564 ms, random words 1,660-1,666 -> 1,154-1,180 ms; 6,000 tokens in
+//   2,000-token chunks 4,557-4,607 -> 4,131-4,227 ms, 8,000 in 4,000-token chunks 4,062-4,067 -> 3,918-3,962 ms.
+// A conversation's first prompt and a prompt of one chunk are unchanged (no routing history yet).  The generic routed
+// walk (rs_on) still reads the switch alone.
+inline bool vk_routed_stream_on() {
+    static const char* v = std::getenv("STRATA_PREFILL_ROUTED_STREAM");
+    if (v != nullptr && v[0] != '\0') return strata::prefill::routed_stream::enabled_from(v);
+    return !strata::kernels::cpu::expert_layout().fmt.empty() && strata::kernels::cpu::expert_layout().native && fused_ring_deep();
+}
+#endif
+#if defined(STRATA_GPU_VULKAN)
+// The pinned ring's slots: 1024 with the fused experts (two layers' experts), 384 without.
+inline int pinned_ring_slots() {
+    // Vulkan, a native pack on its fused kernels (fused_native.cpp): 384, not ring_cap()'s 512.  The ring is lent from
+    // the expert cache and refilled after each prompt, and a short prompt paid for the extra slots without reading
+    // faster.  RX 7900 XTX, IQ3_S, prompt tok/s at 512 / 384 / 256 slots (two runs each, the same tokens): 2,500
+    // tokens 1,997 / 1,999 / 1,914, 4K 2,391 / 2,388 / 2,297, 8K 2,485 / 2,487 / 2,479, 16K 2,505 / 2,504 / 2,503;
+    // the server's agent turns of ~1,650 new tokens 1.53-1.56 / 1.50-1.53 / 1.49-1.51 s (the refill after each
+    // 77 / 64 / 52 ms).  STRATA_PREFILL_RING=512 restores it.
+    if (strata::kernels::cpu::expert_layout().native && fused_ring_deep()) return 384;
+    return fused_ring_deep() ? 1024 : 384;
+}
+#endif
 // the largest ring: 512 slots; 1024 with the Q2_0 pack's fused experts (P3's smaller buffers, measured there) - the
 // native packs' fused layers were measured at 512
 inline int ring_cap() { return fused_ring_deep() && !strata::kernels::cpu::expert_layout().native ? RING_MAX : 512; }
@@ -1007,7 +1160,11 @@ inline int ring_slots(size_t T) {
     // is not what is competing for VRAM.
     // 0.1.39's ring (1024 fused / 384 pinned, 96 when a large share goes through host copies), and the #583 byte
     // budget the auto scan chose for chunks past the size 0.1.39's rule would have picked (set_ring_budget)
+#if defined(STRATA_GPU_VULKAN)
+    const int pinned_ring = g_pinned_share >= 0.9 ? pinned_ring_slots() : 96;
+#else
     const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
+#endif
     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
     const int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
     if (v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
@@ -1121,12 +1278,17 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
 inline bool pf_dm16() {
     static const int env = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
     if (env >= 0) return env == 1;
+#if defined(STRATA_GPU_VULKAN)
+    return strata::prefill::vk_dm16_default();   // the Vulkan engine's per-card answer (prefill_moe.cpp)
+#else
     return strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DM16", true);
+#endif
 }
 // STRATA_PF_R16 (CUDA opt-in =1, default 0): keep the 4-stream hyper-connection residual R in scaled FP16 (R * 0.25f)
 // across layers 1..L-1, halving all 78 HC read+write DRAM hops (clean-room MIT).
 [[maybe_unused]] inline bool pf_r16() {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
+    !defined(STRATA_GPU_VULKAN)   // Vulkan: the R16 kernels are CUDA's
 #ifdef STRATA_RTX30_CUDA
     static const int env = [] { const char* e = std::getenv("STRATA_PF_R16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
     if (env >= 0) return env == 1;
@@ -1222,6 +1384,8 @@ inline bool hc_upmix() {
     if (env >= 0) return env == 1;
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
     return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UPMIX", false));
+#elif defined(STRATA_GPU_VULKAN)
+    return strata::prefill::vk_upmix_default();   // the Vulkan engine's per-card answer (STRATA_VK_UPMIX=0: the pair)
 #else
     return false;
 #endif
@@ -1242,7 +1406,12 @@ inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
 // inject projections as one WMMA GEMM over xn16 (strata_pf_hcdown_bf16), xn16 written with token stride
 // 10240 + 64.  Rounding-level (another k order than hipBLASLt): quality-gated.
 inline bool pf_hcdown() {
+#if defined(STRATA_GPU_VULKAN)
+    // the Vulkan engine's per-card answer where STRATA_PF_HCDOWN is not set (STRATA_VK_HCDOWN=0: the two products)
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] ? e[0] == '1' : strata::prefill::vk_hcdown_default(); }();
+#else
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] == '1'; }();
+#endif
     return v;
 }
 constexpr int64_t XN_PAD = 64;
@@ -1969,6 +2138,22 @@ struct Prefill::Impl {
     int32_t* grp_host = nullptr;
     int32_t* grp_dev = nullptr;          // its device alias
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
+#if defined(STRATA_GPU_VULKAN)
+    // The routed stream on the fused path (STRATA_PREFILL_ROUTED_STREAM): after a fused layer's grouping, its experts' row
+    // offsets (fused_group.comp's first n_expert + 1 ints) are copied by the GPU into mapped pinned memory, one row of
+    // rs_off per layer, then an event of the ring rs_ev (the issuer publishes the layer once it has passed; a layer with a
+    // cold tail is not passed by the main thread before the issuer has issued it, so before the issuer has read the
+    // layer's offsets, and layer l + kRsRing's grouping comes after that).  After a chunk the rows are also the routing
+    // history the next chunk's cold tails are chosen from (rs_freq: tokens per expert per token).
+    static constexpr int kRsRing = 4;
+    int32_t* rs_off_host = nullptr;
+    int32_t* rs_off_dev = nullptr;
+    cudaEvent_t rs_ev[kRsRing] = {};
+    std::vector<float> rs_freq;          // n_layers * n_expert, an average over chunks (empty: no chunk seen yet)
+    std::vector<uint8_t> rs_got;         // per layer: the last chunk wrote its row (read before the next chunk's plan)
+    int64_t rs_got_T = 0;                // that chunk's tokens
+    int rs_got_ev = -1;                  // the event that follows the last row written (-1: none pending)
+#endif
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
     // Few-row experts on the FP16 path (fewrows.hpp, STRATA_PF_FEWROWS): fr_xq: the layer's T rows as q8_1 (the grouped
@@ -1993,7 +2178,13 @@ struct Prefill::Impl {
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
+#if defined(STRATA_GPU_VULKAN)
+    // used[kUsedNone]: recorded once at setup and never again, so a wait on it is met at once (no submit): the release of
+    // a slot whose expert no token picked (prefill walk's release_to), which the compute stream never read
+    cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX + 1] = {};
+#else
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
+#endif
     bool stage_live[RING_MAX] = {};
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
@@ -2207,6 +2398,9 @@ void Prefill::release() {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
     }
+#if defined(STRATA_GPU_VULKAN)
+    if (impl_->used[kUsedNone]) cudaEventDestroy(impl_->used[kUsedNone]);
+#endif
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
 #ifdef STRATA_WITH_LOOP
@@ -2240,6 +2434,11 @@ void Prefill::release() {
     }
     if (impl_->ex_start) (void) cudaEventDestroy(impl_->ex_start);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
+#if defined(STRATA_GPU_VULKAN)
+    if (impl_->rs_off_host) cudaFreeHost(impl_->rs_off_host);
+    for (int i = 0; i < Impl::kRsRing; ++i)
+        if (impl_->rs_ev[i]) cudaEventDestroy(impl_->rs_ev[i]);
+#endif
 #ifdef STRATA_RTX30_CUDA
     if (impl_->lm.dev && !impl_->lm.dev_borrowed) cudaFree(impl_->lm.dev);
 #else  // not STRATA_RTX30_CUDA: the base text
@@ -2383,7 +2582,7 @@ struct MmqPlan {
 // q8_1, so the answers differ from the default).  Only when EVERY visible CUDA card is compute capability 7.0 or
 // newer: the tiles need tensor cores, and a Volta + Pascal rig (one process, one decision) keeps MMQ.
 bool pf_wmma() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
     return false;
 #else
     static const bool on = [] {
@@ -2465,6 +2664,11 @@ const MmqPlan& mmq_plan() {
 #if defined(STRATA_PF_OWN_ONLY)
         const bool gp100 = false;   // no MMQ in this build: the FP16 path is not a default of the P100 rule here
         const bool on = fused::built() && (env == nullptr || std::atoi(env) != 0);   // P4-SPLIT: no MMQ tile anywhere, the fused-only layers below
+#elif defined(STRATA_GPU_VULKAN)
+        // no MMQ here: every layer takes the branch for formats without a tile, where the ones fused_native.cpp covers
+        // become fused-only (`fo`); with none covered (STRATA_VK_FUSED=0, RX 6000) the plan stays empty as before
+        const bool gp100 = false;
+        const bool on = env == nullptr || std::atoi(env) != 0;
 #else
         const bool gp100 = mmq::built() && gp100_fp16_default(env);
         const bool on = mmq::built() && !gp100 && (env == nullptr || std::atoi(env) != 0);
@@ -2823,6 +3027,9 @@ MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, int64_t tail = -1) {
         const size_t gc = (size_t) group_cap_rows(T, n_expert);
         return {gc * kFF2, gc * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) gc, kFF)};
     }
+#if defined(STRATA_GPU_VULKAN)   // no MMQ (q8_bytes is 0): Xq holds the fused layers' activations, once per token
+    if (!fused) return {T * K * kFF2, T * K * kFF, fused::act_bytes((int64_t) T, N), 0};
+#endif
     if (!fused) return {T * K * kFF2, T * K * kFF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), kFF)};
     const int64_t tail_tokens = tail >= 0 ? std::min<int64_t>(tail, std::max<int64_t>(stream_all_min() - 1, 0)) : stream_all_min() - 1;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, tail_tokens);   // MMQ's last small chunk
@@ -3056,6 +3263,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.tok_up.init((size_t) chunk);
     }
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
+#if defined(STRATA_GPU_VULKAN)
+    // Vulkan streams share one queue unless given their own: the expert uploads then ran behind the chunk's compute,
+    // one after the other, and at the compute queue's H2D rate.  The copy stream carries only copies, event records
+    // and waits, so it goes to the copy queue (STRATA_VK_COPY_QUEUE=0 keeps it on the compute queue).
+    (void) strata::gpu::vulkan::stream_own_queue(reinterpret_cast<strata::gpu::Stream>(m.copy));
+#endif
     const size_t T = (size_t) chunk;
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
@@ -3066,6 +3279,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
+#if defined(STRATA_GPU_VULKAN)
+    if (m.used[kUsedNone] == nullptr) {
+        if (cudaEventCreateWithFlags(&m.used[kUsedNone], cudaEventDisableTiming) != cudaSuccess) ok = false;
+        else cudaEventRecord(m.used[kUsedNone], m.cs);
+    }
+#endif
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
@@ -3141,6 +3360,26 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
             }
         }
     }
+#if defined(STRATA_GPU_VULKAN)
+    // the routed stream's per-layer offsets on the fused path (rs_off above): only where it is on (vk_routed_stream_on),
+    // once (98 KB for Qwen3.8-Flash-Next's 48 x 513)
+    if (vk_routed_stream_on() && m.rs_off_host == nullptr) {
+        const size_t n_off = (size_t) g.n_layers * ((size_t) m.g->n_expert + 1);
+        void *h = nullptr, *d = nullptr;
+        bool ok_rs = !force_pageable() && cudaHostAlloc(&h, n_off * 4, cudaHostAllocMapped) == cudaSuccess &&
+                     cudaHostGetDevicePointer(&d, h, 0) == cudaSuccess;
+        for (int i = 0; ok_rs && i < Impl::kRsRing; ++i)
+            if (!m.rs_ev[i] && cudaEventCreateWithFlags(&m.rs_ev[i], cudaEventDisableTiming) != cudaSuccess) ok_rs = false;
+        if (ok_rs) {
+            m.rs_off_host = (int32_t*) h;
+            m.rs_off_dev = (int32_t*) d;
+            m.rs_got.assign((size_t) g.n_layers, 0);
+        } else {   // the fused layers publish nothing: the walk copies every entry, as without the switch
+            if (h) cudaFreeHost(h);
+            cudaGetLastError();
+        }
+    }
+#endif
     pf_mark("init: routing tables (pinned, mapped)", tr_last);
     for (int b = 0; b < 2; ++b) {
         if (!m.ple_emb_host[b] &&
@@ -4666,7 +4905,11 @@ uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core:
 }
 
 int64_t Prefill::ring_default_slots() {
+#if defined(STRATA_GPU_VULKAN)
+    const int r = g_pinned_share >= 0.9 ? pinned_ring_slots() : 96;
+#else
     const int r = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
+#endif
     return (int64_t) std::min(r, ring_cap());
 }
 
@@ -4687,6 +4930,50 @@ int64_t Prefill::ring_max_slots() {
 int64_t Prefill::ring_slots_for(int64_t chunk) { return ring_slots((size_t) chunk); }
 void Prefill::set_cpu_pool(kernels::cpu::ExpertPool* pool) { cpu_pool_ = pool; }
 void Prefill::arm_cpu_share(bool applies, bool by_default) {
+#if defined(STRATA_GPU_VULKAN)
+    // Vulkan takes the default rule below (on for chunks up to its limit), as an explicit STRATA_PREFILL_CPU_SHARE=auto
+    // does.  It was off: measured with --prefill 512 and the slower prompt kernels of 2026-12-06, the share cost time.
+    // With one chunk a prompt and the matrix-core kernels it pays on every card for the short prompts it applies to - a
+    // 1,650-token prompt, share 0 against the default, Qwen3.8-Flash-Next IQ3_S, 2026-12-07: RX 9070 XT 2,383-2,412 ->
+    // 2,097-2,103 ms, RX 7900 XTX 2,768-3,682 -> 2,062-2,069 ms, RX 6900 XT 4,503-5,522 -> 3,929-3,933 ms; 4,000 tokens
+    // (past the limit) unchanged.  STRATA_PREFILL_CPU_SHARE=0 turns it off (and makes a prompt repeat exactly: the
+    // split follows timing, and CPU and GPU experts differ in the last bits).
+    // Not where the card runs every layer's prompt experts on the fused kernels (fused_native.cpp: RX 7000 / 9000 with
+    // the IQ3_S pack): the share keeps a chunk below its limit on the host-grouped walk, and the fused one is faster
+    // from 1,000 tokens up - share on -> off, Qwen3.8-Flash-Next IQ3_S, 2026-12-07, tok/s: RX 7900 XTX 1,000 tokens
+    // 673 -> 714, 1,650 927 -> 1,335, 2,500 1,166 -> 1,990; RX 9070 XT 506 -> 542, 679 -> 1,091, 851 -> 1,593.
+    // STRATA_PREFILL_CPU_SHARE=auto turns it on there.  (fused_ring() caches its answer: asked only once the pack's
+    // layout is loaded.)
+    const int64_t vk_floor = vk_q4_floor();
+    if (vk_floor > 0) {   // the Qwen4 build's floor (vk_q4_floor): the share takes the chunks below it, keeping the int8 kernels
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "prefill: prompt chunks of %lld tokens or more stream every expert the card does not hold (%lld of %lld "
+                                 "not held); a shorter chunk stages its routed ones%s. STRATA_VK_PF_FLOOR=0 keeps 1,024.\n", (long long) vk_floor,
+                         (long long) std::max<int64_t>(0, g_sp_total.load() - g_sp_resident.load()), (long long) g_sp_total.load(),
+                         applies && by_default && cpu_share_explicit() == -2.0 ? ", with the CPU share" : "");
+        }
+        if (applies && by_default && cpu_share_explicit() == -2.0) {
+            g_share_limit_arch = vk_floor;
+            if (g_share_fixed < 0.0) g_share_fixed = 0.9;   // (Prefill::fix_cpu_share's learned share replaces it)
+            // experts of up to 12 tokens to the CPU, by the chunk's length (cpu_share_nt_for; 8 by default): the buffers' width
+            g_share_nt_arch = 12;
+            g_vk_share_nt_t = true;
+        }
+        if (applies && cpu_share_explicit() != 0.0) g_vk_share_own = true;
+    } else if (applies && by_default && cpu_share_explicit() == -2.0 && !strata::kernels::cpu::expert_layout().fmt.empty() &&
+        fused_ring()) {
+        by_default = false;
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "prefill: the CPU share is off by default on this card: every layer's prompt experts run "
+                                 "on its fused kernels, which are faster than the share from 1,000 tokens up. "
+                                 "STRATA_PREFILL_CPU_SHARE=auto turns it on.\n");
+        }
+    }
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (applies && by_default && cpu_share_explicit() == -2.0 && !g_share_default) {
         g_share_default = true;
@@ -4790,9 +5077,15 @@ bool Prefill::arm_cpu_share_split(bool applies, double floor_ms, int pool_worker
 
 void Prefill::disarm_default_cpu_share() {
     if (!g_share_default) return;
+#if defined(STRATA_GPU_VULKAN)
+    g_vk_share_disarmed = true;
+#endif
     g_share_default = false;
     g_share_limit_arch = 0;
     g_share_nt_arch = 0;
+#if defined(STRATA_GPU_VULKAN)
+    g_vk_share_nt_t = false;
+#endif
     if (cpu_share_explicit() == -2.0) g_stream_min_share = 0;
 }
 
@@ -4937,7 +5230,13 @@ struct PfTimer {
         if (strata::prefill::timer_mark_repeats(ph.data(), used, phase)) return;
         if (used == ev.size()) {
             cudaEvent_t e = nullptr;
+#if defined(STRATA_GPU_VULKAN)
+            // AMD Vulkan: a mark is a timestamp in the open command buffer, not a queue submit of its own (an event
+            // record is a submit there); only fold reads them, after the stream's sync (runtime.cpp, kEventLazyTiming)
+            cudaEventCreateWithFlags(&e, strata::gpu::kEventLazyTiming);
+#else
             cudaEventCreate(&e);
+#endif
             ev.push_back(e);
             ph.push_back(0);
         }
@@ -5327,6 +5626,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.ple_compact[buf] = 1;
                 return true;
             }
+#if !defined(STRATA_GPU_VULKAN)   // AMD Vulkan has no Q8_0 / BF16 row dequant: those tables keep the host's FP32 rows
             if (ss.ple.table->gather_raw_q8_0(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
                 m.ple_compact[buf] = 2;
                 return true;
@@ -5336,6 +5636,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.ple_compact[buf] = 3;
                 return true;
             }
+#endif
         }
         m.ple_compact[buf] = 0;
 #if defined(__linux__) && defined(STRATA_USE_HIP)
@@ -5610,6 +5911,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (hand_in_ == nullptr) {
             if (use_r16) gr_broadcast_r16(m.emb, m.Rb16, T, m.cs);
             else gr_broadcast(m.emb, m.R, T, m.cs);
+#if defined(STRATA_GPU_VULKAN)
+            if (c0 == 0) {
+                pf_trace("emb", -1, 0, m.emb, T * N, m.cs);
+                if (!use_r16) pf_trace("R_broadcast", -1, 0, m.R, T * D, m.cs);
+            }
+#endif
         }
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
@@ -5673,6 +5980,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 stats_.ms_ple += ms_since(tp);
                 return true;
             }
+#if defined(STRATA_GPU_VULKAN)
+            // AMD Vulkan, STRATA_PREFILL_TIMING=1: the stream's queued work goes to the card before the host waits for the
+            // rows.  A mark there is a timestamp in the open command buffer (runtime.cpp, kEventLazyTiming): without this
+            // the wait lands on the next stage's marks ("ple" 46, "gemm gate/up" 844 ms on an RX 9070 XT, 16K) instead
+            // of on "ple" (190 / 744).  No change without the timing: measured no faster (5322 / 5322 tok/s, 2026-12-22).
+            if (pt.on && ple_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                static cudaEvent_t fl = [] { cudaEvent_t e = nullptr; cudaEventCreateWithFlags(&e, cudaEventDisableTiming); return e; }();
+                if (fl != nullptr) cudaEventRecord(fl, m.cs);
+            }
+#endif
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
@@ -5977,6 +6294,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const char* v = std::getenv("STRATA_PREFILL_ISSUER");
             return v == nullptr || std::atoi(v) != 0;
         }();
+#if defined(STRATA_GPU_VULKAN)
+        // The Vulkan build: an event record is a queue submit (~0.2 ms), so a record and a wait per streamed expert
+        // held the threaded issuer at about half the compute stream's pace.  Every 16th entry and one wait per release
+        // event by default: RX 7900 XTX, Qwen3.8-Flash-Next IQ3_S, the fused prompt experts, 4K prompt 1,266 -> 2,390
+        // tok/s, 16K 2,068 -> 2,505, the same 128 greedy tokens (2026-12-07).  =1 / =0 give the record per entry back.
+        constexpr int kCopyEveryDefault = 16;
+        constexpr bool kDedupeDefault = true;
+        static const int copy_event_every = [] {
+            const char* v = std::getenv("STRATA_PREFILL_COPY_EVENT_EVERY");
+            return strata::prefill::copy_event_every_from(v ? std::atoi(v) : kCopyEveryDefault);
+        }();
+        static const bool copy_wait_dedupe = [] {
+            const char* v = std::getenv("STRATA_PREFILL_COPY_WAIT_DEDUPE");
+            return v != nullptr ? std::atoi(v) != 0 : kDedupeDefault;
+        }();
+#else
         static const int copy_event_every = [] {
             const char* v = std::getenv("STRATA_PREFILL_COPY_EVENT_EVERY");
             return strata::prefill::copy_event_every_from(v ? std::atoi(v) : 1);
@@ -5985,6 +6318,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const char* v = std::getenv("STRATA_PREFILL_COPY_WAIT_DEDUPE");
             return v != nullptr && std::atoi(v) != 0;
         }();
+#endif
         // STRATA_PREFILL_ROUTED_STREAM=1 (opt-in, routed_stream.hpp): the issuer keeps at most a few copies queued
         // ahead of the link (STRATA_PREFILL_ROUTED_STREAM_DEPTH, default 16), each layer's routing is published once
         // its router has run (host grouping below), and an entry not yet issued that no token of the chunk routes to
@@ -6003,6 +6337,112 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             stream_all, issuer_on, m.pp != nullptr, copy_event_every, copy_wait_dedupe);
         routed_stream::RouteGate rs_gate;
         size_t rs_dropped = 0;
+#if defined(STRATA_GPU_VULKAN)
+        // The Vulkan build's routed stream (vk_routed_stream_on: on by default on fused cards): the threaded issuer's own walk (the routed walk
+        // above records an event per copy, and an event record is a queue submit here, ~0.2 ms: the reason for
+        // STRATA_PREFILL_COPY_EVENT_EVERY's 16, so it is never taken).  The copies run about a layer ahead of the compute,
+        // so a layer's entries are issued before its router has run: to drop the unrouted ones, some must wait for it.
+        // So each layer's streamed experts are split by the routing history (Impl::rs_freq): the hot ones, copied as
+        // before, then a cold tail (expected to get fewer than STRATA_VK_RS_COLD tokens, default 3) that the issuer copies
+        // only once the layer's routing is known - a cold entry no token routes to is dropped.  The consumer runs the
+        // layer as two passes, each expert's rows once, as before (the same bits): the resident and hot experts, then the
+        // cold tail.  A layer's entries stay together, so what is given back is still a prefix of the walk.  Without a
+        // history (the first chunk), with an event per copy or without the native fused kernels on every layer, the walk
+        // keeps its order.  A layer with a staged (unpinned) entry keeps its order too, the others are split: a staged
+        // entry is never dropped and its job is issued in walk order, so no staged entry may sit in a cold tail.  It was
+        // the whole walk: with 0.84 GiB of the 46.84 GiB arena past the GTT budget (an RX 9070 XT whose desktop held
+        // 1.2 GB of GTT, so the last layer's experts were staged) no layer was split, and the server's agent turns of
+        // ~1,650 new tokens took 1.70-1.72 s, not 1.08-1.15.  rs_rec[s]: the layer whose offsets event s follows in this
+        // chunk (-1: none yet).
+        std::atomic<int64_t> rs_rec[Impl::kRsRing];
+        for (auto& r : rs_rec) r.store(-1, std::memory_order_relaxed);
+        std::vector<uint8_t> rs_copied, rs_cold;
+        std::vector<size_t> rs_c0;   // rs_split: where each layer's cold tail starts in seq
+        size_t rs_ncold = 0, rs_waits = 0;
+        bool rs_rows = false;   // this chunk wrote offsets rows (the history's event is recorded after the chunk)
+#ifdef STRATA_WITH_LOOP
+        const bool rs_vk = false;   // (the loop's steps index the walk, not its layers)
+#else
+        const bool rs_vk = vk_routed_stream_on() && stream_all && issuer_on && m.pp == nullptr && m.rs_off_host != nullptr;
+#endif
+        bool rs_split = false;
+        if (rs_vk) {
+            const int32_t ne = (int32_t) m.g->n_expert;
+            if (m.rs_got_ev >= 0) {   // the last chunk's routing into the history
+                cudaEventSynchronize(m.rs_ev[m.rs_got_ev]);
+                if (m.rs_freq.empty()) m.rs_freq.assign((size_t) g.n_layers * (size_t) ne, -1.0f);
+                const float inv_t = 1.0f / (float) std::max<int64_t>(m.rs_got_T, 1);
+                for (int64_t l2 = 0; l2 < g.n_layers; ++l2) {
+                    if (!m.rs_got[(size_t) l2]) continue;
+                    m.rs_got[(size_t) l2] = 0;
+                    const int32_t* off = m.rs_off_host + (size_t) l2 * ((size_t) ne + 1);
+                    float* f = m.rs_freq.data() + (size_t) l2 * (size_t) ne;
+                    for (int32_t e = 0; e < ne; ++e) {
+                        const float r = (float) (off[e + 1] - off[e]) * inv_t;
+                        f[e] = f[e] < 0.0f ? r : 0.7f * f[e] + 0.3f * r;
+                    }
+                }
+                m.rs_got_ev = -1;
+            }
+            rs_gate.reset(g.n_layers, ne);
+            rs_copied.assign(seq.size(), 0);
+            static const float rs_cold_tok = [] {
+                const char* v = std::getenv("STRATA_VK_RS_COLD");
+                return v != nullptr ? (float) std::atof(v) : 3.0f;
+            }();
+            // per layer: every entry copied by DMA (a layer with a staged entry is not split)
+            std::vector<uint8_t> rs_dma_layer((size_t) g.n_layers, 1);
+            bool any_dma = false;
+            for (int64_t l2 = LB; l2 < LE; ++l2) {
+                for (size_t k2 = seq_start[(size_t) l2]; k2 < seq_start[(size_t) l2 + 1]; ++k2)
+                    if (seq[k2].job >= 0) { rs_dma_layer[(size_t) l2] = 0; break; }
+                any_dma = any_dma || rs_dma_layer[(size_t) l2];
+            }
+            // every layer on the native fused kernels (the consumer's two passes are written for them only)
+            bool all_fused = mmq_plan().any && lay0.native && !kva_approx;
+            for (int64_t l2 = LB; all_fused && l2 < LE; ++l2) {
+                const auto& f2 = lay0.fmt[(size_t) l2];
+                all_fused = (mmq_plan().layer[(size_t) l2] || mmq_plan().fo[(size_t) l2]) && !f2.had_gu && !f2.had_d &&
+                            fused::native_supported(f2.gu_type, f2.d_type);
+            }
+            if (issuer_on && copy_event_every > 1 && any_dma && !ps_on && all_fused && !m.rs_freq.empty() &&
+                rs_cold_tok > 0.0f && LE > LB) {
+                std::vector<StreamEntry> nseq;
+                nseq.reserve(seq.size());
+                rs_cold.assign(seq.size(), 0);
+                rs_c0.assign((size_t) g.n_layers + 1, 0);
+                std::vector<size_t> cold;
+                for (int64_t l2 = LB; l2 < LE; ++l2) {   // per layer: the hot entries, then the cold ones (id order in each)
+                    const float* f = m.rs_freq.data() + (size_t) l2 * (size_t) ne;
+                    cold.clear();
+                    const bool split_l = rs_dma_layer[(size_t) l2] != 0;
+                    for (size_t k2 = seq_start[(size_t) l2]; k2 < seq_start[(size_t) l2 + 1]; ++k2) {
+                        const float fe = f[seq[k2].e];
+                        if (split_l && fe >= 0.0f && fe * (float) T < rs_cold_tok) cold.push_back(k2);
+                        else nseq.push_back(seq[k2]);
+                    }
+                    rs_c0[(size_t) l2] = nseq.size();
+                    for (size_t k2 : cold) {
+                        rs_cold[nseq.size()] = 1;
+                        nseq.push_back(seq[k2]);
+                    }
+                    rs_ncold += cold.size();
+                }
+                if (rs_ncold > 0) {
+                    seq.swap(nseq);   // (each layer's entries keep their place: seq_start holds)
+                    rs_split = true;
+                }
+            }
+            if (static bool said_vk = false; !said_vk) {
+                said_vk = true;
+                std::fprintf(stderr, "strata: routed stream%s: a streamed prompt chunk copies each layer's cold experts (fewer "
+                                     "than %.1f tokens expected, STRATA_VK_RS_COLD) after its routing, and drops those no token "
+                                     "routes to\n", rs_env ? " (STRATA_PREFILL_ROUTED_STREAM=1)"
+                                                            : " (on by default on this card; STRATA_PREFILL_ROUTED_STREAM=0 turns it off)",
+                             (double) rs_cold_tok);
+            }
+        } else
+#endif
         if (rs_on) {
             rs_gate.reset(g.n_layers, (int32_t) m.g->n_expert);
             if (static bool said = false; !said) {
@@ -6096,6 +6536,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     a_rec.store(i + 1, std::memory_order_release);
                     last_rec = (int64_t) i;
                 };
+#if defined(STRATA_GPU_VULKAN)
+                // rs_vk: a fused layer's routing is published here, from its grouping's offsets, once the event the main
+                // thread recorded behind them has passed (the host-grouped layers publish their own)
+                std::vector<int32_t> rs_cnt(rs_vk ? (size_t) m.g->n_expert : 0);
+                auto rs_poll = [&](int64_t l) {
+                    if (!rs_vk || l < 0 || rs_gate.published(l)) return;
+                    const int s = (int) (l % Impl::kRsRing);
+                    if (rs_rec[s].load(std::memory_order_acquire) != l || cudaEventQuery(m.rs_ev[s]) != cudaSuccess) return;
+                    const int32_t ne = (int32_t) m.g->n_expert;
+                    const int32_t* off = m.rs_off_host + (size_t) l * ((size_t) ne + 1);
+                    for (int32_t e = 0; e < ne; ++e) rs_cnt[(size_t) e] = off[e + 1] - off[e];
+                    rs_gate.publish(l, rs_cnt.data());
+                };
+#endif
                 // before the issuer waits: what it issued is covered, so no consumer waits on an entry with no event
                 auto cover = [&](size_t idx) { if (sparse_copied && idx > 0 && last_rec < (int64_t) idx - 1) record(idx - 1); };
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
@@ -6104,6 +6558,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (a_stop.load(std::memory_order_acquire)) return;
                         std::this_thread::yield();
                     }
+#if defined(STRATA_GPU_VULKAN)
+                    if (rs_vk) {
+                        // a cold entry (rs_split) waits for its layer's routing - what is issued is submitted first (cover),
+                        // so the copies before it run meanwhile - and any entry whose layer is published by now and that no
+                        // token routes to is dropped.  Routed entries are copied as below, into the same slots: the same bits.
+                        const StreamEntry& re = seq[idx];
+                        rs_poll(re.l);
+                        if (rs_split && rs_cold[idx] && !rs_gate.published(re.l)) {
+                            ++rs_waits;
+                            cover(idx);
+                            while (!rs_gate.published(re.l)) {
+                                if (a_stop.load(std::memory_order_acquire)) return;
+                                std::this_thread::yield();
+                                rs_poll(re.l);
+                            }
+                        }
+                        // (only with sparse records: a consumer waits by position then, so a dropped entry needs no event)
+                        if (sparse_copied && re.job < 0 && rs_gate.unrouted(re.l, re.e)) {
+                            ++rs_dropped;
+                            prev_rel = -1;   // no release was waited for here: the next entry's wait is not a duplicate
+                            if (strata::prefill::copy_event_due(idx, seq.size(), copy_event_every)) record(idx);
+                            a_issued.store(idx + 1, std::memory_order_release);
+                            continue;
+                        }
+                        rs_copied[idx] = 1;
+                    }
+#endif
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
                     const auto th = Clock::now();
@@ -6436,6 +6917,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const bool xf16 = m.xn_f16 && !m.xn16_lo && ldx == D;   // xn16 holds FP16 (its writers and readers below)
                 bool tap_bf16 = false;
                 // ---- the hyper-connection read of this half
+#if defined(STRATA_GPU_VULKAN)
+                if (c0 == 0) pf_trace("R_in", l, half, m.R, T * D, m.cs);
+#endif
                 const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
                 const std::string sn = std::string(pre) + "norm.weight", sd = std::string(pre) + "down.weight",
                                   su = std::string(pre) + "up.weight", si = std::string(pre) + "inject.weight";
@@ -6668,6 +7152,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed_out, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
+#if defined(STRATA_GPU_VULKAN)
+                if (c0 == 0) pf_trace("mixed", l, half, m.mixed, T * N, m.cs);
+#endif
 
                 if (wd_q8.data) {   // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                     core::NativeDense::hc_bf16_release(m.cs, 0, 0);
@@ -6790,7 +7277,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (loop_on) strata::kernels::loop_lora_add(m.mixed, (int) N, m.ab + HV, (int) (2 * HV), pass, l, strata::kernels::LoopTarget::kGdnB, (int) T, m.cs);
 #endif
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
+#if defined(STRATA_GPU_VULKAN)
+                    if (c0 == 0) {
+                        pf_trace("gdn_qkv", l, half, m.qkv, T * strata::core::kCompiledGeometry.ssm_conv_channels, m.cs);
+                        pf_trace("gdn_z", l, half, m.z, T * ZV, m.cs);
+                        pf_trace("gdn_ab", l, half, m.ab, T * 2 * HV, m.cs);
+                    }
+#endif
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+#if defined(STRATA_GPU_VULKAN)
+                    if (c0 == 0) {
+                        pf_trace("gdn_gate", l, half, m.gate, T * HV, m.cs);
+                        pf_trace("gdn_beta", l, half, m.beta, T * HV, m.cs);
+                    }
+#endif
                     const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     bool fused_gdn = false;
                     bool gdn_y_bf16 = false;
@@ -6812,6 +7312,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             m.z,(const float*)wnm->data,EPS,EPS,m.y,m.y_h,T,m.cs,ld_y);
 #endif
                     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+#if defined(STRATA_GPU_VULKAN)
+                    if (c0 == 0 && !fused_gdn) pf_trace("gdn_hbuf", l, half, m.hbuf, T * strata::core::kCompiledGeometry.ssm_conv_channels, m.cs);
+#endif
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
                     } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
@@ -6819,6 +7322,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+#if defined(STRATA_GPU_VULKAN)
+                    if (c0 == 0 && ld_y == 0) pf_trace("gdn_y", l, half, m.y, T * ZV, m.cs);
+#endif
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
@@ -6826,6 +7332,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!kva_state_only)   // KVA: the out projection feeds only the residual write and the MoE half
 #endif
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err, 0, ld_y, gdn_y_bf16 ? m.y_h : nullptr)) return false;
+#if defined(STRATA_GPU_VULKAN)
+                        if (c0 == 0) pf_trace("gdn_bo", l, half, m.bo, T * N, m.cs);
+#endif
 #ifdef STRATA_WITH_LOOP
                         if (loop_on) strata::kernels::loop_lora_add_f16(m.y_h, (int) (ld_y ? ld_y : ZV), m.bo, (int) N, pass, l, strata::kernels::LoopTarget::kGdnOut, (int) T, m.cs);
                     }
@@ -7681,6 +8190,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         if (fused_nat && !fp4_nat && !fp8_nat) fused::p1a_input(had_gu ? nullptr : m.mixed_h, m.H_bytes);
                         bool p1a_layer = false;
                         fused::group(m.ids, T * K, (int) K, (int) m.g->n_expert, m.GU, m.slot_dev, m.src_dev, m.cs);
+#if defined(STRATA_GPU_VULKAN)
+                        if (rs_vk) {   // the grouping's offsets: the next chunk's history, and (split) for the issuer (rs_poll)
+                            const size_t ne1 = (size_t) m.g->n_expert + 1;
+                            // (a kernel that binds both ends at their pointers, so it writes mapped memory too; copy_i32
+                            // takes a pointer outside the device's memory for a host copy, which waits for the stream)
+                            strata::kernels::copy_i32_from_mapped(m.rs_off_dev + (size_t) l * ne1, (const int32_t*) m.GU,
+                                                                  (int64_t) ne1, m.cs);
+                            m.rs_got[(size_t) l] = 1;
+                            if (rs_split) {   // (an event record is a submit here: only when the issuer waits for it)
+                                const int sl = (int) (l % Impl::kRsRing);
+                                cudaEventRecord(m.rs_ev[sl], m.cs);
+                                rs_rec[sl].store(l, std::memory_order_release);
+                            }
+                            rs_rows = true;
+                        }
+#endif
                         // launches over the experts in id order, each at most kMaxBatch experts (STRATA_PF_BATCH: below)
                         // of which at most a third of the ring streamed: the next batch's blobs arrive while one computes.
                         // An expert the routing did not pick has no tiles; its ring slot is given back with its batch.
@@ -7703,15 +8228,64 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }();
                         const bool wide = fused_nat && !fp4_nat && !fp8_nat && pf_batch > fused::kMaxBatch && fused::native_wide();
                         const int per_launch = wide ? pf_batch : std::min(pf_batch, fused::kMaxBatch);
+#if defined(STRATA_GPU_VULKAN)
+                        // rs_split: the layer in two passes, each expert's rows once - the resident and hot experts
+                        // ([k, rs_c0[l])) with the cold ones left out (a null blob: their tiles return at once), then the
+                        // cold tail ([rs_c0[l], kend), copied after this layer's routing) with every other expert left out.
+                        // A dropped cold expert has no rows, so no tiles.
+                        std::vector<int32_t> rs_ce;   // the cold entries' expert -> seq index (-1: not cold)
+                        if (rs_split) {
+                            if (!fused_nat || fp4_nat || fp8_nat || wide || had_gu || had_d) {
+                                err = "prefill: the routed stream's split walk reached a layer off the native fused kernels";
+                                return false;
+                            }
+                            rs_ce.assign((size_t) m.g->n_expert, -1);
+                            for (size_t kk = rs_c0[(size_t) l]; kk < kend; ++kk) rs_ce[(size_t) seq[kk].e] = (int32_t) kk;
+                        }
+                        const size_t kend_h = rs_split ? rs_c0[(size_t) l] : kend;
+                        for (int pass = 0; pass < (rs_split ? 2 : 1); ++pass) {
+                        const size_t kend_p = pass == 0 ? kend_h : kend;   // (pass 1 starts where pass 0 ended: rs_c0[l])
                         for (int32_t e = 0; e < m.g->n_expert;) {
+                            if (pass == 1) {   // the next batch starts at the next cold entry
+                                if (k >= kend_p) break;
+                                e = seq[k].e;
+                            }
+#else
+                        for (int32_t e = 0; e < m.g->n_expert;) {
+#endif
                             fused::Batch b;
                             std::optional<fused::WideBatch> wb;   // wide: the launch's pointers (b keeps e0 / e1)
                             if (wide) wb.emplace();
                             const uint8_t** blob = wb ? wb->blob : b.blob;
                             b.e0 = e;
                             const size_t k0 = k;
+#if defined(STRATA_GPU_VULKAN)
+                            bool rs_any = pass == 0;   // pass 1: some entry of the batch was copied (else no launch)
+                            if (pass == 1) {   // the cold tail: its entries in id order, the rest of the range null
+                                for (; e < m.g->n_expert && e - b.e0 < per_launch; ++e) {
+                                    if (k < kend_p && seq[k].e == e) {
+                                        if (k - k0 == per) break;
+                                        wait_issued(k);   // the issuer has decided it: copied or dropped
+                                        blob[e - b.e0] = rs_copied[k] ? m.stage_dev[k % (size_t) m.ring] : nullptr;
+                                        rs_any = rs_any || rs_copied[k];
+                                        ++k;
+                                    } else {
+                                        blob[e - b.e0] = nullptr;
+                                    }
+                                    if (k >= kend_p) { ++e; break; }
+                                }
+                            } else
+#endif
                             for (; e < m.g->n_expert && e - b.e0 < per_launch; ++e) {
+#if defined(STRATA_GPU_VULKAN)
+                                if (rs_split && rs_ce[(size_t) e] >= 0) {   // cold: the second pass
+                                    blob[e - b.e0] = nullptr;
+                                    continue;
+                                }
+                                if (k < kend_h && seq[k].e == e) {
+#else
                                 if (k < kend && seq[k].e == e) {
+#endif
                                     if (k - k0 == per) break;
                                     blob[e - b.e0] = m.stage_dev[k % (size_t) m.ring];
                                     ++k;
@@ -7727,9 +8301,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // one copy stream, in order: the batch's last blob covers the others
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k - 1);
+#if defined(STRATA_GPU_VULKAN)
+                                if (rs_split && pass == 1) {   // nothing to wait for when the whole batch was dropped
+                                    size_t kc = k;
+                                    while (kc > k0 && !rs_copied[kc - 1]) --kc;
+                                    if (kc > k0) wait_copied(kc - 1, (kc - 1) % (size_t) m.ring);
+                                } else
+#endif
                                 wait_copied(k - 1, (k - 1) % (size_t) m.ring);
                             }
                             pt.mark(kPfGemmGU, cs);
+#if defined(STRATA_GPU_VULKAN)
+                            if (!rs_any) {   // a cold batch with every entry dropped: no rows, no launch
+                            } else
+#endif
                             if (fp4_nat) {
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
@@ -7758,6 +8343,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else {
                                 fused::experts(b, (int) m.g->n_expert, T * K, m.GU, m.Xq, m.src_dev, m.H, m.Dm, m.cs);
                             }
+#if defined(STRATA_GPU_VULKAN)
+                            // one event releases the batch's slots (as the int8 groups do): an event record is a queue
+                            // submit here (0.2 ms; 128 a batch cost 4.3 s of a 4K prompt on the RX 7900 XTX).  A batch
+                            // is at most a third of the ring, so the event is not re-recorded before those slots' waits.
+                            if (k > k0 && rs_any) {   // (a batch with no launch keeps its slots' last release)
+                                const int rel = (int) ((k - 1) % (size_t) m.ring);
+                                cudaEventRecord(m.used[rel], m.cs);
+                                for (size_t kk = k0; kk < k; ++kk) m.used_of[kk % (size_t) m.ring] = rel;
+                            }
+#else
                             // One event releases the batch's slots (the grouped flush idiom at the flush below):
                             // give_back hands them back together and the consumer waited on the batch's last copy
                             // only, so a record per slot was ~128 WDDM submissions a batch for the same release.
@@ -7777,11 +8372,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     m.used_of[kk % (size_t) m.ring] = (int) (kk % (size_t) m.ring);
                                 }
                             }
+#endif
                             if (k > k0) {
                                 consumed = k;
                                 give_back(consumed);
                             }
                         }
+#if defined(STRATA_GPU_VULKAN)
+                        }   // the passes
+#endif
                         if (fused_nat && had_d) fused::set_down_rotation(false, nullptr);
                         if (fused_nat && fused::p1a_wanted()) {
                             fused::p1a_input(nullptr, 0);
@@ -7960,7 +8559,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         // STRATA_PREFILL_ROUTED_STREAM: this layer's routing to the issuer (it drops the unrouted entries
                         // it has not issued yet; the walk below gives every unrouted entry back without reading it)
+#if defined(STRATA_GPU_VULKAN)
+                        if (rs_on || rs_vk) rs_gate.publish(l, m.cnt.data());
+#else
                         if (rs_on) rs_gate.publish(l, m.cnt.data());
+#endif
                         const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                         const bool pre_peer_i8 = m.pp && m.pp->compact && m.pp->fr_xq != nullptr && m.pp->i8_rec != nullptr &&
                                                  !fused_l && peer_layer_i8_ok(l);
@@ -7985,11 +8588,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
 #if defined(STRATA_HAVE_Q4S)
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages, or Q4S zero-copy body)
-                                if (c <= cpu_share_nt() && (q4s_l ? (m.src->q4s_header(l, e) != nullptr)
+#if defined(STRATA_GPU_VULKAN)
+                                if (c <= cpu_share_nt_for(T) && (q4s_l ? (m.src->q4s_header(l, e) != nullptr)
                                                                   : (m.src->pinned(l, e) || !m.src->transient(l, e))))
 #else
+                                if (c <= cpu_share_nt() && (q4s_l ? (m.src->q4s_header(l, e) != nullptr)
+                                                                  : (m.src->pinned(l, e) || !m.src->transient(l, e))))
+#endif
+#else
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
+#if defined(STRATA_GPU_VULKAN)
+                                if (c <= cpu_share_nt_for(T) && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+#else
                                 if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+#endif
 #endif
                                     cand.emplace_back(c, e);
                             }
@@ -9956,7 +10568,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // walk's `gg_nslots == 0 -> give_back(consumed)` then hands back everything up to here), so no slot of the open group
                             // can be refilled before it is read.  The stager is held back by those entries meanwhile: when the entries not yet
                             // handed back plus a full group would come near the ring, the early launch is kept.
+#if defined(STRATA_GPU_VULKAN)
+                            // The Vulkan build, Qwen3.8-Flash-Next (not the q4_lite build: not measured there): on unless STRATA_I8_DEFER is set
+                            // (=1 on, anything else off).  Each early launch is a release event the copy queue then waits for, and on Vulkan a wait
+                            // on another queue's event splits both queues' submissions: a prompt that leaves many streamed experts unrouted cut its
+                            // groups into fragments and the submissions doubled.  RX 6900 XT, IQ3_S, the server's settings with DFlash2, prompt ms
+                            // as-is / on (two runs each, the same first logits): strata_bench's 4K prompt of words 5,089-5,476 / 4,245-4,250 (HIP
+                            // 0.1.83 4,222-4,276), 4,000 tokens of text 4,586-4,590 / 4,233-4,237, 8,000 8,588-8,604 / 8,293-8,295, 16,000
+                            // 17,505-17,862 / 16,880-16,942, the 16K prompt of words 18,362 / 17,057; 600-2,500 tokens (the staged walk) the same.
+                            // strata_bench on the server (two runs): 4K 767-770 -> 874-878 tok/s, 16K 844-845 -> 905-908.  RX 7000 / 9000 run these layers on the
+                            // fused kernels, not the int8 groups.
+                            static const bool i8_defer = [] {
+                                const char* v = std::getenv("STRATA_I8_DEFER");
+                                if (v != nullptr && v[0] != '\0') return v[0] == '1';
+                                return std::string_view(strata::core::kGeometryName) != "q4_lite";
+                            }();
+#else
                             static const bool i8_defer = [] { const char* v = std::getenv("STRATA_I8_DEFER"); return v != nullptr && v[0] == '1'; }();
+#endif
+#if defined(STRATA_GPU_VULKAN)
+                            // An entry no token picked is never read by the compute stream, so its slot's refill waits for nothing
+                            // there: used_of points it at used[kUsedNone] (recorded once at setup, a wait met at once) instead of an
+                            // event recorded here.  An event record is a queue submit on this engine (~45-150 us of the issuing
+                            // thread): a 4K prompt of words left 11,080 entries unrouted on an RX 6900 XT (485 ms of submits), the 16K
+                            // prompt ~11,000 more after runs of them shared one event.  The refill still follows the slot's earlier
+                            // copy on the copy stream, as it did (the event recorded here never waited for that copy either).
+                            auto release_to = [&](int32_t e_stop) {
+                                while (k < kend && seq[k].e < e_stop) {
+                                    const bool defer = i8_defer && i8_l && gg_nslots > 0 &&
+                                                       (k + 1 - given_upto) + (size_t) strata::prefill::i8grp::kGroupMax + 2 < (size_t) m.ring;
+                                    if (gg_nslots > 0 && !defer) flush(0);   // the open group's slots get their event first
+                                    m.used_of[(int) (k % (size_t) m.ring)] = kUsedNone;
+                                    consumed = ++k;
+                                    if (!defer) give_back(consumed);
+                                }
+                            };
+#else
                             auto release_to = [&](int32_t e_stop) {
                                 while (k < kend && seq[k].e < e_stop) {
                                     const bool defer = i8_defer && i8_l && gg_nslots > 0 &&
@@ -9969,6 +10616,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!defer) give_back(consumed);
                                 }
                             };
+#endif
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
                                 release_to(e);
@@ -10440,13 +11088,36 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (issuer.joinable()) {
             issuer.join();
+#if defined(STRATA_GPU_VULKAN)
+            if (rs_vk && rs_rows && cudaEventRecord(m.rs_ev[0], m.cs) == cudaSuccess) {   // the next chunk's history
+                m.rs_got_T = T;
+                m.rs_got_ev = 0;
+            }
+#endif
             stats_.ms_experts_host += iss_ms;
             stats_.experts_streamed += iss_streamed;
             stats_.experts_dma += iss_dma;
+#if defined(STRATA_GPU_VULKAN)
+            if ((rs_on || rs_vk) && std::getenv("STRATA_TRACE")) {
+#else
             if (rs_on && std::getenv("STRATA_TRACE")) {
+#endif
                 std::fprintf(stderr, "strata trace: routed stream: chunk from token %lld (%lld tokens): %lld of %zu ring entries "
                                      "copied, %zu dropped (no token routes to them), depth %d\n", (long long) p0, (long long) T,
                              (long long) iss_streamed, seq.size(), rs_dropped, rs_depth);
+#if defined(STRATA_GPU_VULKAN)
+                if (rs_vk) {   // the split walk, and the entries no token routed to of the layers the issuer saw published
+                    size_t unr = 0, pub = 0;
+                    for (const StreamEntry& en : seq) {
+                        if (!rs_gate.published(en.l)) continue;
+                        ++pub;
+                        if (rs_gate.unrouted(en.l, en.e)) ++unr;
+                    }
+                    std::fprintf(stderr, "strata trace: routed stream: split walk %s, %zu cold entries, %zu routing waits; "
+                                         "%zu of the %zu entries of published layers had no token\n",
+                                 rs_split ? "on" : "off", rs_ncold, rs_waits, unr, pub);
+                }
+#endif
                 std::fflush(stderr);
             }
             if (copy_wait_dedupe && pt.on)
