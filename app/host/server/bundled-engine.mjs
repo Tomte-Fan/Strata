@@ -99,6 +99,10 @@ export function windowsDisplayVendors({ platform = process.platform, run = execF
 }
 
 const BACKEND_OF_VENDOR = [['10de', 'cuda'], ['1002', 'hip'], ['8086', 'sycl']];
+/** The GPU engine families a build can be. The Vulkan engine runs on AMD cards (Linux), so its make is AMD's, as Control's engine_component.MAKE_OF. */
+const GPU_BACKENDS = ['cuda', 'hip', 'sycl', 'vulkan'];
+const MAKE_OF = { vulkan: 'hip' };
+const makeOf = backend => MAKE_OF[backend] ?? backend;
 
 /**
  * Every engine family this PC's graphics cards can run, in the order NVIDIA, AMD, Intel; STRATA_ENGINE_BACKEND wins. A PC with two
@@ -106,7 +110,7 @@ const BACKEND_OF_VENDOR = [['10de', 'cuda'], ['1002', 'hip'], ['8086', 'sycl']];
  */
 export function gpuBackendsHere(env = process.env, { vendors = windowsDisplayVendors() } = {}) {
   const forced = String(env.STRATA_ENGINE_BACKEND ?? '').trim().toLowerCase();
-  if (forced) return ['cuda', 'hip', 'sycl'].includes(forced) ? [forced] : [];
+  if (forced) return GPU_BACKENDS.includes(forced) ? [forced] : [];
   if (vendors.size) {
     const list = BACKEND_OF_VENDOR.filter(([vendor]) => vendors.has(vendor)).map(([, backend]) => backend);
     if (list.length) return list;
@@ -134,7 +138,7 @@ export function gpuBackendHere(env = process.env, options = {}) {
 }
 
 const HIP_FAMILIES = [['RX 9000', ['gfx1200', 'gfx1201']], ['RX 7000', ['gfx1100', 'gfx1101', 'gfx1102']], ['RX 6000', ['gfx1030', 'gfx1031']], ['Ryzen AI Max', ['gfx1151']]];
-const MAKE_NAME = { cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel' };
+const MAKE_NAME = { cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel', vulkan: 'AMD' };
 
 /** The plain sentence for a build made for another make of graphics card than this PC has. */
 export function wrongMakeNotice(manifest, here) {
@@ -193,9 +197,11 @@ export async function installBundledEngine({ bundleDir, components, platform = n
     // A PC with two makes (an AMD card for the model, an NVIDIA card for the desktop) accepts a build for either (#3892).
     const wantedList = backend === undefined ? gpuBackendsHere() : (Array.isArray(backend) ? backend : backend ? [backend] : []);
     const wanted = wantedList[0] ?? null;
-    if (wanted && ['cuda', 'hip', 'sycl'].includes(wanted)) {
-      const gpu = packages.filter(p => ['cuda', 'hip', 'sycl'].includes(p.manifest.backend));
-      const fits = packages.filter(p => !gpu.includes(p) || wantedList.includes(p.manifest.backend));
+    if (wanted && GPU_BACKENDS.includes(wanted)) {
+      // the make decides: an AMD PC takes the HIP and the Vulkan builds alike
+      const wantedMakes = wantedList.map(makeOf);
+      const gpu = packages.filter(p => GPU_BACKENDS.includes(p.manifest.backend));
+      const fits = packages.filter(p => !gpu.includes(p) || wantedMakes.includes(makeOf(p.manifest.backend)));
       if (gpu.length && !fits.length) {
         const first = gpu.sort((a, b) => compareVersions(b.manifest.version, a.manifest.version))[0].manifest;
         return { action: 'wrong-make', built: first.backend, here: wanted, notice: wrongMakeNotice(first, wanted) };

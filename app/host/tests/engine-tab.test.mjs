@@ -106,6 +106,7 @@ test('engine helpers: sizes, makes and version order', () => {
   assert.equal(engineSize(10, 'en'), '1 MB');
   assert.equal(engineMake('cuda'), 'NVIDIA');
   assert.equal(engineMake('hip'), 'AMD');
+  assert.equal(engineMake('vulkan'), 'AMD (Vulkan)');   // the AMD Vulkan engine (engine/vulkan), added as a local build
   assert.equal(engineMake('sycl'), 'Intel');
   assert.equal(versionLess('0.1.9', '0.1.10'), true);
   assert.equal(versionLess('0.1.49', '0.1.49.1'), true);
