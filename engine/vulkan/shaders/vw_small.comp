@@ -1,0 +1,118 @@
+// vw_small.comp - the verify window's small kernels (the native decode chain):
+// kernels/cuda/verify_kernels.cu's broadcast_streams_kernel, copy_row_to_first_kernel, copy_rows_strided_kernel,
+// map_ids_kernel, res_patch_kernel, force_token_kernel and elementwise.cu's scatter_rows_kernel.
+//
+//   mode 0  broadcast   R[t][i] = x[t][i % n]        every stream of a token gets its embedding
+//   mode 1  row_to_first a/b/c <- their row "row_dev[0]" (the sliding-window shift the verify window does once)
+//   mode 2  rows_strided dst[i] = src[r][c]          float4 units, the CUDA's own index math
+//   mode 3  map_ids     ids[i] = table[ids[i]]
+//   mode 4  res_patch   table[pairs[2k]] = pairs[2k+1]
+//   mode 5  force_token *tok = force[j] when force[j] >= 0
+//   mode 6  scatter      dst[rows[i]][c] = src[i][c]
+//   mode 7  rebase       ptr[k] = dst2 && dst2[k] ? dst2[k] : base + k * blob_bytes   (the resident experts'
+//                        address table: `n` is read from the device, as the CUDA kernel reads it)
+//
+// All seven are pure copies/gathers: one local size (256) serves every mode, and each keeps the CUDA's own
+// indexing and grid-stride walk.  Nothing here does arithmetic, so the gates are bitwise.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int hc;
+    int n_tok;
+    int pad0;
+    int64_t n, n2, n3;
+    uint64_t p0, p1, p2, p3;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t u[]; };   // 8-aligned words
+
+void main() {
+    const uint t = gl_LocalInvocationIndex;
+
+    if (pc.mode == 0) {   // broadcast_streams: grid (ceil(n*hc/256), n_tok)
+        const int64_t tk = int64_t(gl_WorkGroupID.y);
+        const int64_t i = int64_t(gl_WorkGroupID.x) * 256 + int64_t(t);
+        const int64_t nhc = pc.n * int64_t(pc.hc);
+        if (i >= nhc) return;
+        F32(pc.p1).f[uint(tk * nhc + i)] = F32(pc.p0).f[uint(tk * pc.n + i % pc.n)];
+        return;
+    }
+    if (pc.mode == 1) {   // copy_row_to_first: the same grid-stride, three rows
+        const int64_t row = int64_t(I32(pc.p0).i[0]);
+        if (row == 0) return;
+        const int64_t i0 = int64_t(gl_WorkGroupID.x) * 256 + int64_t(t);
+        const int64_t st = int64_t(gl_NumWorkGroups.x) * 256;
+        for (int64_t i = i0; i < pc.n; i += st) F32(pc.p1).f[uint(i)] = F32(pc.p1).f[uint(row * pc.n + i)];
+        for (int64_t i = i0; i < pc.n2; i += st) F32(pc.p2).f[uint(i)] = F32(pc.p2).f[uint(row * pc.n2 + i)];
+        for (int64_t i = i0; i < pc.n3; i += st) F32(pc.p3).f[uint(i)] = F32(pc.p3).f[uint(row * pc.n3 + i)];
+        return;
+    }
+    if (pc.mode == 2) {   // copy_rows_strided, in float4 units
+        const int64_t total = pc.n2 * pc.n;   // rows * w4 ... n holds w4, n2 the rows
+        const int64_t i = int64_t(gl_GlobalInvocationID.x);
+        const int64_t st = int64_t(gl_NumWorkGroups.x) * 256;
+        for (int64_t j = i; j < total; j += st) {
+            const int64_t r = j / pc.n, c = j - r * pc.n;
+            const int64_t s = (r * pc.n3 + c) * 4;
+            const int64_t d = j * 4;
+            F32(pc.p0).f[uint(d)] = F32(pc.p1).f[uint(s)];
+            F32(pc.p0).f[uint(d + 1)] = F32(pc.p1).f[uint(s + 1)];
+            F32(pc.p0).f[uint(d + 2)] = F32(pc.p1).f[uint(s + 2)];
+            F32(pc.p0).f[uint(d + 3)] = F32(pc.p1).f[uint(s + 3)];
+        }
+        return;
+    }
+    if (pc.mode == 3) {   // map_ids: one block, the first n threads
+        if (int64_t(t) >= pc.n) return;
+        I32(pc.p0).i[t] = I32(pc.p1).i[uint(I32(pc.p0).i[t])];
+        return;
+    }
+    if (pc.mode == 4) {   // res_patch
+        const int64_t k = int64_t(gl_GlobalInvocationID.x);
+        if (k >= pc.n) return;
+        I32(pc.p0).i[uint(I32(pc.p1).i[uint(2 * k)])] = I32(pc.p1).i[uint(2 * k + 1)];
+        return;
+    }
+    if (pc.mode == 5) {   // force_token: one thread
+        if (t != 0u) return;
+        const int f = I32(pc.p1).i[uint(pc.n)];
+        if (f >= 0) I32(pc.p0).i[0] = f;
+        return;
+    }
+    if (pc.mode == 8) return;   // gpu_noop: an empty dispatch (STRATA_DUMMY_NODES prices one graph node)
+    if (pc.mode == 7) {   // rebase_ptrs: CUDA's <<<1, 128>>>, thread k writes entry k
+        // The module is 256 wide, so the spare half must NOT run: with only the count guard below, threads
+        // 128..255 still pass when *n is larger than 128 and write table entries past the caller's array.
+        const uint64_t k = uint64_t(t);
+        if (t >= 128u || k >= uint64_t(I32(pc.p1).i[0])) return;
+        // `dst2` is the caller's optional override table and it is NOT as long as the pointer table: the engine's
+        // dst2 block holds kStagingBlobs (16) entries while *n can be every entry of the group.  Reading dst2[k]
+        // past its end is a VM fault (u7g: vw_small grid 1x1x1, an SQC instruction fault), so the override applies
+        // only where the table holds an entry - which its zero-fill already means.
+        uint64_t alt = uint64_t(0);   // (an `if`: this glslc cannot parse a buffer_reference constructor inside `? :`)
+        if (pc.p3 != uint64_t(0) && pc.n3 > int64_t(0) && int64_t(k) < pc.n3) alt = U64(pc.p3).u[uint(k)];
+        U64(pc.p0).u[uint(k)] = alt != uint64_t(0) ? alt : pc.p2 + k * uint64_t(pc.n);
+        return;
+    }
+
+    // mode 6: scatter_rows_f32, one block a row, the block walking width4
+    {
+        const int64_t r = int64_t(gl_WorkGroupID.x);
+        const int64_t dst_row = int64_t(I32(pc.p2).i[uint(r)]);
+        for (int64_t c = int64_t(t); c < pc.n; c += 256) {
+            const int64_t s = (r * pc.n + c) * 4;
+            const int64_t d = (dst_row * pc.n + c) * 4;
+            F32(pc.p1).f[uint(d)] = F32(pc.p0).f[uint(s)];
+            F32(pc.p1).f[uint(d + 1)] = F32(pc.p0).f[uint(s + 1)];
+            F32(pc.p1).f[uint(d + 2)] = F32(pc.p0).f[uint(s + 2)];
+            F32(pc.p1).f[uint(d + 3)] = F32(pc.p0).f[uint(s + 3)];
+        }
+    }
+}

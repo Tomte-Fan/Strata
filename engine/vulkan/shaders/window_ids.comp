@@ -1,0 +1,48 @@
+// window_ids.comp - window_ids and window_ids_floor of kernels/cuda/verify_kernels.cu: the
+// selection of a sliding attention window becomes the last `window` cells (or the cells from a floor up).
+//
+// Grid (8, n) x 256 threads, exactly CUDA's: query q reads its own four-word step record (n_kv at [1]), every
+// block writes a strided slice of `ids`, and block 0's thread 0 writes the record's width at [3] after a
+// barrier.  The floor is read from DEVICE memory when the kernel runs, so a captured graph keeps the pointer
+// and the session may change the value between replay (KVA's first real draft cell).
+//
+// window_start (window_start.hpp) is transcribed here: start = max(0, n_kv - window), raised to the floor and
+// capped at n_kv - 1, so a floor at or past the end never leaves attention with nothing to read.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;        // 0 = window_ids, 1 = window_ids_floor
+    int window;
+    int n;
+    int pad0;
+    uint64_t steps;
+    uint64_t ids;
+    uint64_t floor_cell;
+    int64_t stride;  // ids[q * stride + j]
+    int pad1;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+void main() {
+    const int q = int(gl_WorkGroupID.y);
+    const uint tid = gl_LocalInvocationIndex;
+    const uint at = uint(q) * 4u + 1u;
+    const int n_kv = I32(pc.steps).i[at];
+    int start = n_kv > pc.window ? n_kv - pc.window : 0;
+    if (pc.mode == 1) {
+        const int floor_cell = I32(pc.floor_cell).i[0];
+        if (floor_cell > start) start = floor_cell;
+        if (start > n_kv - 1) start = n_kv > 0 ? n_kv - 1 : 0;
+    }
+    const int width = n_kv - start;
+    const uint64_t row = uint64_t(q) * uint64_t(pc.stride);
+    for (int j = int(gl_WorkGroupID.x) * 256 + int(tid); j < width; j += 8 * 256)
+        I32(pc.ids).i[uint(row + uint64_t(j))] = start + j;
+    barrier();
+    if (gl_WorkGroupID.x == 0u && tid == 0u) I32(pc.steps).i[uint(q) * 4u + 3u] = width;
+}

@@ -1,0 +1,93 @@
+// vw_gdn.comp - the verify window's GDN kernels (the native decode chain): kernels/cuda/
+// verify_kernels.cu's gdn_conv_l2_body (gdn_conv_l2_multi_kernel) and gdn_conv_commit_kernel.
+//
+//   mode 0  conv_l2   for token t (= t_begin + blockIdx.y) of the window: the 4-tap conv over
+//                     [hist0, hist1, hist2, x_0 .. x_t], SiLU, then the L2 norm of the first qk_heads
+//                     128-channel slices; h[t] gets it.  `hist` is written ONLY with commit (one token).
+//   mode 1  commit    hist[3] <- the last three of [hist(3) | x_0 .. x_{n-1}], n = *n_keep (0 leaves it)
+//   mode 2  commit all the window's GDN layers in one launch (gdn_conv_commit_layers_kernel): grid.y is the
+//                     layer, its history at layer * hist_stride and its qkv at layer * qkv_stride (FLOATS)
+//
+// One block a 128-channel slice (channels / 128 blocks), 128 threads, the CUDA's shape: the norm is the block's
+// 32-lane xor tree then the four partials, and it is `y * rsqrt(sum + eps)` - the native l2_norm, no division.
+// Pins 32 for that tree; `__expf` is iq_expf and `rsqrtf` is 1 / sqrt, as every producer here does.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define S 128
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int C;          // conv channels (10240)
+    int qk_heads;   // the slices the L2 normalises (32)
+    int t_begin;
+    int commit;     // mode 0: keep the token in the history (one token only)
+    int pad0;
+    float eps;
+    int pad1;
+    int64_t hist_stride;   // mode 2: floats between two layers' histories
+    int64_t qkv_stride;    // mode 2: floats between two layers' qkv rows
+    uint64_t hist, qkv, w, h, nkeep;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+shared float part[S / 32];
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    if (pc.mode == 1 || pc.mode == 2) {   // gdn_conv_commit / gdn_conv_commit_layers
+        const uint64_t c = uint64_t(gl_WorkGroupID.x) * uint64_t(S) + uint64_t(tid);
+        if (c >= uint64_t(pc.C)) return;
+        const int n = I32(pc.nkeep).i[0];
+        if (n <= 0) return;
+        const int layer = pc.mode == 2 ? int(gl_WorkGroupID.y) : 0;
+        const uint64_t hist_at = pc.hist + uint64_t(layer) * uint64_t(pc.hist_stride) * uint64_t(4);
+        const uint64_t qkv_at = pc.qkv + uint64_t(layer) * uint64_t(pc.qkv_stride) * uint64_t(4);
+        float seq[3];
+        for (int j = 0; j < 3; ++j) {
+            const int src = n + j;   // the last three of [hist(3) | x_0 .. x_{n-1}]
+            seq[j] = src < 3 ? F32(hist_at).f[uint(c * 3u + uint(src))]
+                             : F32(qkv_at).f[uint(uint64_t(src - 3) * uint64_t(pc.C) + c)];
+        }
+        for (int j = 0; j < 3; ++j) F32(hist_at).f[uint(c * 3u + uint(j))] = seq[j];
+        return;
+    }
+
+    // mode 0: conv + SiLU (+ the L2 of the q/k slices)
+    const int t = pc.t_begin + int(gl_WorkGroupID.y);
+    const uint c = gl_WorkGroupID.x * uint(S) + tid;
+    float win[3];
+    for (int j = 0; j < 3; ++j) {
+        const int src = t + j;   // index into [hist(3) | x...]
+        win[j] = src < 3 ? F32(pc.hist).f[uint(c * 3u + uint(src))]
+                         : F32(pc.qkv).f[uint(uint64_t(src - 3) * uint64_t(pc.C) + c)];
+    }
+    const float v0 = win[0], v1 = win[1], v2 = win[2];
+    const float x = F32(pc.qkv).f[uint(uint64_t(t) * uint64_t(pc.C) + c)];
+    if (pc.commit != 0) {
+        F32(pc.hist).f[uint(c * 3u)] = v1;
+        F32(pc.hist).f[uint(c * 3u + 1u)] = v2;
+        F32(pc.hist).f[uint(c * 3u + 2u)] = x;
+    }
+    const float sum = v0 * F32(pc.w).f[uint(c * 4u)] + v1 * F32(pc.w).f[uint(c * 4u + 1u)] +
+                      v2 * F32(pc.w).f[uint(c * 4u + 2u)] + x * F32(pc.w).f[uint(c * 4u + 3u)];
+    float y = sum / (1.0f + iq_expf(-sum));
+    if (int(gl_WorkGroupID.x) < pc.qk_heads) {
+        float sq = y * y;
+        for (int o = 16; o > 0; o >>= 1) sq += subgroupShuffleXor(sq, uint(o));
+        if ((tid & 31u) == 0u) part[tid >> 5u] = sq;
+        barrier();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        y *= 1.0f / sqrt(ss + pc.eps);
+    }
+    F32(pc.h).f[uint(uint64_t(t) * uint64_t(pc.C) + c)] = y;
+}

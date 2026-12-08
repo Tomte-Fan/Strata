@@ -1,0 +1,369 @@
+// df2_small.comp - the DFlash2 drafter's small kernels (kernels/cuda/dflash2.cu), one mode each; src/engine/df2.cpp launches them.
+//
+//   0 quant_rows       1 rms_quant        2 conv_quant       3 conv_rms_quant   4 norm_rope_qk     5 kv_ring
+//   6 swiglu_quant     7 attn_merge       8 rope_table_inv   9 iota_pos         10 q8_tile         11 q4_tile
+//
+// THE PLANAR QUANTIZATION (quant_block): a subgroup of 32 is one 32-value block; amax by the lane-xor max, d = amax / 127, q =
+// round-half-even(v * (127 / amax)).  The CUDA writes one int8 a lane; with no 8-bit storage here, lane 4k gathers its three
+// neighbours' bytes and writes the word.
+//
+// Arithmetic as the CUDA compiles it: an add next to a multiply is the fma nvcc / hipcc contract it to; the warp sums are the
+// lane-xor butterfly (s26ts::tplain<16>); a float quotient is formed in double and rounded once (RADV turns a float division into
+// rcp * mul; a quotient of two floats can never land on a float midpoint, so this is the correctly rounded one); __expf is iq_expf.
+// sin / cos of the rope tables (the angle is reduced to [-pi, pi] in double first, as the CUDA's) come from a double polynomial,
+// rounded to float: RADV's float sin / cos are not accurate enough for a rotary table.
+//
+// Workgroups are 256; the kernels whose CUDA block is 128 (norm_rope_qk, kv_ring, attn_merge) take two of those blocks a workgroup.
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int i0, i1, i2, i3, i4, i5, i6;
+    float eps;
+    int pad0;
+    uint64_t p0, p1, p2, p3, p4, p5, p6, p7, p8;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F64 { double d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer I64 { int64_t v[]; };
+
+#include "q8_1_quant.glsl"   // iq_expf: the __expf transcription
+
+const int HD = 128;
+const int KV = 8;            // kDf2Kv
+const int MAX_CHUNKS = 17;   // kDf2MaxChunks
+
+shared float red[32];
+shared float red2[2][4];
+shared float ys[2][HD];
+
+uint lane_id() { return gl_LocalInvocationIndex & 31u; }
+
+float wave_sum(float v) {
+    for (uint o = 16u; o >= 1u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+float fdiv(float a, float b) { return float(double(a) / double(b)); }
+
+// quant_block: value v of block blk of column col (K values a column), every lane of the subgroup calls it
+void quant_block(float v, uint blk, uint col, uint K, uint64_t xq, uint64_t xd) {
+    const uint lane = lane_id();
+    const float amax = subgroupMax(abs(v));
+    const float d = fdiv(amax, 127.0);
+    const float inv = amax > 0.0 ? fdiv(127.0, amax) : 0.0;
+    const int q = int(roundEven(v * inv));
+    const uint b = uint(q) & 0xFFu;
+    const uint base = lane & ~3u;
+    const uint w = subgroupShuffle(b, base) | (subgroupShuffle(b, base + 1u) << 8u) | (subgroupShuffle(b, base + 2u) << 16u) |
+                   (subgroupShuffle(b, base + 3u) << 24u);
+    if ((lane & 3u) == 0u) U32(xq).u[(col * K + blk * 32u + lane) >> 2u] = w;
+    if (lane == 0u) F32(xd).f[col * (K / 32u) + blk] = d;
+}
+
+uint byte_at(uint64_t base, uint64_t off) {
+    return (U32(base + (off & ~3ul)).u[0] >> (8u * uint(off & 3ul))) & 0xFFu;
+}
+
+// float(x) rounded to nearest even, in integer arithmetic: the compiler folds double(float(x)) back to x (precise or not;
+// vk-df2 measured the rope tables at the unrounded angle, up to 240 ulp off near the zeros).  For |x| in the normal float range,
+// else a signed zero (the angles here are in [-pi, pi]).
+float d2f_rne(double x) {
+    const uvec2 w = unpackDouble2x32(x);
+    const uint sign = w.y & 0x80000000u;
+    const int e = int((w.y >> 20u) & 0x7FFu) - 1023 + 127;
+    if (e < 1) return uintBitsToFloat(sign);
+    const uint top = ((w.y & 0xFFFFFu) << 3u) | (w.x >> 29u);
+    const uint rest = w.x & 0x1FFFFFFFu;
+    uint bits = sign | (uint(e) << 23u) | top;
+    if (rest > 0x10000000u || (rest == 0x10000000u && (top & 1u) != 0u)) bits += 1u;
+    return uintBitsToFloat(bits);
+}
+
+// sin and cos of x in [-pi, pi] (double), rounded to float.  Every literal carries lf: an unsuffixed GLSL literal is a float
+void sincos_d(double x, out float s, out float c) {
+    const double pio2_hi = 1.5707963267948966lf;
+    const double pio2_lo = 6.123233995736766e-17lf;
+    const double k = roundEven(x / pio2_hi);
+    const double r = (x - k * pio2_hi) - k * pio2_lo;
+    const double r2 = r * r;
+    // Taylor to r^15 / r^14 on |r| <= pi / 4: the truncation is below 1e-13, far under a float's half ulp
+    const double sn = r + r * r2 * (-1.0lf / 6.0lf + r2 * (1.0lf / 120.0lf + r2 * (-1.0lf / 5040.0lf + r2 * (1.0lf / 362880.0lf + r2 * (-1.0lf / 39916800.0lf +
+                      r2 * (1.0lf / 6227020800.0lf + r2 * (-1.0lf / 1307674368000.0lf)))))));
+    const double cs = 1.0lf + r2 * (-0.5lf + r2 * (1.0lf / 24.0lf + r2 * (-1.0lf / 720.0lf + r2 * (1.0lf / 40320.0lf + r2 * (-1.0lf / 3628800.0lf +
+                      r2 * (1.0lf / 479001600.0lf + r2 * (-1.0lf / 87178291200.0lf)))))));
+    const int qd = int(k) & 3;
+    double so, co;
+    if (qd == 0) { so = sn; co = cs; }
+    else if (qd == 1) { so = cs; co = -sn; }
+    else if (qd == 2) { so = -sn; co = -cs; }
+    else { so = -cs; co = sn; }
+    s = float(so);
+    c = float(co);
+}
+
+// the 2-tap grouped dynamic convolution of channel c of row b (conv_kernel's sum, no residual)
+float conv_at(uint64_t x, uint64_t dyn, int dyn_stride, uint64_t base, int H, int group, int b, int c) {
+    const int groups = H / group;
+    float acc = 0.0;
+    for (int o = 0; o < 2; ++o) {
+        if (b - o < 0) continue;
+        const float k = F32(base).f[o * H + c] + F32(dyn).f[b * dyn_stride + o * groups + c / group];
+        acc = fma(k, F32(x).f[(b - o) * H + c], acc);
+    }
+    return acc;
+}
+
+// per (row, head) RMS norm over 128 and the rotate-half rope with row r's table: the value of dim d (128 threads of half `hf`)
+float norm_rope(float x, float gamma, uint64_t table, int r, int d, uint hf, float eps) {
+    float ss = wave_sum(x * x);
+    if ((d & 31) == 0) red2[hf][d >> 5] = ss;
+    barrier();
+    const float tot = ((red2[hf][0] + red2[hf][1]) + red2[hf][2]) + red2[hf][3];
+    const float v = x * inversesqrt(fdiv(tot, float(HD)) + eps) * gamma;
+    ys[hf][d] = v;
+    barrier();
+    const int i = d & 63;
+    const float c = F32(table).f[(r * 2 + 0) * 64 + i], sn = F32(table).f[(r * 2 + 1) * 64 + i];
+    return d < 64 ? fma(v, c, -(ys[hf][d + 64] * sn)) : fma(v, c, ys[hf][d - 64] * sn);
+}
+
+// DF2_SMALL_MODE (df2_small_m0 .. _m7): one mode compiled alone, so the others' branches fold away and the registers are
+// that mode's own (the shared build allocates for the largest mode and branches around every other).  Same arithmetic.
+#ifdef DF2_SMALL_MODE
+#define DF2_MODE DF2_SMALL_MODE
+#else
+#define DF2_MODE pc.mode
+#endif
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex, lane = tid & 31u, warp = tid >> 5u;
+
+    if (DF2_MODE == 0 || DF2_MODE == 2 || DF2_MODE == 6) {   // a subgroup a 32-block: grid (ceil(K / 256), columns)
+        const uint K = uint(pc.i0);
+        const uint blk = gl_WorkGroupID.x * 8u + warp, col = gl_WorkGroupID.y;
+        if (blk * 32u >= K) return;   // subgroup-uniform
+        const uint i = col * K + blk * 32u + lane;
+        float v;
+        if (DF2_MODE == 0) v = F32(pc.p0).f[i];
+        else if (DF2_MODE == 2) v = conv_at(pc.p0, pc.p1, pc.i2, pc.p2, pc.i0, pc.i1, int(col), int(blk * 32u + lane));
+        else {
+            const float g = F32(pc.p0).f[i];
+            v = (g / (1.0 + iq_expf(-g))) * F32(pc.p1).f[i];
+        }
+        // xq / xd: quant_rows p1 / p2, conv_quant p3 / p4, swiglu_quant p2 / p3
+        const uint64_t xq = DF2_MODE == 0 ? pc.p1 : (DF2_MODE == 2 ? pc.p3 : pc.p2);
+        const uint64_t xd = DF2_MODE == 0 ? pc.p2 : (DF2_MODE == 2 ? pc.p4 : pc.p3);
+        quant_block(v, blk, col, K, xq, xd);
+        return;
+    }
+
+    if (DF2_MODE == 1) {   // rms_quant: a workgroup a row
+        const uint N = uint(pc.i0), col = gl_WorkGroupID.x;
+        F32 h = F32(pc.p0);
+        float ss = 0.0;
+        for (uint i = tid; i < N; i += 256u) { const float v = h.f[col * N + i]; ss = fma(v, v, ss); }
+        ss = wave_sum(ss);
+        if (lane == 0u) red[warp] = ss;
+        barrier();
+        float tot = 0.0;
+        for (int w = 0; w < 8; ++w) tot += red[w];
+        const float scale = inversesqrt(fdiv(tot, float(N)) + pc.eps);
+        for (uint blk = warp; blk * 32u < N; blk += 8u) {
+            const uint i = blk * 32u + lane;
+            const float v = (h.f[col * N + i] * scale) * F32(pc.p1).f[i];
+            if (pc.i1 != 0) F32(pc.p2).f[col * N + i] = v;
+            quant_block(v, blk, col, N, pc.p3, pc.p4);
+        }
+        return;
+    }
+
+    if (DF2_MODE == 3) {   // conv_rms_quant: a workgroup a row; the CUDA's 32 warps of 1024 are virtual warps vw = warp * 4 + k here
+        const int H = pc.i0, group = pc.i1, dyn_stride = pc.i2;
+        const uint b = gl_WorkGroupID.x, nb = uint(H) / 32u;
+        F32 h = F32(pc.p3);
+        float v[4][3];
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint vw = warp * 4u + k;
+            float ss = 0.0;
+            for (uint j = 0u; j < 3u; ++j) {
+                const uint blk = vw + j * 32u;
+                v[k][j] = 0.0;
+                if (blk < nb) {
+                    const int c = int(blk * 32u + lane);
+                    const float acc = conv_at(pc.p0, pc.p1, dyn_stride, pc.p2, H, group, int(b), c);
+                    v[k][j] = h.f[b * uint(H) + uint(c)] + acc;
+                    h.f[b * uint(H) + uint(c)] = v[k][j];
+                    ss = fma(v[k][j], v[k][j], ss);
+                }
+            }
+            ss = wave_sum(ss);
+            if (lane == 0u) red[vw] = ss;
+        }
+        barrier();
+        float tot = 0.0;
+        for (int w = 0; w < 32; ++w) tot += red[w];
+        const float scale = inversesqrt(fdiv(tot, float(H)) + pc.eps);
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint vw = warp * 4u + k;
+            for (uint j = 0u; j < 3u; ++j) {
+                const uint blk = vw + j * 32u;
+                if (blk < nb) {   // subgroup-uniform
+                    const uint c = blk * 32u + lane;
+                    const float y = (v[k][j] * scale) * F32(pc.p4).f[c];
+                    if (pc.i3 != 0) F32(pc.p5).f[b * uint(H) + c] = y;
+                    quant_block(y, blk, b, uint(H), pc.p6, pc.p7);
+                }
+            }
+        }
+        return;
+    }
+
+    if (DF2_MODE == 4) {   // norm_rope_qk: grid (rows, ceil(heads / 2)), two heads a workgroup
+        const int r = int(gl_WorkGroupID.x), q_heads = pc.i0, k_heads = pc.i1;
+        const uint hf = tid >> 7u;
+        const int hh = int(gl_WorkGroupID.y * 2u + hf), d = int(tid & 127u);
+        const bool live = hh < q_heads + k_heads;
+        const bool isq = hh < q_heads;
+        const int h = isq ? hh : hh - q_heads, heads = isq ? q_heads : k_heads;
+        const uint64_t in_ = isq ? pc.p0 : pc.p1, gamma = isq ? pc.p2 : pc.p3, out_ = isq ? pc.p5 : pc.p6;
+        const float x = live ? F32(in_).f[(r * heads + h) * HD + d] : 0.0;
+        const float res = norm_rope(x, live ? F32(gamma).f[d] : 0.0, pc.p4, r, d, hf, pc.eps);
+        if (live) F32(out_).f[(r * heads + h) * HD + d] = res;
+        return;
+    }
+
+    if (DF2_MODE == 5) {   // kv_ring: grid (rows, ceil(heads / 2))
+        const int r = int(gl_WorkGroupID.x), heads = pc.i0, slots = pc.i1;
+        const uint hf = tid >> 7u;
+        const int h = int(gl_WorkGroupID.y * 2u + hf), d = int(tid & 127u);
+        const bool live = h < heads;
+        const float x = live ? F32(pc.p0).f[(r * heads + h) * HD + d] : 0.0;
+        const float res = norm_rope(x, live ? F32(pc.p2).f[d] : 0.0, pc.p4, r, d, hf, pc.eps);
+        if (!live) return;
+        const int pos = I32(pc.p3).i[r];
+        const int slot = pos % slots;
+        const uint at = uint((h * slots + slot) * HD + d);
+        F32(pc.p5).f[at] = res;
+        F32(pc.p6).f[at] = F32(pc.p1).f[(r * heads + h) * HD + d];
+        if (pc.i2 != 0 && h == 0 && d == 0) I64(pc.p7).v[slot] = (int64_t(I32(pc.p8).i[0]) << 32) | int64_t(pos);
+        return;
+    }
+
+    if (DF2_MODE == 7) {   // attn_merge: grid 128, two (kvh, query) pairs a workgroup
+        const uint a = gl_WorkGroupID.x * 2u + (tid >> 7u), d = tid & 127u;
+        const uint kvh = a >> 5u, qi = a & 31u;
+        F32 part = F32(pc.p0);
+        float M = -1.0 / 0.0;
+        for (uint c = 0u; c < uint(MAX_CHUNKS); ++c) M = max(M, part.f[((c * uint(KV) + kvh) * 32u + qi) * 130u]);
+        float L = 0.0, o = 0.0;
+        for (uint c = 0u; c < uint(MAX_CHUNKS); ++c) {
+            const uint p = ((c * uint(KV) + kvh) * 32u + qi) * 130u;
+            const float mc = part.f[p];
+            const float w = isinf(mc) && mc < 0.0 ? 0.0 : iq_expf(mc - M);
+            L = fma(part.f[p + 1u], w, L);
+            o = fma(part.f[p + 2u + d], w, o);
+        }
+        const uint row = qi >> 2u, g = qi & 3u;
+        quant_block(L > 0.0 ? fdiv(o, L) : 0.0, (kvh * 4u + g) * uint(HD / 32) + (d >> 5u), row, 32u * uint(HD), pc.p1, pc.p2);
+        return;
+    }
+
+    if (DF2_MODE == 8) {   // rope_table_inv: thread (row, i)
+        const uint t = gl_GlobalInvocationID.x, r = t >> 6u, i = t & 63u;
+        if (r >= uint(pc.i0)) return;
+        const double inv = F64(pc.p1).d[i];
+        double ang = double(I32(pc.p0).i[r]) * inv;
+        const double two_pi = 6.283185307179586476925286766559lf;   // lf: an unsuffixed literal is a float
+        ang -= two_pi * roundEven(ang / two_pi);
+        float s, c;
+        sincos_d(double(d2f_rne(ang)), s, c);   // the CUDA's sincosf((float) ang): the angle rounded to float first
+        F32(pc.p2).f[(r * 2u + 0u) * 64u + i] = c;
+        F32(pc.p2).f[(r * 2u + 1u) * 64u + i] = s;
+        return;
+    }
+
+    if (DF2_MODE == 9) {   // iota_pos
+        const uint i = gl_GlobalInvocationID.x;
+        if (i < uint(pc.i1)) I32(pc.p0).i[i] = pc.i0 + int(i);
+        return;
+    }
+
+    if (DF2_MODE == 10) {   // q8_tile: a thread a PAIR of blocks (bi even, bi + 1): its two fp16 scales are one word of the d plane
+        const int n_in = pc.i0, nb = n_in / 32;
+        const int64_t b = int64_t(gl_GlobalInvocationID.x) * 2l;
+        if (b >= int64_t(pc.i1)) return;
+        for (int e = 0; e < 2; ++e) {
+            const int64_t bb = b + int64_t(e);
+            const int64_t row = bb / int64_t(nb);
+            const int blk = int(bb % int64_t(nb));
+            const int64_t g = row / 8l;
+            const int r = int(row % 8l), st = blk / 16, bi = blk % 16;
+            const uint64_t src = uint64_t(bb) * 34ul;
+            const uint64_t o = uint64_t(g * 8l * int64_t(n_in) + int64_t(st) * 4096l + int64_t(r) * 512l + int64_t(bi) * 32l);
+            for (uint w = 0u; w < 8u; ++w) {
+                uint word = 0u;
+                for (uint k = 0u; k < 4u; ++k) word |= byte_at(pc.p0, src + 2ul + uint64_t(4u * w + k)) << (8u * k);
+                U32(pc.p1 + o).u[w] = word;
+            }
+        }
+        // the pair's scales: blocks b, b + 1 share row, step and the word (bi even)
+        const int64_t row = b / int64_t(nb);
+        const int blk = int(b % int64_t(nb));
+        const int64_t g = row / 8l;
+        const int r = int(row % 8l), st = blk / 16, bi = blk % 16;
+        const uint d0 = byte_at(pc.p0, uint64_t(b) * 34ul) | (byte_at(pc.p0, uint64_t(b) * 34ul + 1ul) << 8u);
+        const uint d1 = byte_at(pc.p0, uint64_t(b + 1l) * 34ul) | (byte_at(pc.p0, uint64_t(b + 1l) * 34ul + 1ul) << 8u);
+        const int64_t di = g * 8l * int64_t(nb) + int64_t(st) * 128l + int64_t(r) * 16l + int64_t(bi);
+        U32(pc.p2 + uint64_t(di) * 2ul).u[0] = d0 | (d1 << 16u);
+        return;
+    }
+
+    if (DF2_MODE == 11) {   // q4_tile: a thread a pair of blocks, as q8_tile
+        const int n_in = pc.i0, nb = n_in / 32;
+        const int64_t b = int64_t(gl_GlobalInvocationID.x) * 2l;
+        if (b >= int64_t(pc.i1)) return;
+        uint dh[2];
+        for (int e = 0; e < 2; ++e) {
+            const int64_t bb = b + int64_t(e);
+            const int64_t row = bb / int64_t(nb);
+            const int blk = int(bb % int64_t(nb));
+            const int64_t g = row / 8l;
+            const int r = int(row % 8l), st = blk / 16, bi = blk % 16;
+            const uint64_t src = uint64_t(bb) * 18ul;
+            dh[e] = byte_at(pc.p0, src) | (byte_at(pc.p0, src + 1ul) << 8u);
+            for (uint hf = 0u; hf < 2u; ++hf) {
+                uint wd[2];
+                for (uint w = 0u; w < 2u; ++w) {
+                    uint v = 0u;
+                    for (uint p = 0u; p < 4u; ++p) {
+                        const uint b_lo = byte_at(pc.p0, src + 2ul + uint64_t(w * 8u + p)), b_hi = byte_at(pc.p0, src + 2ul + uint64_t(w * 8u + 4u + p));
+                        const uint q_lo = hf == 0u ? (b_lo & 15u) : (b_lo >> 4u), q_hi = hf == 0u ? (b_hi & 15u) : (b_hi >> 4u);
+                        v |= (q_lo | (q_hi << 4u)) << (p * 8u);
+                    }
+                    wd[w] = v;
+                }
+                const uint64_t o = uint64_t(g * 8l * int64_t(n_in / 2) + int64_t(st) * 2048l + int64_t(r) * 256l + int64_t(bi * 2 + int(hf)) * 8l);
+                U32(pc.p1 + o).u[0] = wd[0];
+                U32(pc.p1 + o).u[1] = wd[1];
+            }
+        }
+        const int64_t row = b / int64_t(nb);
+        const int blk = int(b % int64_t(nb));
+        const int64_t g = row / 8l;
+        const int r = int(row % 8l), st = blk / 16, bi = blk % 16;
+        const int64_t di = g * 8l * int64_t(nb) + int64_t(st) * 128l + int64_t(r) * 16l + int64_t(bi);
+        U32(pc.p2 + uint64_t(di) * 2ul).u[0] = dh[0] | (dh[1] << 16u);
+        return;
+    }
+}
