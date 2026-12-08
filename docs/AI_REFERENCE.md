@@ -78,6 +78,7 @@ does not imply that every model or feature works on it.
 | --- | --- |
 | NVIDIA RTX / CUDA | [INSTALL.md](INSTALL.md#what-you-need) |
 | AMD Radeon / HIP | [AMD_HIP.md](AMD_HIP.md); RX 6000 validation differs from newer cards |
+| AMD Radeon / Vulkan (Linux, a source build) | [AMD_VULKAN.md](AMD_VULKAN.md) |
 | Intel Arc / SYCL | [INTEL_ARC.md](INTEL_ARC.md); released Linux SYCL engine (Ubuntu 24.04 or newer), with model preparation and per-card limits. [INTEL.md](INTEL.md) records source-port details |
 | Apple Silicon / Metal | [MAC.md](MAC.md) |
 | AMD Ryzen AI Max / Strix Halo | [STRIX_HALO.md](STRIX_HALO.md) |
