@@ -1,0 +1,44 @@
+// iq_dots.comp - the six i-quant vec_dot_*_q8_1 dots, bit-exact against engine/src/split/src/qdot.cuh.
+//
+// The golden gate (engine/src/split/tools/qdot_golden.{cuh,txt}) runs one dot per thread with
+// kbx = e / per, iqs = vdr * (e % per) over fixed-seed inputs and digests the float outputs; the CUDA
+// digests are stored.  This module reproduces the SAME decomposition for the six formats the flagship
+// pack's experts use - IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ4_NL (20) and Strata's Q2_0 (42) -
+// so tests/vk_qdot_test.cpp can check the device's digests against the stored CUDA ones byte for byte.
+//
+// The dots themselves live in iq_dots_impl.glsl, shared with iq_gu.comp and iq_down.comp (row_dot's calls).
+// This module only supplies the harness decomposition: weight and activation storage arrive as raw u64
+// VkDeviceAddresses in the push constants (the host translates the engine's device pointers with
+// gpu::vulkan::device_address, as fetch_blobs does), and one thread writes one dot's float.
+//
+// Every dot is integer-accumulated (dp4a) with a single f32 multiply chain at the end, so no subgroup
+// operation is involved: the module pins nothing.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef STRATA_DOT4_HW   // the _dot4 twin: dp4a is the hardware 4x8-bit dot (iq_dots_impl.glsl)
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int fmt;         // Strata type id: 20 IQ4_NL, 23 IQ4_XS, 21 IQ3_S, 18 IQ3_XXS, 22 IQ2_S, 42 Q2_0
+    int per;         // dots per weight block (qtraits::qi / vdr)
+    int vdr;         // activation stride of consecutive dots
+    int nblocks;     // weight blocks
+    uint64_t w_addr; // the weight blocks, raw bytes (VkDeviceAddress)
+    uint64_t y_addr; // the block_q8_1 activations (VkDeviceAddress)
+} pc;
+
+layout(std430, binding = 1) writeonly buffer DIYQ { float dots[]; };
+
+#include "iq_dots_impl.glsl"
+
+void main() {
+    int e = int(gl_GlobalInvocationID.x);
+    if (e >= pc.nblocks * pc.per) return;
+    IQ w = IQ(pc.w_addr);
+    IQ y = IQ(pc.y_addr);
+    dots[e] = iq_call(pc.fmt, w, y, 0u, 0u, e / pc.per, pc.vdr * (e % pc.per));
+}

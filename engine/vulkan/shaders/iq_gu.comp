@@ -1,0 +1,191 @@
+// iq_gu.comp - the gate/up rows of native_expert_grouped (iq_kernels.cu:1942 native_gu_kernel).
+//
+// One warp per row, one row per lane-strided row_dot: row = blockIdx.x * GU_ROWS + warp, rows 0..n_ff-1 are the
+// gate and n_ff..2*n_ff-1 the up projection.  The dot's call decomposition is row_dot's (iq_kernels.cu:875):
+// k = lane, lane + 32, ... of nb * ipb calls, kbx = k / ipb, iqs = step * (k % ipb), summed with the 32-lane
+// xor-shuffle tree (warp_sum).  The activation base is xq + ent_tok[e] * xb blocks - a byte offset here.
+//
+// The expert blobs arrive as a table of raw u64 device addresses, which the HOST port has already translated
+// from the engine's device pointers (gpu::vulkan::device_address, the fetch_blobs pattern): one token per group,
+// read through GL_EXT_buffer_reference.  gate/up/out are float buffers at their own addresses; every row of every
+// entry is written by one lane, exactly as CUDA's `if (lane == 0)`.
+//
+// The module PINS 32: the reduction is CUDA's 32-lane xor tree, and on a wave64 device an unpinned workgroup
+// would run it as 64-lane subgroups.  The dot itself is integer work (see iq_dots_impl.glsl).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef STRATA_DOT4_HW   // the _dot4 twin: dp4a is the hardware 4x8-bit dot (iq_dots_impl.glsl)
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int fmt;      // Strata type id of the gate/up rows
+    int nb;       // n_embd / qk: weight blocks per row
+    int ipb;      // Fmt<T>::ipb: dot calls per weight block
+    int step;     // Fmt<T>::step: iqs of call 0
+    int xbir;     // n_embd / 32 * 36: activation bytes per token (the row_dot `x + ent_tok[e] * xb` advance)
+    int n_ff;     // hidden size (gate rows 0..n_ff-1, up rows n_ff..2*n_ff-1)
+    int ng;       // unused: kept for the push block's size; the count is read live from GNG
+    int gu_rows;  // rows per block: 8 (one warp each) or 16 (16 lanes each, rows of 80 calls)
+    uint gu_row;  // bytes per gate/up row
+    uint up_off;  // byte offset of the up rows inside the blob
+    uint64_t x_addr;       // block_q8_1 activations, one row of xbir bytes per token
+    uint64_t gate_addr;
+    uint64_t up_addr;
+} pc;
+
+layout(std430, binding = 1) readonly buffer GBLOB { uint64_t gblob[]; };
+layout(std430, binding = 2) readonly buffer GSTART { int gstart[]; };
+layout(std430, binding = 3) readonly buffer ETOK { int etok[]; };
+layout(std430, binding = 4) readonly buffer GNG { int gng[]; };   // *n_groups, read live like CUDA's `const int ng = *n_groups`
+
+// float storage: gate/up (and the down output in iq_down.comp)
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+
+#ifdef IQ_GU_GS
+#define IQ_GRID_SHARED 2048   // the plain kernel with its format's codebook in shared memory (iq_gu_gs)
+#endif
+#ifdef IQ_GU_ED
+// the EXPDEC form (iq_kernels.cu expdec_gu_kernel): the running format's codebook and each chunk's activation rows in
+// shared memory, several 16-row passes a workgroup; IQ_NC entries of n_embd 2560 (80 q8_1 blocks, 720 words) each
+#define IQ_Y_SHARED 2880
+#define IQ_Y_LDS_ONLY 1
+#define IQ_GRID_SHARED 2048
+#endif
+#include "iq_dots_impl.glsl"
+
+// warp_sum (iq_kernels.cu:865): the 32-lane xor tree, offsets 16..1 (pin 32 makes the subgroup exactly that)
+float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+    return v;
+}
+
+// one row_dot<TG> call over the warp: the lane-strided dots, then the tree
+float row_dot(IQ w, IQ x, uint wrow, uint ybase, int lane) {
+    float s = 0.0f;
+    const int total = pc.nb * pc.ipb;
+    for (int k = lane; k < total; k += 32) s += iq_call(pc.fmt, w, x, wrow, ybase, k / pc.ipb, pc.step * (k % pc.ipb));
+    return warp_sum(s);
+}
+
+#include "iq_rows_impl.glsl"
+
+#ifdef IQ_GU_ED
+// IQ3_XXS / IQ3_S / IQ2_S gate/up rows of exactly 80 calls (n_embd 2560): 16 sub-warps of 16 lanes, pc.gu_rows rows a
+// workgroup (a multiple of 16, src/engine/experts.cpp's expdec_rows_per_block) in passes of 16.  Every row's sum is
+// row_dot_80_sub16's with the activations and the codebook read from shared memory: the same words, so the same bits as
+// the plain iq_gu.  The group loop and every barrier are workgroup-uniform.
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    if (pc.fmt == 22) for (uint i = tid; i < 2048u; i += 256u) iq_gsh[i] = IQ_IQ2S_GRID[i];
+    else if (pc.fmt == 21) { for (uint i = tid; i < 512u; i += 256u) iq_gsh[i] = IQ_IQ3S_GRID[i]; iq_stage_iq3s_masks(tid, 256u); }
+    else for (uint i = tid; i < 256u; i += 256u) iq_gsh[i] = IQ_IQ3XXS_GRID[i];   // 18
+    const int sw = int(tid) >> 4, t = int(tid) & 15;
+    const int nrow = 2 * pc.n_ff;
+    const int row_base = int(gl_WorkGroupID.x) * pc.gu_rows;
+    FOUT gate = FOUT(pc.gate_addr), up = FOUT(pc.up_addr);
+    const int ng = gng[0];
+    bool first = true;
+    for (int g = int(gl_WorkGroupID.y); g < ng; g += int(gl_NumWorkGroups.y)) {
+        if (gblob[g] == 0) continue;
+        IQ blob = IQ(gblob[g]);
+        const int e0 = gstart[g], e1 = gstart[g + 1];
+        for (int e = e0; e < e1; e += IQ_NC) {
+            const int n = min(IQ_NC, e1 - e);
+            if (!first) barrier();   // the previous chunk's rows are done with iq_ysh
+            first = false;
+            for (uint i = tid; i < uint(n) * 720u; i += 256u) {
+                const uint c = i / 720u, j = i - c * 720u;
+                iq_ysh[i] = iq_w1(IQ(pc.x_addr), uint(etok[e + int(c)]) * uint(pc.xbir) + 4u * j);
+            }
+            barrier();   // the activations (and, the first time, the codebook) are in place
+            uint ycol[IQ_NC];
+            for (int c = 0; c < IQ_NC; ++c) ycol[c] = uint(min(c, n - 1)) * 2880u;
+            for (int p = 0; p * 16 < pc.gu_rows; ++p) {
+                const int row = row_base + p * 16 + sw;
+                if (row_base + p * 16 >= nrow) break;   // uniform: nrow is a multiple of 16
+                const bool is_up = row >= pc.n_ff;
+                const int r = is_up ? row - pc.n_ff : row;
+                const uint off = (is_up ? pc.up_off : 0u) + uint(r) * pc.gu_row;
+                float s[IQ_NC];
+                row_dot_80_sub16(blob, blob, off, ycol, n, t, s);
+                if (t == 0)
+                    for (int c = 0; c < IQ_NC; ++c) {
+                        if (c >= n) break;
+                        const uint o = uint(e + c) * uint(pc.n_ff) + uint(r);
+                        if (is_up) up.f[o] = s[c];
+                        else gate.f[o] = s[c];
+                    }
+            }
+        }
+    }
+}
+#else
+void main() {
+    // gu_rows 8: one warp a row.  16 or more (a multiple of 16): rows of exactly 80 calls on 16 lanes each
+    // (row_dot_80_sub16), gu_rows / 16 passes of 16 rows a workgroup, so a workgroup's setup (the group's blob, start
+    // and entries) is paid once for all its passes
+#ifdef IQ_GU_GS
+    {   // iq_gu_gs: the running format's codebook into shared memory first (stage_iq_grid's step); the dots read the same
+        // words there, so the same bits.  Before the uniform early return, so every invocation reaches the barrier.
+        const uint tid = gl_LocalInvocationIndex;
+        if (pc.fmt == 22) for (uint i = tid; i < 2048u; i += 256u) iq_gsh[i] = IQ_IQ2S_GRID[i];
+        else if (pc.fmt == 21) { for (uint i = tid; i < 512u; i += 256u) iq_gsh[i] = IQ_IQ3S_GRID[i]; iq_stage_iq3s_masks(tid, 256u); }
+        else if (pc.fmt == 18) for (uint i = tid; i < 256u; i += 256u) iq_gsh[i] = IQ_IQ3XXS_GRID[i];
+        barrier();
+    }
+#endif
+    const bool sub16 = pc.gu_rows >= 16;
+    const int lb = sub16 ? 4 : 5, rpp = sub16 ? 16 : 8;
+    const int warp = int(gl_LocalInvocationIndex.x) >> lb;
+    const int lane = int(gl_LocalInvocationIndex.x) & ((1 << lb) - 1);
+    const int passes = sub16 ? pc.gu_rows / 16 : 1;
+    const int row0 = int(gl_WorkGroupID.x) * pc.gu_rows + warp;   // pass p: row0 + p * rpp
+    if (row0 >= 2 * pc.n_ff) return;                              // warp-uniform
+    IQ x = IQ(pc.x_addr);
+    FOUT gate = FOUT(pc.gate_addr), up = FOUT(pc.up_addr);
+    // live, like CUDA's `const int ng = *n_groups`: the table is the engine's plan slot, refilled every window,
+    // and entries at or past the live count are zeroed by the fresh plan.  pc.ng stays in the push block for its
+    // size but names nothing.
+    // The first group's table entries are read together with the live count, not after it: one dependent round trip
+    // less before the rows start (a small call is a chain of such trips).  In bounds: the grid has at most cap group
+    // rows, the blob table cap entries and the start table cap + 1; an entry at or past the count is never used.
+    const int g0 = int(gl_WorkGroupID.y);
+    const uint64_t blob0 = gblob[g0];
+    const int s0 = gstart[g0], s1 = gstart[g0 + 1];
+    const int ng = gng[0];   // live, as in native_*_kernel
+    for (int g = g0; g < ng; g += int(gl_NumWorkGroups.y)) {
+        const uint64_t bg = g == g0 ? blob0 : gblob[g];
+        if (bg == 0) continue;   // never deref IQ(0): the guard against a plan entry the port could not translate
+        IQ blob = IQ(bg);
+        const int e0 = g == g0 ? s0 : gstart[g], e1 = g == g0 ? s1 : gstart[g + 1];
+        // the group's entries IQ_NC at a time (native_gu_multi_kernel): one weight read for all of them
+        for (int e = e0; e < e1; e += IQ_NC) {
+            const int n = min(IQ_NC, e1 - e);
+            uint ycol[IQ_NC];
+            for (int c = 0; c < IQ_NC; ++c) ycol[c] = uint(etok[e + min(c, n - 1)]) * uint(pc.xbir);
+            for (int p = 0; p < passes; ++p) {
+                const int row = row0 + p * rpp;
+                if (row >= 2 * pc.n_ff) break;   // warp-uniform
+                const bool is_up = row >= pc.n_ff;
+                const int r = is_up ? row - pc.n_ff : row;
+                const uint off = (is_up ? pc.up_off : 0u) + uint(r) * pc.gu_row;
+                float s[IQ_NC];
+                if (sub16) row_dot_80_sub16(blob, x, off, ycol, n, lane, s);
+                else row_dot_multi(blob, x, off, ycol, n, lane, s);
+                if (lane == 0)
+                    for (int c = 0; c < IQ_NC; ++c) {
+                        if (c >= n) break;
+                        const uint o = uint(e + c) * uint(pc.n_ff) + uint(r);
+                        if (is_up) up.f[o] = s[c];
+                        else gate.f[o] = s[c];
+                    }
+            }
+        }
+    }
+}
+#endif

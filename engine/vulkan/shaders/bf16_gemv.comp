@@ -1,0 +1,128 @@
+// bf16_gemv.comp - bf16_gemv_fp32_mmvf of kernels/cuda/native_bf16.cu (the unfused GR read): a BF16
+// weight row times one FP32 activation vector, one workgroup per output row.
+//
+// The CUDA kernel's arithmetic, operation for operation: the reduction axis is read in PAIRS (one uint32 holds
+// two BF16 weights), each pair is two ordered FMAs into the lane's accumulator (`low * x[2p]`, then
+// `high * x[2p+1]`), then the 32-lane XOR tree, the warp leaders in shared, and one more XOR tree; thread 0
+// writes the row.  BF16 is the top half of an f32: `w << 16` for the low element and `w & 0xffff0000` for the
+// high one, NOT a half decode.
+//
+// **`bs` IS A PUSH CONSTANT, NOT THE WORKGROUP SIZE.**  native_bf16.cu's `mmvf_block_size(n_in)` picks 32..256
+// in steps of 32, and that number is the lane stride of the accumulation - so the choice reorders the sum.
+// This module always launches 256 threads and lets `bs` select at run time: threads at or beyond `bs` add
+// nothing, their warps' zeros are never read by the second stage (CUDA zero-initialises `partials` and reads
+// `partials[t]` for every lane of the first warp), so the tree is bit-for-bit the selected kernel's.  The
+// device gate is tests/vk_gr_test.cpp, against a float64 host reference.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_in;
+    int bs;       // mmvf_block_size(n_in): 32, 64, ... 256 - the accumulation stride
+    uint64_t x;   // FP32 activations, n_in
+    uint64_t w;   // BF16 weight rows, n_out x n_in, n_in fastest
+    uint64_t y;   // FP32 output, one value per row
+#ifdef BF16_MULTI
+    int n_tok;    // bf16_gemv_multi (-DBF16_MULTI=1): 1..8 columns, x at stride ldx and y at stride ldy (floats)
+    int ldx;
+    int ldy;
+    int pad;
+#endif
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer V2 { vec2 v; };
+
+#ifndef BF16_MULTI
+shared float partials[32];
+#else
+shared float partials[8][32];
+#endif
+
+// native_bf16.cu's mmvf_warp_sum: the 16,8,4,2,1 xor tree.
+float warp_sum_xor(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleXor(v, uint(off));
+    return v;
+}
+
+
+#ifdef BF16_MULTI
+// the window's columns with one read of each weight pair: every column's sum is the single-column kernel's (the same
+// fmas over the same pairs in the same order, the same two-stage reduction), bit for bit
+void main() {
+    const uint t = gl_LocalInvocationIndex;
+    const uint bs = uint(pc.bs);
+    const uint row = gl_WorkGroupID.x;
+    const uint pairs = uint(pc.n_in) / 2u;
+    const uint base = row * pairs;
+    const uint T = uint(clamp(pc.n_tok, 1, 8));
+    if (t < 32u) for (uint k = 0u; k < 8u; ++k) partials[k][t] = 0.0f;
+    barrier();
+    float acc[8];
+    for (uint k = 0u; k < 8u; ++k) acc[k] = 0.0f;
+    if (t < bs) {
+        // the thread's weight words eight at a time, all loaded before the fmas (the loop waited a load latency a pair)
+        for (uint p0 = t; p0 < pairs; p0 += 8u * bs) {
+            uint wv[8];
+            [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+                const uint pair = p0 + u * bs;
+                wv[u] = pair < pairs ? U32(pc.w).u[base + pair] : 0u;
+            }
+            [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+                const uint pair = p0 + u * bs;
+                if (pair >= pairs) break;
+                const float wl = uintBitsToFloat(wv[u] << 16u), wh = uintBitsToFloat(wv[u] & 0xFFFF0000u);
+                for (uint k = 0u; k < 8u; ++k) {
+                    if (k >= T) break;
+                    const vec2 xv = V2(pc.x + uint64_t(k * uint(pc.ldx) + 2u * pair) * 4ul).v;
+                    acc[k] = fma(wl, xv.x, acc[k]);
+                    acc[k] = fma(wh, xv.y, acc[k]);
+                }
+            }
+        }
+    }
+    for (uint k = 0u; k < 8u; ++k) {
+        if (k >= T) break;
+        const float a = warp_sum_xor(acc[k]);
+        if ((t & 31u) == 0u) partials[k][t >> 5u] = a;
+    }
+    barrier();
+    if (t < 32u)
+        for (uint k = 0u; k < 8u; ++k) {
+            if (k >= T) break;
+            const float a = warp_sum_xor(partials[k][t]);
+            if (t == 0u) F32(pc.y).f[k * uint(pc.ldy) + row] = a;
+        }
+}
+#else
+void main() {
+    const uint t = gl_LocalInvocationIndex;
+    const uint bs = uint(pc.bs);
+    const uint row = gl_WorkGroupID.x;
+    const uint pairs = uint(pc.n_in) / 2u;
+    const uint base = row * pairs;   // one row of BF16 pairs
+    if (t < 32u) partials[t] = 0.0f;   // native_bf16.cu's zero init, read by the second stage's spare lanes
+    barrier();
+
+    float acc = 0.0f;
+    if (t < bs) {
+        for (uint pair = t; pair < pairs; pair += bs) {
+            const uint weight = U32(pc.w).u[base + pair];
+            acc = fma(uintBitsToFloat(weight << 16u), F32(pc.x).f[2u * pair], acc);
+            acc = fma(uintBitsToFloat(weight & 0xFFFF0000u), F32(pc.x).f[2u * pair + 1u], acc);
+        }
+    }
+    acc = warp_sum_xor(acc);
+    if ((t & 31u) == 0u) partials[t >> 5u] = acc;
+    barrier();
+    if (t < 32u) acc = warp_sum_xor(partials[t]);
+    if (t == 0u) F32(pc.y).f[row] = acc;
+}
+#endif
+
