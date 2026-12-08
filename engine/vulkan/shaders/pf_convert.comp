@@ -1,0 +1,202 @@
+// pf_convert.comp - the small elementwise and stateful kernels of a prompt chunk:
+// kernels/prefill/kernels.cu's conversions, copies, gathers and the Strata Q2 blob dequantizer.
+//
+//   mode 0  to_f16            y = hf(x)                  (RTNE half; an overflow becomes inf, as CUDA)
+//   mode 1  round_f16         y = f16_to_f32(hf(x))      (the value rounded to fp16, left as float)
+//   mode 2  to_bf16           y = act16(x) = bf16(x) on this backend, ylo = bf16(x - f32(y))
+//   mode 3  copy_i32          flat grid-stride copy
+//   mode 4  copy_f32_wide     the same for floats (four a thread, then the tail)
+//   mode 5  gather_rows16     dst[r] = x[src[r]], whole rows of `width` bf16, eight (one uint4) a thread
+//   mode 6  split_q           q[t,h,d] = qf[t,h,d] for d < 256 of the 512-wide pair
+//   mode 7  sums_to_f16       y = hf_sat(x): the SATURATING half (SwiGLU products, FP16 GEMM inputs), NaN passes
+//   mode 8  f16_to_f32_wide   y = f16_to_f32(x)
+//   mode 9  fewrows_record    the 8-byte blob pointer + the run's counts + the row ids, one block
+//   mode 10 blob_dequant_f16  the Strata Q2 blob -> fp16 gate/up and down rows: (code - 1) * d_w
+//
+// `act16` is `bf16` here: its FP16 branch is gfx103x's (set_act_f16 is HIP-only, and prompt_f16() is false on this
+// backend), which is the branch transcribed.  `hf` is f16_rne.glsl's RTNE conversion - the same one every q8_1
+// producer uses, written out because RADV's packHalf2x16 rounds toward zero.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int pad0;
+    int64_t n;      // elements (modes 0-4, 7, 8); rows*width for mode 5; T for mode 6; ne for mode 9
+    int64_t n2;     // mode 5: width;  mode 6: unused; mode 9: o0
+    int64_t n3;     // mode 5: unused
+    uint64_t x, y, lo;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+#include "f16_rne.glsl"
+
+float bf_at(uint64_t base, uint64_t index) {   // element of a bf16 array packed two to a word
+    const uint word = U32(base).u[uint(index >> 1u)];
+    return uintBitsToFloat((((index & 1u) != 0u ? (word >> 16u) : word) & 0xFFFFu) << 16u);
+}
+void bf_put(uint64_t base, uint64_t index, uint bits) {
+    const uint at = uint(index >> 1u);
+    const uint word = U32(base).u[at];
+    U32(base).u[at] = (index & 1u) != 0u ? (word & 0x0000FFFFu) | (bits << 16u)
+                                         : (word & 0xFFFF0000u) | (bits & 0xFFFFu);
+}
+// bf16_from_f32: ggml's rounding add, with a NaN quieted rather than carried into -0/inf
+uint bf16_bits(float v) {
+    const uint i = floatBitsToUint(v);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (i >> 16u) | 64u;
+    return ((i + ((i >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u) >> 16u;
+}
+float f16_val(uint bits) { return unpackHalf2x16(bits & 0xFFFFu).x; }
+float f16_at(uint64_t base, uint64_t index) {   // element of an f16 array packed two to a word
+    const uint word = U32(base).u[uint(index >> 1u)];
+    return f16_val((index & 1u) != 0u ? (word >> 16u) : word);
+}
+
+const int N = 2560;    // the compiled geometry
+const int FFC = 640;
+
+void main() {
+    const uint64_t gid = uint64_t(gl_GlobalInvocationID.x);
+    const uint64_t stride = uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+    F32 X = F32(pc.x), Y = F32(pc.y);
+
+    if (pc.mode == 0) {
+        // one thread a WORD (two bf16): two threads writing the halves of a word race on it
+        const uint64_t words = (uint64_t(pc.n) + 1u) / 2u;
+        for (uint64_t w = gid; w < words; w += stride) {
+            const uint64_t i = 2u * w;
+            const uint lo = f16_rtne_(X.f[uint(i)]);   // hf(): RTNE, an overflow becomes inf
+            const uint hi = (i + 1u < uint64_t(pc.n)) ? f16_rtne_(X.f[uint(i + 1u)]) : (U32(pc.y).u[uint(w)] >> 16u);
+            U32(pc.y).u[uint(w)] = (lo & 0xFFFFu) | (hi << 16u);
+        }
+        return;
+    }
+    if (pc.mode == 1) {
+        for (uint64_t i = gid; i < uint64_t(pc.n); i += stride)
+            Y.f[uint(i)] = f16_val(f16_rtne_(X.f[uint(i)]));   // __half2float(__float2half_rn(x))
+        return;
+    }
+    if (pc.mode == 2) {
+        const uint64_t words = (uint64_t(pc.n) + 1u) / 2u;
+        for (uint64_t w = gid; w < words; w += stride) {
+            const uint64_t i = 2u * w;
+            uint h[2], l[2];
+            for (int k = 0; k < 2; ++k) {
+                const uint64_t at = i + uint64_t(k);
+                h[k] = (at < uint64_t(pc.n)) ? bf16_bits(X.f[uint(at)]) : 0u;   // act16 = bf on this backend
+                l[k] = (at < uint64_t(pc.n)) ? bf16_bits(X.f[uint(at)] - uintBitsToFloat(h[k] << 16u)) : 0u;
+            }
+            const uint hl = (i + 1u < uint64_t(pc.n)) ? h[1] : (U32(pc.y).u[uint(w)] >> 16u);
+            U32(pc.y).u[uint(w)] = (h[0] & 0xFFFFu) | (hl << 16u);
+            if (pc.lo != 0u) {
+                const uint ll = (i + 1u < uint64_t(pc.n)) ? l[1] : (U32(pc.lo).u[uint(w)] >> 16u);
+                U32(pc.lo).u[uint(w)] = (l[0] & 0xFFFFu) | (ll << 16u);
+            }
+        }
+        return;
+    }
+    if (pc.mode == 3) {
+        for (uint64_t i = gid; i < uint64_t(pc.n); i += stride) I32(pc.y).i[uint(i)] = I32(pc.x).i[uint(i)];
+        return;
+    }
+    if (pc.mode == 4) {
+        for (uint64_t i = gid; i < uint64_t(pc.n); i += stride) Y.f[uint(i)] = X.f[uint(i)];
+        return;
+    }
+    if (pc.mode == 5) {
+        const uint64_t per = uint64_t(pc.n2) / 8u;   // one uint4 (8 bf16) a thread
+        if (gid >= uint64_t(pc.n) * per) return;
+        const uint64_t r = gid / per, j = gid % per;
+        const uint64_t d = (r * per + j) * 4u;
+        const uint64_t s = uint64_t(uint(I32(pc.lo).i[uint(r)])) * per * 4u + j * 4u;
+        for (int k = 0; k < 4; ++k) U32(pc.y).u[uint(d + uint(k))] = U32(pc.x).u[uint(s + uint(k))];
+        return;
+    }
+    if (pc.mode == 6) {
+        // qf is [T, 24, 512]; q is [T, 24, 256], the first half of each pair
+        const uint64_t total = uint64_t(pc.n) * 24u * 256u;
+        for (uint64_t i = gid; i < total; i += stride) {
+            const uint64_t t = i / (24u * 256u), h = (i / 256u) % 24u, d = i % 256u;
+            Y.f[uint(i)] = X.f[uint(t * 24u * 512u + h * 512u + d)];
+        }
+        return;
+    }
+    if (pc.mode == 7) {
+        const uint64_t words = (uint64_t(pc.n) + 1u) / 2u;
+        for (uint64_t w = gid; w < words; w += stride) {
+            const uint64_t i = 2u * w;
+            const float v0 = X.f[uint(i)];
+            // hf_sat: a NaN stays a NaN, finite values clamp to FP16's range, then RTNE
+            const uint lo = f16_rtne_(isnan(v0) ? v0 : clamp(v0, -65504.0f, 65504.0f));
+            uint hi;
+            if (i + 1u < uint64_t(pc.n)) {
+                const float v1 = X.f[uint(i + 1u)];
+                hi = f16_rtne_(isnan(v1) ? v1 : clamp(v1, -65504.0f, 65504.0f));
+            } else {
+                hi = U32(pc.y).u[uint(w)] >> 16u;
+            }
+            U32(pc.y).u[uint(w)] = (lo & 0xFFFFu) | (hi << 16u);
+        }
+        return;
+    }
+    if (pc.mode == 8) {
+        for (uint64_t i = gid; i < uint64_t(pc.n); i += stride) Y.f[uint(i)] = f16_at(pc.x, i);
+        return;
+    }
+    if (pc.mode == 9) {
+        if (gl_LocalInvocationIndex >= 32u) return;
+        U32 rec = U32(pc.x);
+        const uint i = gl_LocalInvocationIndex;
+        if (i == 0u) {
+            rec.u[0] = uint(pc.y);   // the blob pointer's low word
+            rec.u[1] = uint(pc.y >> 32u);
+            rec.u[2] = 0u;                    // int32 r[0] = 0
+            rec.u[3] = uint(pc.n);            // r[1] = ne
+            rec.u[4] = 1u;                    // r[2] = 1
+            rec.u[5] = 0u;                    // r[3] = 0
+        }
+        if (uint64_t(i) < uint64_t(pc.n)) rec.u[6u + i] = uint(pc.n2) + i;   // r[4 + i] = o0 + i
+        return;
+    }
+    // mode 10: one thread per code byte (four weights), gate/up first then down, as blob_dequant_kernel<true>
+    const uint64_t n_gu = uint64_t(2 * FFC) * uint64_t(N / 4);
+    const uint64_t n_d = uint64_t(N) * uint64_t(FFC / 4);
+    const uint64_t o_d_codes = n_gu;
+    const uint64_t o_gu_sc = o_d_codes + n_d;
+    const uint64_t o_d_sc = o_gu_sc + uint64_t(2 * FFC) * uint64_t(N / 64) * 2u;
+    for (uint64_t i = gid; i < n_gu + n_d; i += stride) {
+        uint64_t codes, sc, out_base;
+        if (i < n_gu) {
+            const uint64_t row = i / uint64_t(N / 4), byte = i % uint64_t(N / 4);
+            codes = row * uint64_t(N / 4) + byte;
+            sc = o_gu_sc + (row * uint64_t(N / 64) + (byte * 4u) / 64u) * 2u;
+            out_base = row * uint64_t(N);
+            const uint c = U32(pc.x).u[uint(codes >> 2u)] >> (8u * uint(codes & 3u));   // the byte
+            const float d = f16_val(uint(U32(pc.x).u[uint(sc >> 2u)] >> (8u * uint(sc & 3u))) |
+                                    ((U32(pc.x).u[uint((sc + 1u) >> 2u)] >> (8u * uint((sc + 1u) & 3u))) << 8u));
+            for (int k = 0; k < 4; ++k) {
+                const float v = float(int((c >> uint(2 * k)) & 3u) - 1) * d;
+                bf_put(pc.y, out_base + byte * 4u + uint(k), f16_rtne_(v));
+            }
+        } else {
+            const uint64_t j = i - n_gu, row = j / uint64_t(FFC / 4), byte = j % uint64_t(FFC / 4);
+            codes = o_d_codes + row * uint64_t(FFC / 4) + byte;
+            sc = o_d_sc + (row * uint64_t(FFC / 64) + (byte * 4u) / 64u) * 2u;
+            out_base = row * uint64_t(FFC);
+            const uint c = U32(pc.x).u[uint(codes >> 2u)] >> (8u * uint(codes & 3u));
+            const float d = f16_val(uint(U32(pc.x).u[uint(sc >> 2u)] >> (8u * uint(sc & 3u))) |
+                                    ((U32(pc.x).u[uint((sc + 1u) >> 2u)] >> (8u * uint((sc + 1u) & 3u))) << 8u));
+            for (int k = 0; k < 4; ++k) {
+                const float v = float(int((c >> uint(2 * k)) & 3u) - 1) * d;
+                bf_put(pc.lo, out_base + byte * 4u + uint(k), f16_rtne_(v));
+            }
+        }
+    }
+}

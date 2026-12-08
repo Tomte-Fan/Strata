@@ -1,0 +1,168 @@
+// pf_gemm_cm.comp - pf_gemm.comp's FP16 product (mode 1) on the matrix cores (VK_KHR_cooperative_matrix,
+// 16x16x16 float16 x float16 -> float32 at subgroup scope).
+//
+//   Y[T, N] = X[T, K] . W[N, K]^T        X and W FP16, W row-major (the dequantized weight), Y FP32, beta 0 / 1
+//
+// The host (prefill_gemm.cpp) sends a product here only where it would take pf_gemm's TILE shape, K and X's stride are
+// multiples of 8 and both bases are 16-byte aligned (pf_gemm's flag bit 0 rule), and the device enabled float16
+// matrices.  FP16 operands (mode 1) load as they are; BF16 ones (mode 0: the devices list no BF16 matrix) are turned
+// into FP16 as they load - exact for every magnitude FP16 holds as a normal number (6.1e-5 .. 65504), the range of the
+// normed activations and the weights these products take; a smaller value loses bits, a larger one would overflow.
+//
+// One workgroup: 128 tokens x BN columns (BN = 128, or 256 with -DCM_BN=256), 256 invocations = 8 subgroups of 32
+// (the row pins 32).  The subgroups sit 2 along the tokens x 4 along the columns, so each owns 64 tokens x BN/4
+// columns = 4 x (BN/64) accumulators of 16 x 16.  The k axis is walked in steps of BK = 32: X's and W's tiles are
+// staged in shared memory as rows of 32 halves (4 uvec4, padded to 5), double-buffered with one barrier a step, the
+// next step's global loads in registers while this step multiplies.  A comes from the X tile row-major; B (K x N) is
+// W's tile read column-major, so a column of B is a row of W.
+//
+// Values.  Each FP16 x FP16 product is exact in FP32; the hardware sums 16 of them per matrix step and the steps
+// add in k order into an FP32 accumulator.  That is not pf_gemm's one-term-at-a-time k order, so the bits differ;
+// tests/vk_gemm_test.cpp bounds both kernels against the same double reference (1e-5 of the sum of |term|).  beta 1
+// adds Y once to the finished sum, as pf_gemm does.
+//
+// Edges: rows past T and columns past N load as zeros and are not stored; a 16 x 16 output block that crosses T or N
+// goes through shared memory and is stored element by element with bounds.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {   // pf_gemm.comp's push block (prefill_gemm.cpp PcGemm, 56 bytes)
+    int mode;      // 1 = FP16 (the only mode sent here)
+    int T, N, K;
+    int ldy;       // Y's row stride (>= N)
+    int ldx;       // X's row stride (0 = K)
+    float beta;    // 0 replaces, 1 adds
+    int flags;     // unused here
+    uint64_t x, w, y;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32s { float f; };
+
+#ifndef CM_BN
+#define CM_BN 128
+#endif
+const uint BM = 128u, BN = CM_BN, BK = 32u;
+const uint RS = BK / 8u + 1u;          // a staged row: 4 uvec4 of halves + 1 of padding
+const uint ROWS = BM + BN;             // X rows then W rows, one buffer
+const uint BUF = ROWS * RS;            // uvec4 a buffer
+const uint WN = BN / 4u;               // columns a subgroup
+const uint FM = 4u, FN = WN / 16u;     // 16 x 16 blocks a subgroup: 4 along the tokens, FN along the columns
+const uint NL = ROWS * 4u / 256u;      // uvec4 loads an invocation a step
+
+shared uvec4 sh[2u * BUF];
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+// staged row `r` (X rows 0..BM-1, W rows BM..) chunk `c` (8 halves) of k step `k0`; zero past the matrix
+// mode 0's BF16 operands as FP16, word by word: a BF16 value becomes an FP32 one exactly and then FP16 - exact for every
+// magnitude FP16 holds as a normal number (6.1e-5 .. 65504: BF16 has 7 mantissa bits, FP16 10); smaller ones lose bits
+uint bf2h(uint w) { return packHalf2x16(vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xFFFF0000u))); }
+uvec4 as_f16(uvec4 v) { return pc.mode == 0 ? uvec4(bf2h(v.x), bf2h(v.y), bf2h(v.z), bf2h(v.w)) : v; }
+
+uvec4 fetch(uint r, uint c, uint k0, uint ldx) {
+    const uint k = k0 + c * 8u;
+    if (k >= uint(pc.K)) return uvec4(0u);
+    if (r < BM) {
+        const uint t = gl_WorkGroupID.y * BM + r;
+        if (t >= uint(pc.T)) return uvec4(0u);
+        return as_f16(V4(pc.x + uint64_t((t * ldx + k) * 2u)).v);
+    }
+    const uint n = gl_WorkGroupID.x * BN + (r - BM);
+    if (n >= uint(pc.N)) return uvec4(0u);
+    return as_f16(V4(pc.w + uint64_t((n * uint(pc.K) + k) * 2u)).v);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ldx = pc.ldx > 0 ? uint(pc.ldx) : uint(pc.K);
+    const uint K = uint(pc.K);
+    const uint sg = gl_SubgroupID;
+    const uint wm = sg >> 2u, wn = sg & 3u;   // 2 x 4 subgroups
+
+    ACC acc[FM][FN];
+    for (uint i = 0u; i < FM; ++i)
+        for (uint j = 0u; j < FN; ++j) acc[i][j] = ACC(0.0);
+
+    uvec4 r[NL];
+    for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        r[l] = fetch(idx >> 2u, idx & 3u, 0u, ldx);
+    }
+    for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        sh[(idx >> 2u) * RS + (idx & 3u)] = r[l];
+    }
+    barrier();
+
+    const uint ns = (K + BK - 1u) / BK;
+    for (uint s = 0u; s < ns; ++s) {
+        const uint cur = (s & 1u) * BUF;
+        const bool more = s + 1u < ns;
+        if (more)
+            for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                r[l] = fetch(idx >> 2u, idx & 3u, (s + 1u) * BK, ldx);
+            }
+        for (uint kk = 0u; kk < BK / 8u; kk += 2u) {   // two k blocks of 16 (2 uvec4 each)
+            MATA a[FM];
+            MATB b[FN];
+            for (uint i = 0u; i < FM; ++i)
+                coopMatLoad(a[i], sh, cur + (wm * 64u + i * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint j = 0u; j < FN; ++j)
+                coopMatLoad(b[j], sh, cur + (BM + wn * WN + j * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint i = 0u; i < FM; ++i)
+                for (uint j = 0u; j < FN; ++j) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
+        }
+        if (more) {
+            const uint nxt = BUF - cur;
+            for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                sh[nxt + (idx >> 2u) * RS + (idx & 3u)] = r[l];
+            }
+        }
+        barrier();
+    }
+
+    // the epilogue: shared memory is free (the last barrier above), each subgroup takes 64 uvec4 = one 16 x 16 float
+    const uint T = uint(pc.T), N = uint(pc.N);
+    const uint ldy = uint(pc.ldy > 0 ? pc.ldy : pc.N);
+    const bool add = pc.beta != 0.0f;
+    for (uint i = 0u; i < FM; ++i)
+        for (uint j = 0u; j < FN; ++j) {
+            const uint t0 = gl_WorkGroupID.y * BM + wm * 64u + i * 16u;
+            const uint n0 = gl_WorkGroupID.x * BN + wn * WN + j * 16u;
+            if (t0 >= T || n0 >= N) continue;
+            if (t0 + 16u <= T && n0 + 16u <= N) {
+                if (add) {
+                    ACC c;
+                    coopMatLoad(c, F32(pc.y).f, t0 * ldy + n0, ldy, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[i][j] = c + acc[i][j];
+                }
+                coopMatStore(acc[i][j], F32(pc.y).f, t0 * ldy + n0, ldy, gl_CooperativeMatrixLayoutRowMajor);
+                continue;
+            }
+            coopMatStore(acc[i][j], sh, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = gl_SubgroupInvocationID; e < 256u; e += 32u) {
+                const uint t = t0 + (e >> 4u), n = n0 + (e & 15u);
+                if (t >= T || n >= N) continue;
+                const float v = uintBitsToFloat(sh[sg * 64u + (e >> 2u)][e & 3u]);
+                F32s y = F32s(pc.y + uint64_t((t * ldy + n) * 4u));
+                y.f = add ? y.f + v : v;
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+}
