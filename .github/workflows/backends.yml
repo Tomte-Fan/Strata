@@ -5,6 +5,7 @@ name: Backend compile checks
 #   CUDA 12.9 and 13.0   nvidia/cuda devel container   target strata (no MMQ, the default) (CMake preset cuda-compile)
 #   HIP (ROCm 7.2)       rocm/dev container            target strata                      (CMake preset hip-compile)
 #   SYCL (oneAPI 2026.1) ubuntu + Intel's apt repo     target strata of engine/sycl/             (the commands of tools/packaging/build_sycl_linux.sh)
+#   Vulkan (SDK 1.4.363.0) ubuntu:24.04 container     all targets of engine/vulkan/ + ctest     (the pinned checksummed SDK tarball of terminal/tools/image/qimage.py; the device tests skip with exit 77)
 #   Metal                macOS runner                  target strata                      (engine/metal/; metal-build.yml keeps its own strata build)
 # ggml comes from the vendored engine/third_party/strata-ggml (frozen at llama.cpp's pin), the same tree the release builds use: nothing is downloaded.
 # Architectures are fewer than the release package's (compile time); the flags that decide which sources and defines are built are the release's.
@@ -22,6 +23,7 @@ on:
       - engine/third_party/**
       - engine/sycl/**
       - engine/metal/**
+      - engine/vulkan/**
       - terminal/setup.py
       - tools/packaging/build_cuda_linux.sh
       - tools/packaging/build_hip_linux.sh
@@ -37,6 +39,7 @@ on:
       - engine/third_party/**
       - engine/sycl/**
       - engine/metal/**
+      - engine/vulkan/**
       - terminal/setup.py
       - tools/packaging/build_cuda_linux.sh
       - tools/packaging/build_hip_linux.sh
@@ -157,6 +160,51 @@ jobs:
             -DSTRATA_SYCL_PARITY=OFF -DSTRATA_SYCL_IQ_DECODE_FAST=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build --target strata -j "$(nproc)"
+      - name: Cache statistics
+        run: ccache -s | head -8
+
+  vulkan:
+    # Vulkan: engine/vulkan/ configures, compiles its SPIR-V (glslc), links strata and runs
+    # ctest on a machine with no GPU at all.  The ubuntu:24.04 container is the
+    # sycl job's pattern.  The SDK is the pinned, checksummed tarball of terminal/tools/image/qimage.py (the
+    # same pin the runtime image uses), not a floating apt repo.
+    # The device tests exit 77 without a Vulkan device and ctest counts them skipped; the strace and container
+    # gates need real hardware and are run by hand on Linux machines with RX 6000 / 7000 / 9000 cards.
+    name: Vulkan SDK 1.4.363.0
+    runs-on: ubuntu-24.04
+    container: ubuntu:24.04
+    timeout-minutes: 120
+    env:
+      VULKAN_SDK_URL: https://sdk.lunarg.com/sdk/download/1.4.363.0/linux/vulkansdk-linux-x86_64-1.4.363.0.tar.xz
+      VULKAN_SDK_SHA256: 197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43
+    steps:
+      - name: Tools
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends git ca-certificates cmake ninja-build ccache wget xz-utils python3
+          cmake --version | head -1
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-vulkan-${{ hashFiles('engine/CMakeLists.txt', 'engine/src/**', 'engine/include/**', 'engine/vulkan/**') }}
+          restore-keys: ccache-vulkan-
+      - name: Vulkan SDK (the qimage.py pin)
+        run: |
+          wget -q "$VULKAN_SDK_URL" -O sdk.tar.xz
+          echo "$VULKAN_SDK_SHA256  sdk.tar.xz" | sha256sum -c -
+          mkdir -p vulkansdk && tar -xJf sdk.tar.xz -C vulkansdk && rm sdk.tar.xz
+          echo "VULKAN_SDK=$PWD/vulkansdk/x86_64" >> "$GITHUB_ENV"
+      - name: Configure and build (no GPU)
+        run: |
+          "$VULKAN_SDK/bin/glslc" --version | head -2
+          cmake -S engine/vulkan -B build-vulkan -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build-vulkan -j "$(nproc)"
+      - name: "ctest (device tests skip: no Vulkan device on the runner)"
+        run: cd build-vulkan && ctest --output-on-failure
       - name: Cache statistics
         run: ccache -s | head -8
 

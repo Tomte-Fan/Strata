@@ -1,0 +1,27 @@
+// shaders/subgroup_reduce.comp - the wavefront reduce (smoke kernel: "subgroup reduce").
+//
+// dst[row] = sum of src[row*cols .. +cols].  One workgroup (32 lanes, required size 32) per row; the reduce
+// across the wavefront is the point: the kernel exists to prove the declared size takes effect (the runtime
+// refuses it on a device that cannot pin 32) and to give the sampler/attention ports the same reduction
+// pattern the ported kernels use.  cols may exceed 32: lanes stride, then the wavefront sum closes it.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { int rows; int cols; } params;
+layout(set = 0, binding = 1) readonly buffer Src { float data[]; } src;
+layout(set = 0, binding = 2) buffer Dst { float data[]; } dst;
+
+void main() {
+    int row  = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    if (row >= params.rows) return;
+    float acc = 0.0;
+    for (int c = lane; c < params.cols; c += 32) {
+        acc += src.data[row * params.cols + c];
+    }
+    float total = subgroupAdd(acc);   // reduction form, width = the declared 32
+    if (lane == 0) dst.data[row] = total;
+}
