@@ -1,0 +1,183 @@
+// pf_qsa.comp - the rest of the prompt's QSA layer kernels: kernels/prefill/kernels.cu's
+// rms_rows_kernel, rope_kernel, rms_rope_rows_kernel and gate_attn_kernel.
+//
+//   mode 0  rms_rows      one block a row: the sum of squares by block_sum over 256 threads, then s * x * w
+//   mode 1  rope          one block a (t, head), 32 pairs: the analytic rotation (rope_scaled_angle)
+//   mode 2  rms_rope_rows the fused pair: the norm while the row is in shared memory, then the rotation of the
+//                         first n_rot values, the rest copied - the CUDA's two associations kept
+//   mode 3  gate_attn     attn * sigmoid(q_full's gate half) -> fp16, one invocation a PAIR of columns (this
+//                         backend has no 16-bit storage: two halves share a word, written by one lane)
+//
+// block_sum is block_sum()'s shape for 256 threads: the xor tree, the eight warp leaders in shared memory, a
+// second tree in warp 0, then shared[0] broadcast - the same order, so the same bits.
+//
+// The angle is rope_scaling.hpp's rope_scaled_angle transcribed as native_rope.comp carries it (the ramp with its
+// 0.001 floor, the mscale's ggml log term) with `theta_extrap = mrope_pos(pos) * pow(theta_scale, pair)`, and
+// theta_scale computed on the HOST from freq_base.  The STRATA_ROPE_TABLE=1 path (a registered float64 table) is
+// refused by the host rather than skipped: the analytic angle here is the DEFAULT kernel's, and silently taking it
+// when the caller asked for the table would be a different result, not a missing optimisation.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int width;       // rms_rows: the row width (cols); rms_rope_rows/rope: dim; gate_attn: the head width
+    int n_rot;
+    int heads;
+    int pos0;
+    int pad0;
+    int64_t rows;    // rms_rows: rows; the others: T * heads (gate_attn: T)
+    int64_t ld;      // rms_rows: x's row stride; rope: x's row stride; rms_rope_rows: in_ts
+    int64_t in_hs;   // rms_rope_rows: the input's head stride
+    int64_t out_ts;  // rms_rope_rows: the output's row stride; gate_attn: the fp16 row stride (0 -> heads*width)
+    float eps;
+    float theta_scale;
+    float freq_scale;
+    float corr_low;
+    float corr_high;
+    float ext_factor;
+    float mscale;
+    uint64_t a, b, c, d;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32W { uint u[]; };
+
+#include "f16_rne.glsl"
+
+shared float sh[8];     // block_sum's warp leaders
+shared float sv[256];   // rms_rope_rows: the normalized row
+
+float warp_sum_(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+    return v;
+}
+
+// kernels.cu's block_sum for 256 threads
+float block_sum(float v) {
+    const uint lane = gl_LocalInvocationIndex & 31u, wrp = gl_LocalInvocationIndex >> 5u;
+    v = warp_sum_(v);
+    barrier();
+    if (lane == 0u) sh[wrp] = v;
+    barrier();
+    float t = gl_LocalInvocationIndex < 8u ? sh[gl_LocalInvocationIndex] : 0.0f;
+    if (wrp == 0u) t = warp_sum_(t);
+    if (gl_LocalInvocationIndex == 0u) sh[0] = t;
+    barrier();
+    return sh[0];
+}
+
+// mrope.hpp's mrope_pos: the vision path's per-cell table, three positions per sequence position
+int mrope_pos(int p, int pair) {
+    if (pc.d == uint64_t(0)) return p;
+    return I32(pc.d).i[uint(p) * 3u + uint(pair % 3)];
+}
+
+// rope_scaling.hpp's rope_yarn_ramp, verbatim (its 0.001 floor included)
+float rope_yarn_ramp(float low, float high, int pair) {
+    const float y = (float(pair) - low) / (high - low > 0.001f ? high - low : 0.001f);
+    const float clamped = y < 0.0f ? 0.0f : (y > 1.0f ? 1.0f : y);
+    return 1.0f - clamped;
+}
+
+// rope_scaling.hpp's rope_scaled_angle, verbatim
+void rope_scaled_angle(float theta_extrap, int pair, out float cos_out, out float sin_out) {
+    float theta = pc.freq_scale * theta_extrap;
+    float mscale = pc.mscale;
+    if (pc.ext_factor != 0.0f) {
+        const float ramp_mix = rope_yarn_ramp(pc.corr_low, pc.corr_high, pair) * pc.ext_factor;
+        theta = theta * (1.0f - ramp_mix) + theta_extrap * ramp_mix;
+        mscale *= 1.0f + 0.1f * log(1.0f / pc.freq_scale);
+    }
+    cos_out = cos(theta) * mscale;
+    sin_out = sin(theta) * mscale;
+}
+
+// the pair's angle for a token at `pos`
+void angle_at(int pos, int pair, out float c, out float s) {
+    const float theta_extrap = float(mrope_pos(pos, pair)) * pow(pc.theta_scale, float(pair));
+    rope_scaled_angle(theta_extrap, pair, c, s);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    if (pc.mode == 0) {   // rms_rows
+        const int64_t row = int64_t(gl_WorkGroupID.x);
+        if (row >= pc.rows) return;
+        F32 X = F32(pc.a), W = F32(pc.b);
+        const int64_t ld = pc.ld > 0 ? pc.ld : int64_t(pc.width);
+        const uint64_t base = uint64_t(row) * uint64_t(ld);
+        float ss = 0.0f;
+        for (int64_t c = int64_t(tid); c < int64_t(pc.width); c += 256)
+            ss += X.f[uint(base + uint64_t(c))] * X.f[uint(base + uint64_t(c))];
+        const float sc = 1.0f / sqrt(block_sum(ss) / float(pc.width) + pc.eps);
+        for (int64_t c = int64_t(tid); c < int64_t(pc.width); c += 256)
+            X.f[uint(base + uint64_t(c))] = sc * X.f[uint(base + uint64_t(c))] * W.f[uint(c)];
+        return;
+    }
+
+    if (pc.mode == 1) {   // rope: one thread a pair, 32 of them (the rest of the workgroup idles)
+        const int pair = int(tid);
+        if (pair >= 32) return;
+        const int64_t row = int64_t(gl_WorkGroupID.x);
+        if (row >= pc.rows) return;
+        const int64_t t = row / int64_t(pc.heads), h = row % int64_t(pc.heads);
+        F32 X = F32(pc.a);
+        const uint64_t p = uint64_t(t) * uint64_t(pc.ld) + uint64_t(h) * uint64_t(pc.width);
+        float c, s;
+        angle_at(pc.pos0 + int(t), pair, c, s);
+        const float x0 = X.f[uint(p + uint64_t(pair))], x1 = X.f[uint(p + uint64_t(pair) + 32u)];
+        X.f[uint(p + uint64_t(pair))] = x0 * c - x1 * s;
+        X.f[uint(p + uint64_t(pair) + 32u)] = x0 * s + x1 * c;
+        return;
+    }
+
+    if (pc.mode == 2) {   // rms_rope_rows: the row norm, then the rotation, in one block
+        const int64_t row = int64_t(gl_WorkGroupID.x);
+        const int64_t t = row / int64_t(pc.heads), h = row % int64_t(pc.heads);
+        F32 In = F32(pc.a), Out = F32(pc.b), W = F32(pc.c);
+        const int dim = pc.width;
+        const float x = int(tid) < dim ? In.f[uint(uint64_t(t) * uint64_t(pc.ld) + uint64_t(h) * uint64_t(pc.in_hs) +
+                                                    uint64_t(tid))] : 0.0f;
+        const float sc = 1.0f / sqrt(block_sum(x * x) / float(dim) + pc.eps);
+        if (int(tid) < dim) sv[tid] = sc * x * W.f[tid];
+        barrier();
+        const uint64_t o = uint64_t(t) * uint64_t(pc.out_ts) + uint64_t(h) * uint64_t(dim);
+        if (int(tid) < 32) {
+            const int pair = int(tid);
+            float c, s;
+            angle_at(pc.pos0 + int(t), pair, c, s);
+            const float a = sv[pair], bb = sv[pair + 32];
+            Out.f[uint(o + uint64_t(pair))] = a * c - bb * s;
+            Out.f[uint(o + uint64_t(pair) + 32u)] = a * s + bb * c;
+        } else if (int(tid) >= 64 && int(tid) < dim) {
+            Out.f[uint(o + uint64_t(tid))] = sv[tid];
+        }
+        return;
+    }
+
+    // mode 3: gate_attn, one invocation a word of the fp16 output
+    {
+        const int dim = pc.width, dhalf = dim / 2;
+        const int64_t per_head = int64_t(dhalf), per_tok = int64_t(pc.heads) * per_head;
+        const int64_t i = int64_t(gl_GlobalInvocationID.x);
+        if (i >= pc.rows * per_tok) return;
+        const int64_t t = i / per_tok, rem = i % per_tok;
+        const int64_t h = rem / per_head;
+        const int d = int(rem % per_head) * 2;
+        F32 A = F32(pc.a), Q = F32(pc.b);
+        const int64_t in_at = (t * int64_t(pc.heads) + h) * int64_t(dim) + int64_t(d);
+        const int64_t gate_at = (t * int64_t(pc.heads) + h) * int64_t(2 * dim) + int64_t(dim + d);
+        const float v0 = A.f[uint(in_at)] * (1.0f / (1.0f + exp(-Q.f[uint(gate_at)])));
+        const float v1 = A.f[uint(in_at + 1)] * (1.0f / (1.0f + exp(-Q.f[uint(gate_at + 1)])));
+        const int64_t ld = pc.out_ts > 0 ? pc.out_ts : int64_t(pc.heads) * int64_t(dim);
+        const uint64_t at = uint64_t(t) * uint64_t(ld) + uint64_t(h) * uint64_t(dim) + uint64_t(d);
+        U32W(pc.c).u[uint(at >> 1u)] = f16_rtne_(v0) | (f16_rtne_(v1) << 16u);
+    }
+}

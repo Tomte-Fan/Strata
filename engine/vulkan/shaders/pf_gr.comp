@@ -1,0 +1,342 @@
+// pf_gr.comp - the hyper-connection's batched kernels: the per-token versions of
+// gr.cpp's kernels, one row a token.
+//
+//   mode 0  gr_broadcast  R[t,c,d] = e[t,d]                     (the embedding, broadcast to the four streams)
+//   mode 1  gr_norm       per (t,c): rms over d of R, then v = r*rs*w[c,d]; xn (f32) and its bf16 image (+ the low
+//                         half of the 16-bit split)
+//   mode 2  gr_silu       lo16 = bf16(silu(lo / hc)) (+ the low half)
+//   mode 3  gr_mix        mixed[t,d] = mean_c fma(xn, sigmoid(g), .) + its bf16/f16 images
+//   mode 4  gr_write      R[t,c,d] = fma(bo[t,d], 2*sigmoid(inj[t,c] / hc), R[t,c,d])
+//   mode 5  gr_norm_rs    gr_norm's row scale and images only (F-1)
+//   mode 6  gr_mix_r      gr_mix with xn recomputed from R, rs and w (F-1): column quads on a 2-D grid
+//   mode 7  gr_write_norm_rs  gr_write of a row, then the next half's norm of it (F-2)
+//   mode 8  gr_mix_r      the first, grid-stride form: the fallback for unaligned buffers and vk-pgr's reference
+//
+// These are kernels/prefill/kernels.cu's gr_{broadcast,norm,silu,mix,write}_kernel.  `act16` is BF16 here: its FP16
+// branch belongs to gfx103x's prompt path (set_act_f16, HIP only).  `sigm`/`__expf` are the fast-math forms the
+// CUDA uses, so the transcendental is `iq_expf`/exp2 - the same substitution the per-token kernels and the q8_1
+// producers already carry (and the device gate bounds it, it does not assume bits).
+//
+// THE 16-BIT OUTPUTS ARE WRITTEN TWO AT A TIME.  A bf16 image packs two values in a word and an SSBO is written in
+// words, so a thread-per-element writer races its neighbour on the shared word; each writer here owns a pair (the
+// engine's counts at 2560/10240 are even, and the host refuses an odd one).
+//
+// gr_norm's reduction is the CUDA's: 256 threads stride the row, warp_sum (32-lane xor), the eight leaders in
+// shared, warp 0 reduces them, and the sum is broadcast.  That is NOT the block size the per-token norm uses (1024
+// lanes at 2560 columns), so the batched and per-token norms differ in the last bits by design - the gate compares
+// each against a double reference instead of against the other.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode, T, hc, pad0;
+    float eps;
+    int pad1, pad2, pad3;   // to offset 32, the int64s' alignment
+    int64_t N, inj_ld, ldx;  // ldx: the BF16 image's token stride (0 = D)
+    uint64_t a, b, c, d, e, f, g, h;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+#include "f16_rne.glsl"
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }   // __expf, as every producer here writes it
+float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
+
+uint bf16_bits(float v) {
+    const uint i = floatBitsToUint(v);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (i >> 16u) | 64u;
+    return ((i + ((i >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u) >> 16u;
+}
+float bf16_val(uint bits) { return uintBitsToFloat((bits & 0xFFFFu) << 16u); }
+
+// two 16-bit values, one word: `at` must be even
+void put_pair(uint64_t base, uint64_t at, uint lo, uint hi) { U32(base).u[uint(at >> 1u)] = (lo & 0xFFFFu) | (hi << 16u); }
+
+shared float sh[32];
+
+// block_sum of kernels.cu: the 32-lane tree, the eight leaders, warp 0's tree, broadcast (256 threads)
+float block_sum_256(float v) {
+    const uint tid = gl_LocalInvocationIndex;
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+    if ((tid & 31u) == 0u) sh[tid >> 5u] = v;
+    barrier();
+    v = tid < 8u ? sh[tid] : 0.0f;
+    if ((tid >> 5u) == 0u) {
+        for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+        if (tid == 0u) sh[0] = v;
+    }
+    barrier();
+    return sh[0];
+}
+
+// mode 6, gr_mix_r: four adjacent columns d..d+3 (d = 4q) of token t.  The first form (now mode 8) walked a 64-bit
+// grid-stride index and paid a 64-bit division and remainder by N for every element and stream: on RDNA that is a
+// long software loop, and it made the kernel ALU-bound at a few times the bandwidth floor.  Here the token and the
+// column come from the 2-D grid, the indices are 32-bit (the host keeps T * D below 2^32, as the first form's uint()
+// casts already required), and the loads and stores are 16 and 8 bytes.
+//
+// THE SAME BITS AS THE FIRST FORM: every element keeps its expression and order - x = (R * rs) * w, then
+// s = fma(x, sigm(g), s) over the streams in ascending order, then s / hc, then the same three 16-bit images, each
+// word packed as put_pair packs it.  vk-pgr compares the two modes bit for bit.
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 u[]; };
+
+void mix_r_quad(const uint hcn, const uint t, const uint q, const uint NQ) {
+    F32x4 R4 = F32x4(pc.a), W4 = F32x4(pc.c), G4 = F32x4(pc.d);
+    F32 RS = F32(pc.b);
+    float s[4] = float[4](0.0f, 0.0f, 0.0f, 0.0f);
+    for (uint c = 0; c < hcn; ++c) {
+        const uint j = (t * hcn + c) * NQ + q;   // R and gated: t * D + c * N + d, in quads
+        const vec4 r = R4.v[j], g = G4.v[j], w = W4.v[c * NQ + q];
+        const float rs = RS.f[t * hcn + c];
+        for (uint k = 0; k < 4u; ++k) {
+            const float x = r[k] * rs * w[k];
+            s[k] = fma(x, sigm(g[k]), s[k]);
+        }
+    }
+    const uint o = t * NQ + q;   // mixed and its images: t * N + d
+    for (uint k = 0; k < 4u; ++k) s[k] /= float(pc.hc);
+    if (pc.e != 0u) F32x4(pc.e).v[o] = vec4(s[0], s[1], s[2], s[3]);   // 0: no FP32 copy (only its images are read)
+    if (pc.f != 0u || pc.g != 0u || pc.h != 0u) {
+        uint hb[4], hh[4], hl[4];
+        for (uint k = 0; k < 4u; ++k) {
+            hb[k] = bf16_bits(s[k]);
+            hh[k] = f16_rtne_(s[k]);
+            hl[k] = bf16_bits(s[k] - bf16_val(hb[k]));
+        }
+        if (pc.f != 0u) U32x2(pc.f).u[o] = uvec2((hb[0] & 0xFFFFu) | (hb[1] << 16u), (hb[2] & 0xFFFFu) | (hb[3] << 16u));
+        if (pc.g != 0u) U32x2(pc.g).u[o] = uvec2((hh[0] & 0xFFFFu) | (hh[1] << 16u), (hh[2] & 0xFFFFu) | (hh[3] << 16u));
+        if (pc.h != 0u) U32x2(pc.h).u[o] = uvec2((hl[0] & 0xFFFFu) | (hl[1] << 16u), (hl[2] & 0xFFFFu) | (hl[3] << 16u));
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint N = uint(pc.N);
+    const uint D = N * uint(pc.hc);
+    F32 A = F32(pc.a), B = F32(pc.b), C = F32(pc.c);
+
+    if (pc.mode == 0) {   // gr_broadcast: one thread two elements (both are plain f32; the pair keeps the index math)
+        const uint64_t total = uint64_t(pc.T) * D;
+        const uint64_t stride = uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+        for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < total; i += stride) {
+            // the column inside the stream: N divides D, so i % N is it (i % D would run into the next stream)
+            const uint64_t t = i / D, d = i % N;
+            F32(pc.b).f[uint(i)] = A.f[uint(t * N + d)];
+        }
+        return;
+    }
+
+    if (pc.mode == 1) {   // gr_norm: one workgroup a row (t * hc + c)
+        const uint64_t row = gl_WorkGroupID.x;
+        const uint c = uint(row % uint64_t(pc.hc));
+        const uint64_t base = row * N;
+        float ss = 0.0f;
+        for (uint d = tid; d < N; d += 256u) {
+            const float v = A.f[uint(base + d)];
+            ss = fma(v, v, ss);
+        }
+        ss = block_sum_256(ss);
+        const float rs = 1.0f / sqrt(ss / float(N) + pc.eps);   // rsqrtf: the IEEE composition, as rms_norm.comp
+        for (uint d = 2u * tid; d < N; d += 512u) {            // pairs, for the 16-bit images
+            uint h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
+            for (uint k = 0; k < 2u; ++k) {
+                const uint dd = d + k;
+                float v = 0.0f;
+                if (dd < N) {
+                    v = A.f[uint(base + dd)] * rs * B.f[c * N + dd];
+                    F32(pc.c).f[uint(base + dd)] = v;
+                }
+                const uint h = bf16_bits(v);
+                const uint l = bf16_bits(v - bf16_val(h));
+                if (k == 0u) { h0 = h; l0 = l; } else { h1 = h; l1 = l; }
+            }
+            put_pair(pc.d, base + d, h0, h1);
+            if (pc.e != 0u) put_pair(pc.e, base + d, l0, l1);
+        }
+        return;
+    }
+
+    if (pc.mode == 2) {   // gr_silu: pairs
+        const uint64_t total = uint64_t(pc.T);   // the element count
+        const uint64_t stride = 2u * uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+        for (uint64_t i = 2u * uint64_t(gl_GlobalInvocationID.x); i < total; i += stride) {
+            uint h[2], l[2];
+            for (uint k = 0; k < 2u; ++k) {
+                const uint64_t at = i + uint64_t(k);
+                float v = 0.0f;
+                if (at < total) {
+                    const float x = A.f[uint(at)] / float(pc.hc);
+                    v = x / (1.0f + iq_expf(-x));
+                }
+                h[k] = bf16_bits(v);
+                l[k] = bf16_bits(v - bf16_val(h[k]));
+            }
+            put_pair(pc.b, i, h[0], h[1]);
+            if (pc.c != 0u) put_pair(pc.c, i, l[0], l[1]);
+        }
+        return;
+    }
+
+    if (pc.mode == 3) {   // gr_mix: one thread a pair of columns
+        const uint T = uint(pc.T);
+        const uint64_t stride = 2u * uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+        for (uint64_t i = 2u * uint64_t(gl_GlobalInvocationID.x); i < uint64_t(T) * N; i += stride) {
+            float s[2] = float[2](0.0f, 0.0f);
+            for (uint c = 0; c < uint(pc.hc); ++c) {
+                for (uint k = 0; k < 2u; ++k) {
+                    const uint64_t at = i + uint64_t(k);
+                    if (at >= uint64_t(T) * N) continue;
+                    const uint64_t t = at / N, d = at % N;
+                    const uint64_t j = t * D + uint64_t(c) * N + d;
+                    s[k] = fma(A.f[uint(j)], sigm(B.f[uint(j)]), s[k]);
+                }
+            }
+            uint hb[2], hh[2], hl[2];
+            for (uint k = 0; k < 2u; ++k) {
+                const uint64_t at = i + uint64_t(k);
+                if (at < uint64_t(T) * N) {
+                    s[k] /= float(pc.hc);
+                    if (pc.c != 0u) F32(pc.c).f[uint(at)] = s[k];
+                }
+                hb[k] = bf16_bits(s[k]);
+                hh[k] = f16_rtne_(s[k]);
+                hl[k] = bf16_bits(s[k] - bf16_val(hb[k]));
+            }
+            if (pc.d != 0u) put_pair(pc.d, i, hb[0], hb[1]);
+            if (pc.e != 0u) put_pair(pc.e, i, hh[0], hh[1]);
+            if (pc.f != 0u) put_pair(pc.f, i, hl[0], hl[1]);
+        }
+        return;
+    }
+
+    if (pc.mode == 5) {   // gr_norm_rs: the row scale only, plus the image (F-1's half)
+        const uint64_t row = gl_WorkGroupID.x;
+        const uint c = uint(row % uint64_t(pc.hc)), t = uint(row / uint64_t(pc.hc));
+        const uint64_t base = row * uint64_t(N);
+        float ss = 0.0f;
+        for (uint d = tid; d < N; d += 256u) {
+            const float v = A.f[uint(base + d)];
+            ss = fma(v, v, ss);
+        }
+        const float rs = 1.0f / sqrt(block_sum_256(ss) / float(N) + pc.eps);
+        if (tid == 0u) C.f[uint(row)] = rs;
+        const uint64_t xo = uint64_t(t) * uint64_t(pc.ldx > 0 ? pc.ldx : int64_t(D)) + uint64_t(c) * N;
+        for (uint d = 2u * tid; d < N; d += 512u) {
+            uint h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
+            for (uint k = 0; k < 2u; ++k) {
+                const uint dd = d + k;
+                float v = 0.0f;
+                if (dd < N) v = A.f[uint(base + dd)] * rs * B.f[c * N + dd];
+                const uint h = bf16_bits(v), l = bf16_bits(v - bf16_val(h));
+                if (k == 0u) { h0 = h; l0 = l; } else { h1 = h; l1 = l; }
+            }
+            put_pair(pc.d, xo + d, h0, h1);
+            if (pc.e != 0u) put_pair(pc.e, xo + d, l0, l1);
+        }
+        return;
+    }
+
+    if (pc.mode == 6) {   // gr_mix_r: a 2-D grid, x = column quads, y = tokens (see mix_r_quad)
+        const uint NQ = N >> 2u;
+        const uint q = gl_GlobalInvocationID.x;
+        if (q >= NQ) return;
+        for (uint t = gl_WorkGroupID.y; t < uint(pc.T); t += gl_NumWorkGroups.y) {
+            // the stream count stays a run-time value: with a constant 4 the compiler unrolls the loop and folds the
+            // first fma(x, sigm(g), 0) into a product, which turns the +0 of an all-saturated column into -0
+            mix_r_quad(uint(pc.hc), t, q, NQ);
+        }
+        return;
+    }
+
+    if (pc.mode == 7) {   // gr_write_norm_rs: gr_write of one row, then that row's norm (F-2)
+        const uint64_t row = gl_WorkGroupID.x;
+        const uint64_t t = row / uint64_t(pc.hc);
+        const uint c = uint(row % uint64_t(pc.hc));
+        const uint64_t base = row * uint64_t(N);
+        F32 V4 = F32(pc.d), V5 = pc.e != 0u ? F32(pc.e) : F32(pc.d);
+        F32 V6 = pc.g != 0u ? F32(pc.g) : F32(pc.d);   // the NEXT half's norm weights (pc.f is the low half)
+        const float sc = 2.0f * sigm(C.f[uint(t * uint64_t(pc.inj_ld) + uint64_t(c))] / float(pc.hc));
+        float ss = 0.0f;
+        for (uint d = tid; d < N; d += 256u) {
+            const float x = fma(B.f[uint(t * N + d)], sc, A.f[uint(base + d)]);
+            A.f[uint(base + d)] = x;
+            ss = fma(x, x, ss);
+        }
+        const float rs = 1.0f / sqrt(block_sum_256(ss) / float(N) + pc.eps);
+        if (tid == 0u) V4.f[uint(row)] = rs;
+        const uint64_t xo = t * uint64_t(pc.ldx > 0 ? pc.ldx : int64_t(D)) + uint64_t(c) * N;
+        for (uint d = 2u * tid; d < N; d += 512u) {
+            uint h0 = 0u, h1 = 0u, l0 = 0u, l1 = 0u;
+            for (uint k = 0; k < 2u; ++k) {
+                const uint dd = d + k;
+                float v = 0.0f;
+                if (dd < N) v = A.f[uint(base + dd)] * rs * V6.f[c * N + dd];
+                const uint h = bf16_bits(v), l = bf16_bits(v - bf16_val(h));
+                if (k == 0u) { h0 = h; l0 = l; } else { h1 = h; l1 = l; }
+            }
+            put_pair(pc.e, xo + d, h0, h1);
+            if (pc.f != 0u) put_pair(pc.f, xo + d, l0, l1);
+        }
+        return;
+    }
+
+    if (pc.mode == 8) {   // gr_mix_r, the first form (the fallback, and vk-pgr's bit-for-bit reference for mode 6)
+        const uint T = uint(pc.T);
+        F32 V4 = F32(pc.d), V5 = pc.e != 0u ? F32(pc.e) : F32(pc.d);
+        F32 V6 = pc.f != 0u ? F32(pc.f) : F32(pc.d);
+        F32 V7 = pc.g != 0u ? F32(pc.g) : F32(pc.d);
+        F32 V8 = pc.h != 0u ? F32(pc.h) : F32(pc.d);
+        const uint64_t stride = 2u * uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+        for (uint64_t i = 2u * uint64_t(gl_GlobalInvocationID.x); i < uint64_t(T) * N; i += stride) {
+            float s[2] = float[2](0.0f, 0.0f);
+            for (uint c = 0; c < uint(pc.hc); ++c) {
+                for (uint k = 0; k < 2u; ++k) {
+                    const uint64_t at = i + uint64_t(k);
+                    if (at >= uint64_t(T) * N) continue;
+                    const uint64_t t = at / N, d = at % N;
+                    const uint64_t j = t * D + uint64_t(c) * N + d;
+                    const float x = A.f[uint(j)] * B.f[uint(t * uint64_t(pc.hc) + uint64_t(c))] * C.f[uint(uint64_t(c) * N + d)];
+                    s[k] = fma(x, sigm(V4.f[uint(j)]), s[k]);
+                }
+            }
+            uint hb[2], hh[2], hl[2];
+            for (uint k = 0; k < 2u; ++k) {
+                const uint64_t at = i + uint64_t(k);
+                if (at < uint64_t(T) * N) {
+                    s[k] /= float(pc.hc);
+                    if (pc.e != 0u) V5.f[uint(at)] = s[k];
+                }
+                hb[k] = bf16_bits(s[k]);
+                hh[k] = f16_rtne_(s[k]);
+                hl[k] = bf16_bits(s[k] - bf16_val(hb[k]));
+            }
+            if (pc.f != 0u) put_pair(pc.f, i, hb[0], hb[1]);
+            if (pc.g != 0u) put_pair(pc.g, i, hh[0], hh[1]);
+            if (pc.h != 0u) put_pair(pc.h, i, hl[0], hl[1]);
+        }
+        return;
+    }
+
+    // mode 4: gr_write, one thread two elements
+    {
+        const uint64_t total = uint64_t(pc.T) * D;
+        const uint64_t stride = 2u * uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+        const uint hc = uint(pc.hc);
+        for (uint64_t i = 2u * uint64_t(gl_GlobalInvocationID.x); i < total; i += stride) {
+            for (uint k = 0; k < 2u; ++k) {
+                const uint64_t at = i + uint64_t(k);
+                if (at >= total) continue;
+                const uint64_t t = at / D, c = (at % D) / N, d = at % N;
+                const float sc = 2.0f * sigm(B.f[uint(t * uint64_t(pc.inj_ld) + c)] / float(hc));
+                A.f[uint(at)] = fma(C.f[uint(t * N + d)], sc, A.f[uint(at)]);
+            }
+        }
+    }
+}
