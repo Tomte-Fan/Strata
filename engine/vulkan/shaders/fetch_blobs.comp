@@ -1,0 +1,49 @@
+// fetch_blobs.comp - gather `*n` blobs of `per` uint4s each through a table of raw device addresses
+// (verify_kernels.cu:648 fetch_blobs_kernel, launched 384 blocks x 256 by fetch_blobs at line 760).
+// CUDA reads src[k] / dst2[k] as device VAs; on Vulkan the HOST port (engine/staging.cpp) translates every
+// table entry to its VkDeviceAddress before the launch, and this module walks those u64 handles through
+// GL_EXT_buffer_reference (scalar, the PhysicalStorageBuffer64 model RADV exposes).  dst2[k] == 0 - or no
+// dst2 table at all - keeps CUDA's fallback: blob k lands at dst + k * per.
+//
+// The tables and *n are bound as ordinary storage buffers (their pointer's offset folded into the
+// descriptor); a table entry that is 0 stays 0, the engine's own "use the dst fallback" sentinel.
+// Blob addresses are 16-byte aligned and the uint4 index range stays inside u32 - both are the CUDA
+// kernel's own contract (the (uint4*) casts and the dst + k * per arithmetic), restated in the host port.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P {
+    uint per;        // uint4 units per blob (blob_bytes / 16)
+    uint has_dst2;   // non-zero: binding 4 is a second-target table (CUDA's non-null dst2)
+    uint max_blobs;  // the table's capacity: a count past it is a defect, and the loop must not run on it
+    uint pad0;
+} p;
+
+layout(buffer_reference, buffer_reference_align = 16) buffer BlobU4 { uvec4 v[]; };
+
+layout(binding = 1) readonly buffer SrcTab { uint64_t h[]; } bsrc;      // per blob: source address (translated)
+layout(binding = 2) readonly buffer Count { int v[]; } bcnt;            // the engine binds *n directly
+layout(binding = 3) writeonly buffer Dst { uvec4 v[]; } bdst;           // fallback target, bound AT dst
+layout(binding = 4) readonly buffer Dst2Tab { uint64_t h[]; } bdst2;    // second targets (or the dummy)
+
+void main() {
+    // `c` is DEVICE memory and it bounds the loop, so a stale or uninitialised count makes this dispatch run for
+    // ever - a GPU HANG with an empty vm_fault.log, which is exactly how the window was dying (the ring dump's
+    // last dispatch was this shader at grid 384).  CUDA trusts the caller; a hang is not a useful way to find out,
+    // so the count is clamped to the table's capacity here and the loop can always terminate.
+    const int c = min(bcnt.v[0], int(p.max_blobs));
+    if (c <= 0) return;
+    const uint64_t total = uint64_t(uint(c)) * uint64_t(p.per);
+    const uint64_t stride = uint64_t(gl_WorkGroupSize.x * gl_NumWorkGroups.x);
+    for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < total; i += stride) {
+        const uint64_t k64 = i / uint64_t(p.per);
+        const uint k = uint(k64), off = uint(i - k64 * uint64_t(p.per));
+        const uvec4 val = BlobU4(bsrc.h[k]).v[off];   // the blob's target, read once per blob a thread visits
+        const uint64_t d2 = p.has_dst2 != 0u ? bdst2.h[k] : 0u;
+        if (d2 != 0u) BlobU4(d2).v[off] = val;
+        else bdst.v[k * p.per + off] = val;
+    }
+}
