@@ -1,0 +1,198 @@
+# AMD Radeon on Linux: the Vulkan engine
+
+Strata has a second engine for AMD Radeon RX 6000, 7000 and 9000 cards on Linux. It runs through Vulkan and the Mesa
+RADV driver that every Linux distribution ships, so it needs no ROCm installation. It runs the same models and
+features as the [HIP engine](AMD_HIP.md): the MTP draft layer, the DFlash2 drafter, the expert cache, KV streaming and
+the server. On the three cards it was measured on, its replies decode faster than the HIP engine's (7-20% with a
+drafter, 14-20% without). It reads prompts faster on an RX 9070 XT and an RX 7900 XTX and 7% slower on an RX 6900 XT
+(numbers below).
+
+There is no ready-made package yet. You build it from a source checkout and add the build to Strata (below).
+Windows and macOS are not supported.
+
+## What it needs
+
+- Linux on x86-64 with an RX 6000 (gfx1030), RX 7000 (gfx1100) or RX 9000 (gfx1201) card. Measured on an RX 6900 XT,
+  an RX 7900 XTX and an RX 9070 XT. Other cards of these families should work but were not tested.
+- Mesa RADV 26.2 or newer (measured: 26.2.8 on Fedora 45, 26.3.1 on CachyOS). The kernel's amdgpu driver, as for
+  any desktop.
+- To build: the [Vulkan SDK](https://vulkan.lunarg.com/sdk/home) 1.4 (for `glslc`), CMake 3.20 or newer, Ninja and a
+  C++20 compiler (built with GCC 14 and GCC 16).
+- RAM for the experts the card does not hold, as with the HIP engine. On a computer with 64 GB of RAM, see
+  [GTT limit](#the-gtt-limit-64-gb-computers) below.
+
+## Build and use it
+
+From the top of a source checkout, with the SDK's `bin` folder on your `PATH`:
+
+```sh
+cmake -S engine/vulkan -B engine/vulkan/build -G Ninja
+ninja -C engine/vulkan/build strata
+strata components add-build engine/vulkan/build --backend vulkan
+```
+
+`add-build` checks that the engine runs on this computer and uses it from then on
+([SOURCE_INSTALL.md](SOURCE_INSTALL.md#using-an-engine-you-built-with-strata-launch)). `strata launch`, the server and
+the app (Settings > Engine) then start it like any other engine. `strata components use newest` goes back to the
+released engines.
+
+The engine picks the first AMD card. To choose another one, set `HIP_VISIBLE_DEVICES` as for the HIP engine (the
+numbering is the same), or `STRATA_VULKAN_RENDER_NODE=renderD129` for a render node.
+
+## Speed
+
+Measured on 2026-12-09 with Qwen3.8-Flash-Next IQ3_S (native-experts pack) against the HIP engine built from the same
+main (0.1.78, built for each card) on the same computers, one engine at a time. The RX 7900 XTX and the RX 6900 XT are
+in one computer (EPYC 7453, 152 GB, Fedora 45, Mesa 26.2.8, Fedora's ROCm packages for HIP); the RX 9070 XT is in
+another (Ryzen 7 7800X3D, 62 GB, CachyOS, Mesa 26.3.1), whose desktop it also draws.
+
+Decode, six prompts of 256 new tokens each, two rounds alternating Vulkan and HIP (the lowest and highest round):
+
+| tok/s, Vulkan / HIP | RX 9070 XT | RX 7900 XTX | RX 6900 XT |
+|---|---|---|---|
+| DFlash2 | 80.3-80.4 / 69.7-69.9 | 106.1-107.7 / 99.2-101.5 | 61.8-63.8 / 52.3-52.5 |
+| MTP | 75.7-76.5 / 67.8-68.0 | 94.8-95.6 / 82.2-82.8 | 53.9-54.3 / 47.1-47.2 |
+| no drafter | 54.0-55.2 / 47.9-48.2 | 62.9 / 52.3 | 37.4-38.9 / 31.7-32.1 |
+
+The server, measured with `terminal/tools/strata_bench.py` (DFlash2, a 32K context; two runs of the suite per card and
+engine, alternating; medians over the requests of both runs):
+
+| Vulkan / HIP | RX 9070 XT | RX 7900 XTX | RX 6900 XT |
+|---|---|---|---|
+| chat decode, tok/s | 74.9 / 72.7 | 112.7 / 97.7 | 68.4 / 63.5 |
+| 4K prompt, tok/s | 1,962 / 801 | 2,101 / 1,392 | 446 / 478 |
+| 16K prompt, tok/s | 2,133 / 875 | 2,296 / 2,129 | 473 / 509 |
+| agent session: first token of a turn, s | 1.28 / 2.32 | 1.08 / 1.28 | 4.05 / 3.86 |
+| agent session: decode, tok/s | 85.4 / 90.9 | 123.2 / 114.6 | 73.6 / 66.8 |
+
+So: replies decode faster on every card: 7-20% with a drafter and 14-20% without one in the decode runs, and 3% (RX
+9070 XT) to 15% (RX 7900 XTX) in the server's chat test. Prompts are faster on the RX 9070 XT (about 2.4 times the
+tokens a second at 4K and 16K) and the RX 7900 XTX (51% more at 4K, 8% at 16K), and 7% slower on the RX 6900 XT. The
+first token of an agent turn (about 1,640 new tokens) comes 45% sooner than with HIP on the RX 9070 XT and 16% sooner
+on the RX 7900 XTX, and 5% later on the RX 6900 XT. In the agent session the RX 9070 XT's replies decode 6% slower
+than with HIP: its expert cache held 4,363 slots against HIP's 4,810, because this engine keeps 1,280 MiB free after
+the cache (HIP 700) and counts the VRAM the desktop holds. The RX 6900 XT's HIP engine needs the rocBLAS note in
+[AMD_HIP.md](AMD_HIP.md) on a distribution whose rocBLAS ships the RX 6000 kernels only for `gfx10-3-generic` (Fedora
+45; see [RDNA2](AMD_HIP.md#rdna2-gfx1030)): the server does it by itself, the decode runs above set
+`ROCBLAS_TENSILE_LIBPATH`.
+
+How it gets there, so the numbers can be checked:
+
+- **Matrix cores.** On RX 7000 and 9000 cards the prompt's products run on the cards' matrix cores through
+  `VK_KHR_cooperative_matrix`: the expert products in FP16 for the IQ3_XXS, IQ3_S and IQ2_S gate/up rows and the IQ4_NL
+  and Q2_0 down rows (each token's activations scaled to stay in FP16's range), int8 for the other formats; the dense
+  products in FP16 (BF16 operands are turned into FP16 as they load, which is exact for the values these products see).
+  RX 6000 cards have no matrix cores and keep the plain kernels.
+- **Experts sorted on the card.** On RX 7000 and 9000 cards with the IQ3_S pack, the card itself sorts each layer's
+  tokens by expert, and the FLOAT16 products read the sorted lists directly; RX 6000 cards sort them on the CPU while
+  the card waits. The prompt's expert copies are marked with an event every 16 experts, not every one: on Vulkan each
+  event is a separate submit to the card. The CPU share is off on these cards, because the card is faster from 1,000
+  tokens up. The ring that streams the prompt's experts holds 384 of them, not 512: the slots are lent from the expert
+  cache and refilled after every prompt, and the larger ring did not read faster.
+- **Large copies in pieces.** A copy to or from ordinary memory goes in 8 MiB pieces, so the CPU's part of one piece
+  runs while the card copies the next. The server's conversation checkpoint after each prompt (112 MB) takes 16 ms on
+  the RX 7900 XTX, as with HIP; it took about 100 ms in one piece.
+- **Prompt attention in one pass** per query and KV head, on every card.
+- **Decode** keeps whole verify windows on the GPU with one submit each, and waits for the CPU's expert rows on the
+  GPU itself (`VK_AMD_device_coherent_memory`), not through host callbacks.
+
+## The GTT limit (64 GB computers)
+
+The experts that do not fit in the card live in pinned system memory that the GPU reads directly. The kernel lets the
+GPU map at most half of the RAM by default (the GTT limit), and the IQ3_S pack's experts take 46.84 GiB. On a computer
+with 64 GB of RAM the engine then backs only part of them for the GPU, says so at start, and copies the rest through
+the CPU, which is much slower. Raise the limit with a kernel parameter, for example 56 GiB on a 64 GB computer:
+
+```
+ttm.pages_limit=14680064
+```
+
+(pages of 4 KiB). Add it to the kernel command line in your boot loader and reboot. Computers with 128 GB of RAM or
+more do not need it.
+
+## Switches
+
+Every one of these is a measurement or rollback switch; the defaults are the measured best.
+
+| Switch | Effect |
+|---|---|
+| `STRATA_VK_COOPMAT=0` | no matrix cores (the plain kernels, as on RX 6000) |
+| `STRATA_VK_MMQ_CM=0` | the prompt's expert products on the plain int8 kernel |
+| `STRATA_VK_MMQ_H11=0` | the prompt's gate/up and down products on the matrix cores in int8, not FLOAT16 |
+| `STRATA_VK_MMQ_H11_DOWN=0` | only the prompt's down products in int8; gate/up stay in FLOAT16 |
+| `STRATA_VK_FUSED=0` | RX 7000 and 9000: the prompt's experts sorted by expert on the CPU, as on RX 6000, not on the card |
+| `STRATA_PREFILL_COPY_EVENT_EVERY=1`, `STRATA_PREFILL_COPY_WAIT_DEDUPE=0` | an event for every expert the prompt streams (the default is one for every 16th, and one wait per release) |
+| `STRATA_PREFILL_CPU_SHARE=auto` | RX 7000 and 9000: the CPU takes some of a short prompt's experts, as on RX 6000 (off there by default) |
+| `STRATA_PREFILL_RING=512` | RX 7000 and 9000: the prompt's 512-slot expert ring (the default is 384) |
+| `STRATA_VK_STAGE_PIECE_MIB=0` | a large copy to or from ordinary (unpinned) memory in one piece, not 8 MiB pieces |
+| `STRATA_VK_FILL_SDMA=0` | the expert cache's refills on the compute queue, not the copy engines |
+| `STRATA_VK_GEMM_CM=0`, `STRATA_VK_GEMM_CM_BF16=0` | the prompt's dense products (all, or the BF16 ones) on the plain kernel |
+| `STRATA_VK_PROMPT_ATTN=0` | the prompt's attention through the decode kernels |
+| `STRATA_VK_HOST_UNCACHED=0` | no device-uncached host memory (the hand-off waits go through host callbacks) |
+| `STRATA_VK_GTT_RESERVE_MIB=N` | GTT left free for later allocations (default 6144) |
+| `STRATA_VULKAN_RENDER_NODE=renderD12N` | the card to run on |
+| `STRATA_VK_IDLE_SUSPEND_S=N` | a server lets the card power down N seconds after its last request (default 60; see [At idle](#at-idle)) |
+| `STRATA_VK_KEEP_AWAKE=1`, `=0` | keep the card awake for the whole run (no power saving at idle), or never (the card may then power down during the start too) |
+| `STRATA_PREFILL_ROUTED_STREAM=0` | RX 7000 and 9000: a prompt copies every expert it streams, in order, without the routed stream (see below the table) |
+| `STRATA_VK_RS_COLD=N` | with the routed stream: an expert counts as rarely used when the earlier prompts predict fewer than N of the chunk's tokens for it (default 3) |
+
+The routed stream is on by default on the RX 7000 and 9000 cards: a prompt copies each layer's rarely used experts only
+after the layer has picked its experts, and skips those no token picked. It learns which experts are rarely used from
+the prompts before it, so it starts with the second prompt of a conversation (or the second chunk of a long one). The
+results are the same bits: the same first logits at every prompt size measured. Measured on 2026-12-08 against the same
+build with `STRATA_PREFILL_ROUTED_STREAM=0` (Qwen3.8-Flash-Next IQ3_S, two runs each):
+
+| Without / with the routed stream | RX 9070 XT | RX 7900 XTX |
+|---|---|---|
+| server, agent turns of real source code and documents (1,500-2,150 new tokens), turns 2-8, ms | 1,639-1,720 / 1,409-1,564 | 1,386-1,430 / 1,159-1,309 |
+| server, agent turns of random words (about 1,650 new tokens), turns 2-6, ms | 1,660-1,666 / 1,154-1,180 | 1,402-1,404 / 1,038-1,070 |
+| 6,000 tokens in chunks of 2,000, ms | 4,557-4,607 / 4,131-4,227 | 3,706-3,708 / 3,365-3,367 |
+| 8,000 tokens in chunks of 4,000, ms | 4,062-4,067 / 3,918-3,962 | within the noise |
+
+The first turn of a conversation, and a prompt read in one chunk, take the same time either way. The RX 6900 XT does
+not use it (its prompt experts do not run on the fused kernels); `STRATA_PREFILL_ROUTED_STREAM=1` changes nothing
+measurable there.
+
+A server's replies stay the same when the draft windows follow a fixed cost table: measured over eight turns on the
+RX 9070 XT with `STRATA_SPEC_FIXED=1`, the table `--deterministic` uses (a server with `"draft_costs": true` uses its
+own once it has learned one). Without a fixed table, which is the default on Linux, the draft policy picks each
+window's size from measured times. A faster prompt can change one window, and with it which missed
+experts the CPU computes instead of the card. The two round their sums differently, so a reply can change after a few
+tokens, as it can with any change in speed. On the RX 9070 XT this changed 2 of 8 replies at about the 20th token.
+
+## At idle
+
+A server lets the card power down (amdgpu's runtime suspend) when it has had no request for 60 seconds. While it starts
+and while a request runs, the engine keeps the card awake: a card that powered down in the middle of the start
+sometimes faulted on the RX 7900 XTX. The HIP engine keeps the card awake for as long as it runs.
+
+What it saves, measured on 2026-12-09 at the wall on the computer with the RX 7900 XTX and the RX 6900 XT: about 150 W
+with the RX 7900 XTX powered down at idle, against 175-180 W with it held awake. The RX 6900 XT in that computer never
+powered down, with or without Strata. What it costs: the first request after the card powered down waits for it to
+wake up, about 1.7 s more on the RX 7900 XTX (a short chat took 2.4-2.8 s instead of 0.5-0.9 s; 60 wake-ups, no
+fault). A request within the 60 seconds finds the card awake. `STRATA_VK_IDLE_SUSPEND_S=N` changes the 60 seconds,
+and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
+
+## Messages you can ignore
+
+- `WARNING: radv is not a conformant Vulkan implementation, testing use only.` RADV prints this for some cards; it does
+  not affect the engine.
+- `ATTENTION: default value of option radv_device_coherent_memory overridden by environment.` The engine turns this
+  RADV option on for itself (it is what lets the GPU wait for the CPU without host callbacks).
+
+## Limits
+
+- Linux only, one card at a time: no layer split over several cards.
+- Several requests at once (`--parallel 2` or more) run, but a request is drafted only while it runs alone: the engine
+  has no per-request drafters. So Auto uses the MTP with `--parallel`, and `--drafting dflash2 --parallel N` does too
+  (Strata says so). For one conversation at a time leave `--parallel` out: Auto then uses DFlash2, about 12% faster
+  than the MTP on the RX 7900 XTX (table above). Speed with several requests was not measured.
+- Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL). Other models were not tested.
+- KV formats: FP16 and int8 everywhere; q4_0 and the mixed K8V4 run the older attention kernels in the prompt.
+- RX 6900 XT prompts are 7% slower than with the HIP engine (no matrix cores; the plain kernels and the CPU-sorted
+  path).
+- On a 16 GB card that also draws the desktop (the RX 9070 XT above), the expert cache is about 10% smaller than
+  HIP's, and replies in a long agent session decode a few percent slower than with HIP.
+- On the RX 7900 XTX, about one 4K prompt in five read at two thirds of the usual speed in one series of runs (the
+  gate/up products took 1,043 ms of GPU time, not 431), with this build and the one before it. The next 16 runs were
+  all normal. The cause was not found.
