@@ -1,0 +1,78 @@
+// qsa_index.comp - qsa_index_step of kernels/cuda/qsa.cu:249: the indexer's per-CELL scores.
+//
+//   score[j] = bias[cb] + sum_h Relu(dot(pooled[cb], q_idx[h])),  cb = min(j / r, n_bid)
+//   cells of the incomplete tail (b == n_bid) take +1e9 so the selection keeps them.
+//
+// One workgroup per pooled block, 32*idx_n_head threads (one warp per indexer head), CUDA's shape.  The grid is
+// the CAPACITY `max_blocks`; the kernel reads n_bid and n_kv from `step` and returns for b > n_bid, so a
+// captured launch never shrinks and never scores an unwritten pooled row.  CUDA computes the dots in DOUBLE
+// (`__dmul_rn` / `__dadd_rn`) because the selection's order is exact; the GLSL doubles are marked `precise`, so
+// the compiler may neither contract a product into a sum nor reassociate.
+//
+// Pins 32: the dot reduction is CUDA's 32-lane XOR butterfly over doubles.
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int idx_n_head;   // 4 on the pack: the 128-lane workgroup
+    int idx_dim;      // 128
+    int idx_block;    // 4
+    int pad0;
+    uint64_t pooled;
+    uint64_t q_idx;
+    uint64_t bias;        // may be 0
+    uint64_t cell_scores;
+    uint64_t step;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+shared double s_part[128];   // one partial per thread: the XOR tree runs in shared memory
+shared double s_dot[32];
+
+void main() {
+    const int b = int(gl_WorkGroupID.x);
+    const int n_bid = I32(pc.step).i[2];
+    const int n_kv = I32(pc.step).i[1];
+    if (b > n_bid) return;   // the capacity-sized grid's surplus: a row that does not exist
+
+    const uint tid = gl_LocalInvocationIndex;
+    const uint wid = tid >> 5u, lane = tid & 31u;
+
+    precise double acc = 0.0;
+    for (int d = int(lane); d < pc.idx_dim; d += 32) {
+        const precise double p = double(F32(pc.pooled).f[uint(b) * uint(pc.idx_dim) + uint(d)]) *
+                                 double(F32(pc.q_idx).f[wid * uint(pc.idx_dim) + uint(d)]);
+        acc = acc + p;
+    }
+    // CUDA's 32-lane XOR tree, in shared memory: 64-bit shuffles are not uniformly exact across drivers, and
+    // the pairing (l + l^o for o = 16..1) is the one the selection's order depends on.
+    s_part[tid] = acc;
+    barrier();
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+        const precise double v = s_part[tid] + s_part[tid ^ o];
+        barrier();
+        s_part[tid] = v;
+        barrier();
+    }
+    if (lane == 0u) s_dot[wid] = s_part[tid];
+    barrier();
+
+    if (tid != 0u) return;
+    precise double score = 0.0;
+    for (int h = 0; h < pc.idx_n_head; ++h) {
+        if (s_dot[h] > 0.0) score = score + s_dot[h];
+    }
+    if (pc.bias != uint64_t(0)) score = score + double(F32(pc.bias).f[uint(b)]);
+    int lo = b * pc.idx_block, hi = lo + pc.idx_block;
+    if (b == n_bid) hi = n_kv;
+    if (hi > n_kv) hi = n_kv;
+    float sc = float(score);
+    if (b == n_bid && (n_kv % pc.idx_block) != 0) sc += 1e9f;
+    for (int j = lo; j < hi; ++j) F32(pc.cell_scores).f[uint(j)] = sc;
+}
