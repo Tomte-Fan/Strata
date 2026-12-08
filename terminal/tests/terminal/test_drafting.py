@@ -40,9 +40,10 @@ def serving_dflash2():
 
 class AutoAndTheBackends(unittest.TestCase):
     def test_auto_is_dflash2_where_the_engine_has_it(self):
-        """Owner 2026-11-02: DFlash2 is the primary drafter on every system whose engine has it (CUDA, HIP, Metal, Intel SYCL since the DF2-SYCL engine)."""
-        self.assertEqual(drafting.DFLASH2_BACKENDS, ("cuda", "hip", "metal", "sycl"))
-        for backend in ("cuda", "hip", "metal", "sycl"):
+        """Owner 2026-11-02: DFlash2 is the primary drafter on every system whose engine has it (CUDA, HIP, Metal, Intel SYCL since the DF2-SYCL engine,
+        and the AMD Vulkan engine)."""
+        self.assertEqual(drafting.DFLASH2_BACKENDS, ("cuda", "hip", "metal", "sycl", "vulkan"))
+        for backend in ("cuda", "hip", "metal", "sycl", "vulkan"):
             for family in ("qwen", "gyro", "unsloth"):
                 self.assertEqual(drafting.choice_of("auto", family=family, backend=backend), "dflash2", (backend, family))
         self.assertEqual(drafting.choice_of("auto", family="qwen", backend=None), "mtp", "an unknown computer is the MTP")

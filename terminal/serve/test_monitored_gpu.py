@@ -35,6 +35,7 @@ class MonitoredGpu(unittest.TestCase):
     def test_the_engine_s_visible_card_when_the_config_names_none(self):
         self.assertEqual(server.monitored_gpu([], {"HIP_VISIBLE_DEVICES": "1"}, "hip"), 1)
         self.assertEqual(server.monitored_gpu([], {"HIP_VISIBLE_DEVICES": "2,0"}, "hip"), 2)
+        self.assertEqual(server.monitored_gpu([], {"HIP_VISIBLE_DEVICES": "1"}, "vulkan"), 1, "the Vulkan engine takes HIP's numbering")
 
     def test_the_config_s_cards_win(self):
         self.assertEqual(server.monitored_gpu([3, 1], {"HIP_VISIBLE_DEVICES": "1"}, "hip"), 3)
@@ -42,7 +43,7 @@ class MonitoredGpu(unittest.TestCase):
     def test_an_unclear_environment_leaves_card_0(self):
         for env, backend in (({}, "hip"), (None, "hip"), ({"HIP_VISIBLE_DEVICES": "GPU-abc"}, "hip"), ({"HIP_VISIBLE_DEVICES": "1,1"}, "hip"),
                              ({"CUDA_VISIBLE_DEVICES": "1"}, "cuda"),          # CUDA's own order is not the bus order the readers use
-                             ({"HIP_VISIBLE_DEVICES": "1"}, "vulkan")):
+                             ({"HIP_VISIBLE_DEVICES": "1"}, "metal")):         # a family with no visibility list
             self.assertEqual(server.monitored_gpu([], env, backend), 0, (env, backend))
         self.assertEqual(server.monitored_gpu([], {"CUDA_VISIBLE_DEVICES": "1", "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, "cuda"), 1)
 

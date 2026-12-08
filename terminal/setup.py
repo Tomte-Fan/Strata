@@ -15012,7 +15012,7 @@ def main() -> int:
                 fail(f"AMD GPU {a.gpu} cannot be used", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in usable))
             chosen = [gpu]
         else:
-            # the card the environment chose (HIP_VISIBLE_DEVICES; gpu_roles.env_amd_card): the config names it, so the
+            # the card the environment chose (STRATA_VULKAN_RENDER_NODE, HIP_VISIBLE_DEVICES; gpu_roles.env_amd_card): the config names it, so the
             # server's HIP_VISIBLE_DEVICES, the engine, the picture reader and the sizing below all use it, not the largest card
             from strata_control import gpu_roles
             picked, by = (None, "") if WIN else gpu_roles.env_amd_card([g["index"] for g in amd])

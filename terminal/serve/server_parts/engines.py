@@ -504,6 +504,7 @@ def helper_gpus(cfg: dict, env: dict | None) -> list[tuple[int, str]]:
 
 def visible_device_order(env: dict | None, backend: str | None) -> list[int]:
     """Map engine ordinals to OS GPU indices only when the visibility list is unambiguous."""
+    backend = engine_component.make_of(backend) if backend else backend   # the Vulkan engine takes HIP's numbering (HIP_VISIBLE_DEVICES)
     if backend not in (None, "cuda", "hip"):
         return []
     if backend != "hip" and (env or {}).get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
@@ -1114,7 +1115,7 @@ def card_note(cfg: dict, env: dict) -> str | None:
     """One plain line that ties the engine's own numbering to the person's: the engine counts the cards it is given from 0 ("GPU 0",
     "CUDA0" in its log), so a person who chose GPU 1 would read "GPU 0" and think the choice was lost.  Said only when the two differ
     (NVIDIA, numbered as nvidia-smi numbers them); None otherwise."""
-    if cfg.get("backend") == "hip" or not gpu_list(cfg):
+    if engine_component.make_of(cfg.get("backend")) == "hip" or not gpu_list(cfg):
         return None
     mine = [x.strip() for x in str((env or {}).get("CUDA_VISIBLE_DEVICES", "")).split(",") if x.strip() != ""]
     if not mine or mine == [str(i) for i in range(len(mine))]:
@@ -1147,7 +1148,7 @@ def engine_arch_note(cfg: dict, cards: dict[int, int] | None = None, built: dict
     (NVIDIA; a build with PTX also covers newer cards).  Said, never refused: the engine is started as asked.  `cards`: {nvidia-smi number:
     compute capability x 10}; `built`: the BUILD.json dict - both read here when not given.  None when everything is covered or unknown."""
     try:
-        if cfg.get("backend") == "hip":
+        if engine_component.make_of(cfg.get("backend")) == "hip":     # AMD (HIP or the Vulkan engine): no CUDA kernels to cover
             return None
         if built is None:
             exe = cfg.get("exe")

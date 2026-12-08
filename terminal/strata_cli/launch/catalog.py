@@ -219,7 +219,7 @@ class Computer:
 
     @property
     def env_card(self) -> tuple[dict, str] | None:
-        """(the usable card, the variable) when the environment chose the card for a start that names none: on AMD
+        """(the usable card, the variable) when the environment chose the card for a start that names none: on AMD STRATA_VULKAN_RENDER_NODE or
         HIP_VISIBLE_DEVICES (gpu_roles.env_amd_card, as setup takes it); None otherwise."""
         if self.engine_vendor != "amd":
             return None

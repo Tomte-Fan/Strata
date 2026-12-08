@@ -2193,6 +2193,10 @@ class GpuChoice(unittest.TestCase):
             self.assertEqual(child_env({"backend": "hip", "gpu": [1, 0], "hip_ordinal": 2})["HIP_VISIBLE_DEVICES"],
                              "1,0")                                          # a layer split keeps its list
             self.assertEqual(child_env({"backend": "hip", "gpu": 0, "hip_ordinal": "x"})["HIP_VISIBLE_DEVICES"], "0")
+            # the Vulkan engine reads HIP's numbering (HIP_VISIBLE_DEVICES), so its card is chosen the same way
+            vk = child_env({"backend": "vulkan", "gpu": 1})
+            self.assertEqual(vk["HIP_VISIBLE_DEVICES"], "1")
+            self.assertNotIn("CUDA_VISIBLE_DEVICES", {k: v for k, v in vk.items() if os.environ.get(k) != v})
             plain = child_env({"backend": "hip"})
         self.assertEqual(plain.get("HIP_VISIBLE_DEVICES"), os.environ.get("HIP_VISIBLE_DEVICES"))
 

@@ -165,9 +165,15 @@ class TestCompatibility(StoreCase):
         self.assertTrue(C.backend_supported("sycl", "linux-x86_64")[0])
 
     def test_an_unknown_backend_is_refused(self):
-        ok, why = C.backend_supported("vulkan", "linux-x86_64")
+        ok, why = C.backend_supported("opencl", "linux-x86_64")
         self.assertFalse(ok)
         self.assertIn("unknown backend family", why)
+
+    def test_the_vulkan_engine_is_a_linux_family(self):
+        self.assertTrue(C.backend_supported("vulkan", "linux-x86_64")[0])
+        ok, why = C.backend_supported("vulkan", "windows-x86_64")
+        self.assertFalse(ok)
+        self.assertIn("not a supported combination", why)
 
     def test_a_component_for_another_backend_is_refused(self):
         c = C.parse_manifest(manifest(backend="metal", platforms=["macos-arm64"]))

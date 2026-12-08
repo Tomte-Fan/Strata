@@ -287,6 +287,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(visible_device_order(cuda_env, "cuda"), [2, 0, 3, 1])
         self.assertEqual(visible_device_order({"CUDA_VISIBLE_DEVICES": "2,0,3,1"}, "cuda"), [])
         self.assertEqual(visible_device_order({"HIP_VISIBLE_DEVICES": "1,0"}, "hip"), [1, 0])
+        self.assertEqual(visible_device_order({"HIP_VISIBLE_DEVICES": "1,0"}, "vulkan"), [1, 0])   # the Vulkan engine: HIP's numbering
         self.assertEqual(visible_device_order({**cuda_env, "CUDA_VISIBLE_DEVICES": "2,2"}, "cuda"), [])
         self.assertEqual(visible_device_order({**cuda_env, "CUDA_VISIBLE_DEVICES": "9" * 6000}, "cuda"), [])
         self.assertEqual(visible_device_order({"CUDA_VISIBLE_DEVICES": "2,0"}, "sycl"), [])

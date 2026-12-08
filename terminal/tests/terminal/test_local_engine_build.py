@@ -120,6 +120,31 @@ class AddBuild(UpdaterCase):
         self.assertTrue(any(c.get("local_build") for c in report["components"]))
 
 
+@unittest.skipUnless(POSIX and ec.host_platform() == "linux-x86_64", "the Vulkan engine is a Linux x86-64 family")
+class VulkanBuild(UpdaterCase):
+    """The AMD Vulkan engine (engine/vulkan) on a PC whose cards need a hip engine: it is added (its family's make is hip), used once chosen and
+    then resolved for that PC, and refused on a PC with another make of card."""
+
+    def test_added_and_used_on_an_amd_pc(self):
+        out = local_engine.add_build(self.components, make_build(self.root / "vk", backend="vulkan", archs=()), detected="hip")
+        self.assertEqual(out["backend"], "vulkan")
+        self.assertEqual(out["archs"], ["spirv"])
+        lib.use_engine(self.ctx(hardware={**self.hardware, "backend": "hip"}), lib.QWEN, out["folder"])   # an AMD PC
+        self.assertEqual(ec.resolve(self.components, backend="hip").root.name, out["folder"])
+        self.assertEqual(ec.resolve(self.components, backend="vulkan").root.name, out["folder"])
+
+    def test_refused_for_another_make(self):
+        with self.assertRaises(local_engine.AddBuildError):
+            local_engine.add_build(self.components, make_build(self.root / "vk2", backend="vulkan"), detected="cuda")
+
+    def test_family_names(self):
+        self.assertEqual(ec.make_of("vulkan"), "hip")
+        self.assertEqual(ec.make_of("hip"), "hip")
+        self.assertEqual(ec.clean_backend_name("Vulkan"), "vulkan")
+        self.assertEqual(local_engine.backend_of({"backend": "vulkan"}), "vulkan")
+        self.assertEqual(local_engine.backend_of({"vulkan": True}), "vulkan")
+
+
 class BuildRecord(unittest.TestCase):
     def test_the_family_and_cards_from_build_json(self):
         self.assertEqual(local_engine.backend_of({"cuda": "13.0", "archs": [75, 86]}), "cuda")

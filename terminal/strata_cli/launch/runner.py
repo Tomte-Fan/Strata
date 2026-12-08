@@ -1747,7 +1747,7 @@ class Runner:
             cards = installed_cards(base, usable_now)
             chosen = self.env_card()
             if chosen is not None and (not cards or len(cards) == 1):
-                # the card the environment chose for this start (HIP_VISIBLE_DEVICES) wins over the one card the config
+                # the card the environment chose for this start (HIP_VISIBLE_DEVICES, STRATA_VULKAN_RENDER_NODE) wins over the one card the config
                 # remembers: setup records even its own pick on a two-card AMD PC, which then held the engine on the other card
                 return ["--gpu", str(int(chosen[0].get("index", 0)))]
             if cards:
@@ -2606,9 +2606,24 @@ class Runner:
                 "data_dir": drafting.data_dir_of(args) or (Path(self.s.data_dir) if self.s.data_dir else None),
                 "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
                 "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
-                "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
+                "blocked": drafting.blocked_by(args, split=split, slots=int(self.s.parallel or 0), named=drafting.normalize(mode) == "dflash2",
+                                               backend=self.engine_family(backend), slot_drafts=slot_drafts),
                 "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), int(self.s.parallel or 0)),
                 "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), int(self.s.parallel or 0), len(self.s.gpus) if split else 1)}
+
+    def engine_family(self, backend: str | None) -> str | None:
+        """The family of the engine this launch starts, for the one drafter rule that differs between engines on the same card (drafting.blocked_by: the Vulkan engine
+        has no per-request DFlash2 drafters, and its run config says "hip" like a HIP engine's). The installed engine's own word where the card's make is hip, else `backend`."""
+        if str(backend or "").lower() != "hip":
+            return backend
+        if not hasattr(self, "_engine_family"):
+            try:
+                from strata_control import engine_component as ec
+                report = ec.status(Path(self.components_dir) if getattr(self, "components_dir", None) else None)
+                self._engine_family = (report.get("engine") or {}).get("backend") if report.get("usable") else None
+            except Exception:                                # noqa: BLE001 - an engine that cannot be read: the card's make, as before
+                self._engine_family = None
+        return self._engine_family or backend
 
     def drafting_signals(self, cfg: dict, want: dict) -> dict:
         """The two signals drafting.tuned_applies reads besides the backend and the card: the arguments (--expert-cache and the others the confidence reads, with the person's own

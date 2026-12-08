@@ -50,7 +50,7 @@ DRAFTERS = ("mtp", "dflash2", "off")
 
 #: The engine families that have the DFlash2 code (CMakeLists.txt STRATA_HAVE_DFLASH2). Auto picks DFlash2 on these; a computer with any other engine keeps the
 #: MTP. Intel SYCL joined with the DF2-SYCL engine (Arc A750 measured: a tie with the MTP, section 8-9 of phaseA-tests/blackwell/RESULTS-DF2SYCL.md). Metal: the DF2-METAL engine.
-DFLASH2_BACKENDS = ("cuda", "hip", "metal", "sycl")
+DFLASH2_BACKENDS = ("cuda", "hip", "metal", "sycl", "vulkan")   # vulkan: the AMD Vulkan engine (engine/vulkan, STRATA_HAVE_DFLASH2) on Linux
 
 #: Graphics memory each drafter takes on Qwen3.8-Flash-Next IQ3_S (GB; phaseA-tests/blackwell/RESULTS-DF2MEM.md section 1, l620, engine free memory at
 #: the first graph capture): DFlash2 alone 890 MiB, the MTP layer 1082 MiB. The fit, the plan and the slot estimates use the one that is chosen.
@@ -193,7 +193,7 @@ def detect_hardware() -> tuple[str | None, list[str]]:
 
 
 #: the card architectures of each engine family, by name (detect_hardware lists every vendor's cards a computer has)
-_FAMILY_ARCH_PREFIX = {"cuda": "sm_", "hip": "gfx"}
+_FAMILY_ARCH_PREFIX = {"cuda": "sm_", "hip": "gfx", "vulkan": "gfx"}   # the Vulkan engine runs on the AMD cards
 
 
 def hardware_for(engine_backend: str | None) -> tuple[str | None, list[str]]:
@@ -1269,7 +1269,7 @@ def card_vram_mib(cfg: dict[str, Any], backend: str | None, archs: Any = None) -
         if len(indices) > 1:
             return None
         from serve.telemetry import gpu_reader
-        reader = gpu_reader((indices or [0])[0], amd=(backend == "hip"))
+        reader = gpu_reader((indices or [0])[0], amd=(backend in ("hip", "vulkan")))   # the Vulkan engine runs on the AMD cards
         if not reader.ok():
             return None
         from serve import telemetry as _tm
@@ -1636,6 +1636,35 @@ def slot_drafts_by_default(mode: Any, *, backend: str | None, archs: Any = None,
     return big_blackwell(backend, archs, vram_mib, slots_of(strip_mtp_flags(strip_draft_flags(items)), vram_mib))
 
 
+#: engine families with no per-request DFlash2 drafters (generate.cpp batch_df2_wanted): DFlash2 named with several requests is the MTP there (blocked_by)
+NO_SLOT_DRAFTERS = ("metal", "vulkan")
+_families: dict = {}
+
+
+def engine_family_of(exe: str | os.PathLike[str] | None) -> str | None:
+    """The engine family of the program at `exe` as its own folder states it (engine-component.json, else BUILD.json: "backend"), or None.  The run config's
+    "backend" is the card's make: the AMD Vulkan engine runs where a hip one would (engine_component.MAKE_OF), so the config says "hip" for both, and only the
+    folder tells them apart.  blocked_by needs the difference: the Vulkan engine has no per-request DFlash2 drafters.  Read once per folder."""
+    if not exe:
+        return None
+    try:
+        folder = Path(exe).parent
+    except (TypeError, ValueError):
+        return None
+    if str(folder) not in _families:
+        found = None
+        for name in ("engine-component.json", "BUILD.json"):
+            try:
+                value = json.loads((folder / name).read_text(encoding="utf-8")).get("backend")
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(value, str) and value.strip():
+                found = value.strip().lower()
+                break
+        _families[str(folder)] = found
+    return _families[str(folder)]
+
+
 def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: bool = False, backend: str | None = None, slot_drafts: bool = False) -> bool:
     """Does this start have something DFlash2 does not run beside: several requests at once (``--batch``, ``--slots``, ``--parallel``; per-slot DFlash2 drafts are on by
     default only for a layer split whose slots run as one group and are opt-in on one card, so the MTP's ``--batch-mtp`` is the measured choice there) or
@@ -1646,8 +1675,8 @@ def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: b
     ``named``: the person chose DFlash2 by name (owner, 2026-11-03: "we want users to have a choice to pick whatever they want"). Several requests at once are then their word
     too, and the engine serves them with a drafter per request (``--draft dflash2 --batch N``, the slot drafts); only ``--pipeline-windows`` (the MTP's speculative next window,
     which DFlash2 has no counterpart for) still blocks. Auto never passes ``named``: it keeps the MTP for several requests.
-    The Metal engine has no per-request drafters (generate.cpp batch_df2_wanted), so DFlash2 beside request slots there would draft nothing and the person would not know: on
-    Metal (``backend``) the old rule stays and a DFlash2 chosen with several requests is the MTP with the usual reason.
+    The Metal and the AMD Vulkan engines have no per-request drafters (generate.cpp batch_df2_wanted is off on both), so DFlash2 beside request slots there would draft
+    nothing and the person would not know: on those (``backend``) the old rule stays and a DFlash2 chosen with several requests is the MTP with the usual reason.
 
     ``slot_drafts``: Auto on the class whose slot drafts are the default (slot_drafts_by_default says so; the caller asks it): the same as ``named`` for the request slots."""
     items = [str(a) for a in args or []]
@@ -1657,7 +1686,7 @@ def blocked_by(args: list[Any], *, split: bool = False, slots: int = 0, named: b
         # nothing it refuses is planned there, also not by name: a planned start the engine refuses cost a failed boot per restart
         return bool(split or slots > 1 or any(a in items for a in ("--batch", "--slots", "--parallel", "--pipeline-windows",
                                                                      "--layer-split", "--split-device")))
-    if (named or slot_drafts) and str(backend or "").lower() != "metal":
+    if (named or slot_drafts) and str(backend or "").lower() not in NO_SLOT_DRAFTERS:
         return "--pipeline-windows" in items
     return bool(slots > 1 or any(a in items for a in ("--batch", "--slots", "--pipeline-windows", "--parallel")))
 
@@ -2497,7 +2526,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
     slot_drafts = slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=vram_mib, args=args, slots=slots, split=split,
                                          drafter_here=vocab is not None and form != FORM_NONE and (pack_ready(None, named_pack) if named_pack is not None else drafter_ready(data_dir, name, backend)))
     decision = decide(mode, model_name=name, family=family, data_dir=data_dir, backend=backend, archs=archs,
-                      mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts) or form == FORM_NONE,
+                      mtp_here=mtp_here, blocked=blocked_by(strip_draft_flags(args), split=split, slots=slots, named=normalize(mode) == "dflash2", backend=engine_family_of(engine) or backend, slot_drafts=slot_drafts) or form == FORM_NONE,
                       vocab_here=vocab is not None, args=strip_mtp_flags(strip_draft_flags(args)), vram_mib=vram_mib,
                       slots_none=slots_draft_nothing(args, slots), pack=named_pack, tap=tap,     # request slots with no --batch-mtp draft nothing: say that, not "DFlash2 isn't available in this mode" (MTP slot drafts keep that line)
                       mtp_dropped=batch_mtp_dropped(args, slots, stages))                # --batch-mtp on a layer split with pipelined groups: the engine drops it, same line

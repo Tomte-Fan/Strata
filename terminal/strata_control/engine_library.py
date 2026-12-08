@@ -71,7 +71,8 @@ def _unfit(item: ec.EngineComponent, *, wanted: str | None, target: str, runtime
     if item.platform != target:
         return ("It was made for a different operating system.", "os", [])
     ok, _why = backend_supported(item.backend, target)
-    if not ok or (wanted and item.backend != wanted and item.backend not in other_makes):
+    make = ec.make_of(item.backend)                      # a vulkan engine is for the AMD cards a hip one is (engine_component.MAKE_OF)
+    if not ok or (wanted and make != ec.make_of(wanted) and make not in other_makes):
         return ("It was made for a different kind of graphics card than this computer has.", "gpu_make", [])
     if item.min_runtime and runtime and ec._version_key(runtime) < ec._version_key(item.min_runtime):
         return (f"It needs Strata {item.min_runtime} or newer; this is {runtime}.", "strata", [item.min_runtime, runtime])

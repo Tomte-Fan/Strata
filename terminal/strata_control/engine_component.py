@@ -539,12 +539,23 @@ def split_backend(value) -> tuple[str, str]:
 BACKEND_ALIASES = {"nvidia": "cuda", "amd": "hip", "intel": "sycl", "arc": "sycl"}
 SAVED_KEY = "engine_backend"
 
+#: The engine families that run on another family's cards: the Vulkan engine (engine/vulkan) runs on the AMD cards the hip engines are for, and
+#: it reads HIP's card numbering (HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES, the KFD topology order), so a PC that needs a hip engine can
+#: run it and every AMD card rule (the numbering, the sysfs readings, the drafter table) applies to it unchanged.
+MAKE_OF = {"vulkan": "hip"}
+
+
+def make_of(backend) -> str:
+    """The card family an engine family runs on: 'vulkan' -> 'hip', any other family is its own."""
+    name = str(backend or "").strip().lower()
+    return MAKE_OF.get(name, name)
+
 
 def clean_backend_name(value) -> str:
     """What the person typed for --backend, as an engine family name: 'intel' -> 'sycl', 'NVIDIA' -> 'cuda'; '' when it names none."""
     name = str(value or "").strip().lower()
     name = BACKEND_ALIASES.get(name, name)
-    return name if name in ("cuda", "hip", "sycl") else ""
+    return name if name in ("cuda", "hip", "sycl", "vulkan") else ""
 
 
 def saved_backend(environ=None) -> str | None:
@@ -558,7 +569,7 @@ def saved_backend(environ=None) -> str | None:
     if not value:
         return None
     here = gpu_makes_present()
-    return value if (not here or value in here) else None
+    return value if (not here or make_of(value) in here) else None
 
 
 def save_backend(value, environ=None) -> Path | None:
@@ -1318,7 +1329,7 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
         if not ok:
             reasons.append(f"{label}: {why}")
             continue
-        if item.backend != wanted:
+        if item.backend != wanted and make_of(item.backend) != wanted:      # a vulkan engine runs where a hip one is needed (MAKE_OF)
             reasons.append(f"{label} is a {item.backend} engine, this PC needs {wanted} ({how})")
             continue
         compatible += 1
