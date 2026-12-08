@@ -8,6 +8,12 @@ namespace strata {
 // True in the Metal build (STRATA_GPU_METAL): every caller that asks spill_allowed passes it, so the spill code is refused there whatever the compat layer says about the device.
 #if defined(STRATA_GPU_METAL)
 inline constexpr bool kSpillMetalBuild = true;
+#elif defined(STRATA_GPU_VULKAN)
+// The Vulkan (RADV) build needs no one-pool build flag: a discrete Radeon keeps its VRAM separate (spill allowed,
+// like CUDA), and an AMD APU under RADV reports integrated=1 through VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, so the
+// integrated_gpu parameter below catches it. (Metal needs the flag because its compat layer reports every Mac as
+// integrated; the Vulkan runtime's answer is the driver's, so it can be trusted.)
+inline constexpr bool kSpillMetalBuild = false;
 #else
 inline constexpr bool kSpillMetalBuild = false;
 #endif

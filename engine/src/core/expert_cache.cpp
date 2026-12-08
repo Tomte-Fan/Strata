@@ -4,7 +4,7 @@
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
 #define STRATA_EC_NO_VMM 1
 #endif
 
@@ -13,6 +13,9 @@
 #include <cuda_runtime.h>
 #if !defined(STRATA_EC_NO_VMM)
 #include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
+#endif
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/gpu/vulkan.hpp"   // stream_own_queue: the queued fills on the copy engines
 #endif
 
 #include <algorithm>
@@ -897,6 +900,45 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     return true;
 }
 
+namespace {
+// The stream of fill_slot_queued / fill_slot_queued_parts (sync_queued waits for it).  CUDA and HIP: stream 0.  The
+// Vulkan build: a stream of its own on the SDMA engines (stream_own_queue), started after stream 0's earlier work by
+// an event, so the order is the one stream 0 gave.  Its stream 0 is a compute queue, and a compute queue copies host
+// memory at a third of the SDMA engines' rate: 8.5-10 GB/s against 27 (vk-bench-copy, RX 7900 XTX, PCIe 4.0 x16,
+// 2026-12-07) - the server refilled the 1,350 slots a 4K prompt lent in 275 ms where HIP took 70.  STRATA_VK_FILL_SDMA=0:
+// stream 0.
+cudaStream_t queued_fill_stream() {
+#if defined(STRATA_GPU_VULKAN)
+    static const cudaStream_t s = [] {
+        const char* v = std::getenv("STRATA_VK_FILL_SDMA");
+        if (v != nullptr && v[0] == '0') return (cudaStream_t) 0;
+        cudaStream_t t = nullptr;
+        if (cudaStreamCreateWithFlags(&t, cudaStreamNonBlocking) != cudaSuccess || t == nullptr) return (cudaStream_t) 0;
+        if (!strata::gpu::vulkan::stream_own_queue(reinterpret_cast<strata::gpu::Stream>(t))) {
+            cudaStreamDestroy(t);
+            return (cudaStream_t) 0;
+        }
+        return t;
+    }();
+    return s;
+#else
+    return (cudaStream_t) 0;
+#endif
+}
+std::atomic<bool> g_fill_armed{false};   // the fill stream already waits for stream 0's work before this batch
+// the stream for the next queued fill: on its own stream, ordered after stream 0's work (once a batch)
+cudaError_t queued_fill_begin(cudaStream_t& fs) {
+    fs = queued_fill_stream();
+    if (fs == (cudaStream_t) 0 || g_fill_armed.exchange(true)) return cudaSuccess;
+    static cudaEvent_t ev = nullptr;   // one, re-recorded (a destroy would wait for it on the host)
+    cudaError_t e = ev != nullptr ? cudaSuccess : cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    if (e == cudaSuccess) e = cudaEventRecord(ev, (cudaStream_t) 0);
+    if (e == cudaSuccess) e = cudaStreamWaitEvent(fs, ev, 0);
+    if (e != cudaSuccess) g_fill_armed = false;
+    return e;
+}
+}  // namespace
+
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_queued", slot);
     const size_t cap = slot_capacity(slot);
@@ -907,9 +949,11 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
-    cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
+    cudaStream_t fs = (cudaStream_t) 0;
+    cudaError_t e = queued_fill_begin(fs);
+    if (e == cudaSuccess) e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, fs);
     if (e == cudaSuccess && n < cap) {
-        e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
+        e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), fs);
     }
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
@@ -936,17 +980,20 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
+    cudaStream_t fs = (cudaStream_t) 0;
+    if (const cudaError_t e = queued_fill_begin(fs); e != cudaSuccess) {
+        err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
+        return false;
+    }
     for (int i = 0; i < n; ++i) {
-        const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
-                                              (cudaStream_t) 0);
+        const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice, fs);
         if (e != cudaSuccess) {
             err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
             return false;
         }
     }
     if (max_end < (uint64_t) cap) {
-        const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end),
-                                              (cudaStream_t) 0);
+        const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end), fs);
         if (e != cudaSuccess) {
             err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
             return false;
@@ -957,7 +1004,10 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
 }
 
 bool ExpertCache::sync_queued(std::string& err) {
-    const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
+    const cudaStream_t fs = queued_fill_stream();
+    cudaError_t e = fs != (cudaStream_t) 0 ? cudaStreamSynchronize(fs) : cudaSuccess;
+    g_fill_armed = false;
+    if (e == cudaSuccess) e = cudaStreamSynchronize((cudaStream_t) 0);
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
         return false;

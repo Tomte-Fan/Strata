@@ -239,7 +239,12 @@ bool run(int fmt) {
 
 int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
+#ifdef KV_PARITY_NO_Q4   // the Vulkan build's vk-kv-stream until its kv_append_q4 is ported: INT8 and FP16 only
+    const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = true, d = true;
+    std::printf("kv_stream_parity: q4_0 and k8v4 not run (KV_PARITY_NO_Q4)\n");
+#else
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = run(k::kKvQ4), d = run(k::kKvHybrid);
+#endif
     if (!a || !b || !c || !d) ++g_fail;
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

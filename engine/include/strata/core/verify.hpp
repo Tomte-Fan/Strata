@@ -502,7 +502,25 @@ public:
     /// beside the CPU; best when the CPU is compute-bound, the i-quants), 1 = the grouped kernel reads the mapped
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
-    void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    void set_pcie_mode(int mode) {
+#if defined(STRATA_GPU_VULKAN)
+        // Vulkan: modes 1 and 2 deref the arena's device_alias - a host VA on this port - inside the shaders.
+        // CUDA's UVA alias has no cheap equivalent here: importing the pinned 46 GiB arena as device memory
+        // measured ~435 ms per submit on RDNA2 (runtime.cpp's host-import note), and unaliased the derefs fault
+        // the GPU (a GPUVM READ fault at row offsets into IQ(0)).  DMA is the mode this backend runs; an explicit
+        // request falls back to it with a warning instead of losing the device.
+        if (mode != 0) {
+            static bool vk_mode_warned = false;
+            if (!vk_mode_warned) {
+                vk_mode_warned = true;
+                std::fprintf(stderr, "strata: Vulkan cannot read expert blobs from host memory in the kernel "
+                                     "(pcie-mode direct/kernel): using DMA.\n");
+            }
+            mode = 0;
+        }
+#endif
+        sink_.pcie_mode = mode;
+    }
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight,
     /// STRATA_ADAPT_FETCH's admissions).
@@ -897,6 +915,12 @@ private:
     GpuPlanSink sink_;
     uint32_t cur_layer_ = 0;
     static void publish_plan(void* ctx);
+#if defined(STRATA_GPU_VULKAN)
+    // The Vulkan port translates this group slot's pointer entries (ptr, ptr2, dst2) from the engine's device
+    // pointers to VkDeviceAddresses in mapped host memory, before flag A rises: the graph's plan-copy node then
+    // carries addresses the grouped shaders can deref, fresh every window.
+    void fixup_plan_ptrs();
+#endif
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
     std::function<bool(cudaStream_t, std::string&)> pre_launch_;   // set_pre_launch

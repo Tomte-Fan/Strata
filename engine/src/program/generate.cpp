@@ -30,6 +30,9 @@
 #include "strata/core/kpack_path.hpp"
 #include "strata/core/volta_forever.hpp"
 #include "strata/core/device_error_exit.hpp"
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/gpu/vulkan.hpp"   // stream_own_queue: the adaptive tier's refill stream
+#endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
 #include "strata/kernels/fused_gr.hpp"   // fused_gr_check, called early on an integrated gfx11 (kfd_quiet.hpp, LOAD)
 #endif
@@ -2381,6 +2384,8 @@ std::string draft_costs_key(int argc, char** argv, const std::string& extra, boo
     k += "|metal";
 #elif defined(STRATA_USE_HIP)
     k += "|hip";
+#elif defined(STRATA_GPU_VULKAN)
+    k += "|vulkan";
 #else
     k += "|cuda";
 #endif
@@ -2393,7 +2398,7 @@ std::string draft_costs_key(int argc, char** argv, const std::string& extra, boo
         k += std::string("|") + prop.name + " cc " + std::to_string(prop.major) + "." + std::to_string(prop.minor) + " " +
              std::to_string((unsigned long long) (prop.totalGlobalMem >> 20)) + " MiB";
     }
-#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     int drv = 0, rt = 0;
     if (cudaDriverGetVersion(&drv) != cudaSuccess) { drv = 0; (void) cudaGetLastError(); }
     if (cudaRuntimeGetVersion(&rt) != cudaSuccess) { rt = 0; (void) cudaGetLastError(); }
@@ -2483,7 +2488,7 @@ static void print_startup_gpu_report(const std::vector<int>& devices) {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, d) == cudaSuccess) c.name = prop.name;
         else (void) cudaGetLastError();
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
         char bus[64] = {};
         if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, d) == cudaSuccess) c.processes_known = gr::query_other_processes(bus, c.processes);
         else (void) cudaGetLastError();
@@ -2968,6 +2973,17 @@ static bool pcie_auto_split_ok() {
                       !strata::core::gfx11_defaults_disabled(false);
     (void) cudaGetLastError();
     return ok11;
+#elif defined(STRATA_GPU_VULKAN)
+    // the Vulkan engine on gfx12: its own measured start (0.35, set where the share is computed; HIP's is 0.15).
+    // STRATA_GFX12_DEFAULTS=0 or STRATA_PCIE_FRAC_DEFAULT=old keeps 0.55.
+    const char* g12off = std::getenv("STRATA_GFX12_DEFAULTS");
+    if (g12off != nullptr && g12off[0] == '0') return false;
+    int dev = 0;
+    cudaDeviceProp p{};
+    const bool g12 = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                     strata::kernels::gfx_arch_is_gfx12(p.gcnArchName);
+    (void) cudaGetLastError();
+    return g12;
 #else
     return false;
 #endif
@@ -4618,8 +4634,10 @@ int main(int argc, char** argv) {
             if (strata::core::igpu_arena_no_thp_default(ad.gcnArchName, all_igpu, win_host))
                 strata::core::arena_no_thp_flag().store(true);
             // and before READY it waits until its own KFD eviction counter has been quiet for 2 s (kfd_settle.hpp)
+#if !defined(STRATA_GPU_VULKAN)   // no KFD in the Vulkan runtime (RADV is a DRM render node): there is no eviction counter to wait for
             if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, win_host))
                 strata::core::kfd_settle_flag().store(true);
+#endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
             // and the KFD is not provoked while our queues are busy (kfd_quiet.hpp): the same device class, HIP under Linux only
             if (strata::core::igpu_kfd_settle_default(ad.gcnArchName, all_igpu, win_host)) {
@@ -4693,7 +4711,7 @@ int main(int argc, char** argv) {
         } else (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(_WIN32)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN) && !defined(_WIN32)
     // Linux CUDA, 2 or more batch slots: the exact parallel-request stack is the engine's own default (QUAL-PAR bit-exact; it was the launcher's
     // PARALLEL_STACK_ENV).  Each switch keeps =0 as its off switch and a value the user set is kept.  Before any engine code reads them.
     strata::core::apply_parallel_defaults_cuda(true, o.batch);
@@ -4802,7 +4820,7 @@ int main(int argc, char** argv) {
         (void) cudaGetLastError();
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
         // NVIDIA, compute capability 8.0 and up, and 7.0 (Volta, lane 10, one V100: 20K +134%, 32K +111%, see nv_chunk.hpp); Turing and Pascal keep 8192
         // (round 0212, owner 11-03 "after the full test suite passes on it"): a bare `--prefill auto` may reach
@@ -4840,6 +4858,39 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: NVIDIA (%.1f GiB): --prefill auto stays at 8192 so prompt loans do not "
                                      "cannibalize hot expert slots (#5199; STRATA_NV_CHUNK=16 or 1 raises it)\n",
                              (double) min_vram_b / 1073741824.0);
+            }
+        }
+        (void) cudaGetLastError();
+    }
+#endif
+#if defined(STRATA_GPU_VULKAN)
+    if (o.prefill_auto_bare && o.prefill_auto_cap == 0) {
+        // The AMD Vulkan engine (Linux) takes the HIP build's rule below: RDNA4 may reach 32768 and a discrete RDNA3 card the gfx11
+        // ceiling, under the same switches (STRATA_GFX12_CHUNK / STRATA_GFX12_DEFAULTS, STRATA_GFX11_CHUNK).  A 16K prompt read as one
+        // chunk streams the experts the card does not hold once instead of twice (RX 7900 XTX, IQ3_S, 15999 tokens: 2 chunks 12871 ms,
+        // 1 chunk 11542 / 12495 ms).  The fit scan and the RAM guard below still step it down when the card or the RAM cannot lend it.
+        const char* c0 = std::getenv("STRATA_GFX12_CHUNK");
+        const char* d0 = std::getenv("STRATA_GFX12_DEFAULTS");
+        const char* c11 = std::getenv("STRATA_GFX11_CHUNK");
+        cudaDeviceProp cp{};
+        if (cudaGetDeviceProperties(&cp, 0) == cudaSuccess) {
+            if (strata::core::gfx12_chunk_ceiling(c0) > 0 && !(d0 != nullptr && d0[0] == '0') &&
+                strata::kernels::gfx_arch_is_gfx12(cp.gcnArchName)) {
+                const int64_t top = strata::core::gfx12_chunk_ceiling(c0);
+                o.prefill_auto_max = top;
+                o.prefill_chunk = top;
+                o.prefill_gfx12_16k = true;
+                o.prefill_raise_who = "gfx12";
+                std::fprintf(stderr, "strata generate: gfx12: --prefill auto may take chunks up to %lld (STRATA_GFX12_CHUNK=16 keeps 16384, =0 keeps 8192)\n", (long long) top);
+            } else if (!cp.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(cp.gcnArchName) &&
+                       !strata::core::gfx11_defaults_disabled(strata::qwen_defaults_026()) &&
+                       strata::core::gfx11_chunk_ceiling(c11, strata::qwen_defaults_026()) > 0) {
+                const int64_t top = strata::core::gfx11_chunk_ceiling(c11, strata::qwen_defaults_026());
+                o.prefill_auto_max = top;
+                o.prefill_chunk = top;
+                o.prefill_gfx12_16k = true;
+                o.prefill_raise_who = "gfx11";
+                std::fprintf(stderr, "strata generate: gfx11: --prefill auto may take chunks up to %lld (STRATA_GFX11_CHUNK=16 keeps 16384, =0 keeps 8192)\n", (long long) top);
             }
         }
         (void) cudaGetLastError();
@@ -4923,7 +4974,7 @@ int main(int argc, char** argv) {
     }
 #endif
     strata::core::set_coupled_draft(o.coupled_draft);
-#if defined(__linux__) && !defined(STRATA_GPU_METAL)
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     {   // THE CARD'S NUMA NODE (strata/kernels/cpu/card_node.hpp): on a machine with two or more memory nodes the process
         // restricts itself to the CPUs of the card's node, here, before the pool, the host thread and the stagers exist
         // and before the first large allocation, so every thread and the pinned memory they touch first follow.  One node,
@@ -5635,7 +5686,8 @@ int main(int argc, char** argv) {
             if (!ple_only && !ple_present)
                 o.native_dense_gguf.push_back(o.ple_gguf);
         }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
+        // (Vulkan: not by default - its hyper-connection read takes the bf16 rows only, which a --compat-bf16 pack carries)
         // CUDA, a file that carries the hyper-connection projections as Q8_0 (Unsloth's UD-* files): the Q8_0 read is on by default (owner yes
         // 2026-11-07; was setup's unsloth_default_env, "closer to the file and faster").  The GSQ-RCO packs keep them BF16 and stay as they were.
         // STRATA_HC_Q8=0 turns it off; a value the user set is kept.  Before the first read of the switch (the dense load below).
@@ -6003,7 +6055,14 @@ int main(int argc, char** argv) {
         const bool pf_old = pfd != nullptr && std::strcmp(pfd, "old") == 0;
         // 0.2.7: gfx12 native packs start at 0.15 (see pcie_share_gfx12_default above); other cards and
         // STRATA_PCIE_FRAC_DEFAULT=old keep the x16 share measured for them.
-        const double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
+        double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
+#if defined(STRATA_GPU_VULKAN)
+        // The Vulkan engine on gfx12 starts at 0.35, not HIP's 0.15: its CPU pool reads the expert arena ~11% slower
+        // (driver memory, 4 KiB pages: 38 against 43 GB/s on the RX 9070 XT) and its GPU side is faster, so the balance
+        // sits further toward PCIe.  RX 9070 XT, IQ3_S, six prompts x 256 tokens, --pcie-frac 0.15 / 0.35 / 0.55:
+        // DFlash2 68.9 / 77.4 / 74.6 tok/s (0.45: 79.8), MTP 67.5 / 75.7 / 71.3, plain 51.3 / 53.8 / 52.9 (2026-12-07).
+        if (native_pack && !pf_old && pcie_share_gfx12_default()) base = 0.35;
+#endif
         std::string bursts;
 #if !defined(STRATA_USE_HIP) && defined(_WIN32)
         // Windows: opt-in (STRATA_PCIE_AUTO_CANON=1); an RTX 5070 decoded a short Q2_0 answer 3% slower with it, code 2.5% faster
@@ -8485,7 +8544,7 @@ int main(int argc, char** argv) {
         const char* e = std::getenv("STRATA_BATCH_DF2");
         const bool off = e != nullptr && e[0] == '0';
         const bool forced = e != nullptr && e[0] != '0' && e[0] != '\0';
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
         return false;   // (no per-slot drafters on Metal: one card, and the Metal drafter has no clones)
 #endif
         if (off || !(o.draft == "dflash2" && !o.draft_auto && o.batch >= 2 && o.serve && !split_same)) return false;
@@ -9289,7 +9348,7 @@ int main(int argc, char** argv) {
                      cc / 10, cc % 10,
                      strata::emulated_cc() ? " (STRATA_EMULATE_CC: a test mode, the card is emulated)" : "",
                      vf_remap ? (std::string(" (volta-forever ") + strata::volta_forever_version() + ": remapped from reported 7.5)").c_str() : "");
-#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // a CUDA toolkit mismatch; the gfx906 HIP build has no CUDART_VERSION
+#if !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)   // a CUDA toolkit mismatch; the gfx906 HIP build has no CUDART_VERSION
         {   // #542: a build whose libcudart is older than its headers (a CUDA 13 kit with a dangling libcudart.so that
             // CMake resolved to the system's CUDA 12 one) reads cudaDeviceProp shifted - silently, and slowly
             int rt = 0;
@@ -9937,6 +9996,20 @@ int main(int argc, char** argv) {
             }
 #endif
         }
+#if defined(STRATA_GPU_VULKAN)
+        // The Vulkan engine: the driver's own allocations (command buffers, descriptor pools, pipelines, RADV's internal
+        // buffers) are not in what the engine counts, so the 700 MiB default left 86 MiB free on an RX 9070 XT (16 GB,
+        // DFlash2) and the kernel evicted the 223 MB draft head to system memory in some starts: the head then read
+        // over PCIe, 8.45 ms a round instead of 0.43.  1280 MiB left ~750 MiB at the peak and no eviction in any start
+        // (2026-12-07).  A reserve given on the command line is kept.
+        constexpr int kVkAutoReserveMib = 1280;
+        if (!o.vram_reserve_given && o.vram_reserve_mib < kVkAutoReserveMib) {
+            std::fprintf(stderr, "strata generate: expert cache auto: the Vulkan engine keeps %d MiB free after the cache "
+                                 "(its driver's own allocations are not counted); --vram-reserve-mib N sets it\n",
+                         kVkAutoReserveMib);
+            o.vram_reserve_mib = kVkAutoReserveMib;
+        }
+#endif
         // Track 6A (v0.2.20): lower automatic non-vision reserve on Linux/TCC discrete <= 12.5 GiB GPUs to recover
         // ExpertCache slots. On Windows WDDM discrete GPUs, keep the WDDM free-VRAM safety floor (#6128/#5915).
         if (!wddm_discrete && !o.vram_reserve_given && !o.vision && spill_discrete_gpu()) {
@@ -16071,6 +16144,12 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: cannot create the refill stream\n");
             return 1;
         }
+#if defined(STRATA_GPU_VULKAN)
+        // Its own queue, as the verify window's copy stream: on the window's queue a swap's copies, and the host's
+        // wait for adapt_ev, would sit behind a window that spins on flags only this host raises.  The host alone
+        // orders this stream with the window (adapt_ev, pending admission).  Not measured: the serve loop only.
+        (void) strata::gpu::vulkan::stream_own_queue(reinterpret_cast<strata::gpu::Stream>(adapt_stream));
+#endif
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)
@@ -17391,6 +17470,9 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
+#if defined(STRATA_GPU_VULKAN)
+        strata::gpu::vulkan::keep_awake_gate(&strata::core::progress().busy);   // from here the card may suspend between requests
+#endif
         std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
         std::fflush(stdout);
         std::string line;
@@ -26206,7 +26288,8 @@ int main(int argc, char** argv) {
         }
         if (use_df2) df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
         int ubtree_mode = 0;
-#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_VULKAN)   // Vulkan: no tree-verify kernels
         {
             int ureq = 0;
             if (const char* ue = std::getenv("STRATA_UBTREE"); ue != nullptr && ue[0] != '\0') {
@@ -26369,6 +26452,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: cannot create the refill stream\n");
             return 1;
         }
+#if defined(STRATA_GPU_VULKAN)
+        // Its own queue (the SDMA engines where the card has them), as the serve loop's refill stream.  On the
+        // window's queue a swap round's copies ran at 10 GB/s against 27 on SDMA, and the next window waited for
+        // them: 3.1 ms a round against HIP's 1.2 (RX 7900 XTX, Qwen3.8-Flash-Next IQ3_S, 2026-12-06).
+        if (adapt_stream != nullptr)
+            (void) strata::gpu::vulkan::stream_own_queue(reinterpret_cast<strata::gpu::Stream>(adapt_stream));
+#endif
         // plan v0.3 P6: swaps in flight - (residency index, slot) admitted when adapt_ev has completed
         std::vector<std::pair<int32_t, int32_t>> pending;
         int pending_age = 0;   // the windows the pending swaps have waited (adapt_lag)

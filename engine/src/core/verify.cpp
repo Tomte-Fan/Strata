@@ -13,6 +13,9 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/peer_experts.hpp"
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/gpu/vulkan.hpp"   // device_address / address_is_live: the plan-entry translation (fixup_plan_ptrs)
+#endif
 #include "strata/core/pending_cuda_error.hpp"
 #include "strata/core/window_evict.hpp"
 #include "strata/core/expert_nibble.hpp"
@@ -271,7 +274,7 @@ inline bool g_qfuse_hc() {
 // STRATA_GRAPH_PRIO=1 (opt-in): the window graph's kernel nodes keep their capturing stream's
 // priority (side_ high, sh_cs_ low).  Unset / 0: every node at the launch stream's priority, as before.
 [[maybe_unused]] inline bool graph_prio_on() {   // (every HIP caller is guarded off)
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
     return false;
 #else
     static const bool on = [] { const char* v = std::getenv("STRATA_GRAPH_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
@@ -280,7 +283,7 @@ inline bool g_qfuse_hc() {
 }
 // STRATA_GRAPH_PRIO: the capture and graph queries by CUDA version (13 renamed the edge-data forms: the same split as
 // verify_kernels.cu's and the PDL edge check above).  Nothing is returned for the edge data.
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
 inline cudaError_t prio_capture_deps(cudaStream_t s, cudaStreamCaptureStatus* st, const cudaGraphNode_t** deps, size_t* n) {
 #if CUDART_VERSION >= 13000
     return cudaStreamGetCaptureInfo(s, st, nullptr, nullptr, deps, nullptr, n);
@@ -306,7 +309,7 @@ inline cudaError_t prio_node_deps(cudaGraphNode_t node, cudaGraphNode_t* deps, s
 inline int g_side_mixer() {
     static const int env = [] { const char* v = std::getenv("STRATA_SIDE_MIXER"); return v ? std::max(0, std::min(2, std::atoi(v))) : -1; }();
     if (env >= 0) return env;
-#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
     return 0;
 #else
     static int per_dev[64];   // 0 unknown, else mode + 1
@@ -450,6 +453,60 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && 
 // at 8K, ids identical), so the gfx1151 arch table sets STRATA_SH_STREAM=1 on Linux.  On Windows gfx1151 the fork is slower (0.2.7,
 // Qwen IQ3_S: decode -6.4% with it, ids identical), so there the table leaves it out and this default (off on HIP) applies.
 // Read on first use, after that table ran.
+// STRATA_WIN_TRACE=DIR (debug, every backend): the window's GDN buffers of the first STRATA_WIN_TRACE_LAYERS
+// layers (default 1), all T rows, written after every window to DIR/p<pos0>_T<T>_L<l>_<tag>.bin ({int64 count} +
+// count floats).  The copies are recorded INTO the window's graph (device to device, legal in a capture) into an
+// arena per window width, so a replay refreshes them; two backends' DIRs are compared stage by stage
+// (engine/vulkan/tools/cmp_pf_trace.py) to find the first buffer a window computes differently.  Off: nothing.
+struct WinTrace {
+    struct Entry { std::string tag; int64_t layer; size_t off, count; };
+    const char* dir = std::getenv("STRATA_WIN_TRACE");
+    int64_t max_l = [] { const char* e = std::getenv("STRATA_WIN_TRACE_LAYERS"); return e ? std::atoll(e) : 1; }();
+    std::map<int, float*> arena;
+    std::map<int, std::vector<Entry>> entries;
+    std::map<int, size_t> used;
+    static constexpr size_t kArenaFloats = 16u << 20;
+    bool on(int64_t layer) const { return dir != nullptr && layer < max_l; }
+    // before the capture opens: CUDA and HIP refuse an allocation inside one
+    void reserve(int T) {
+        if (dir == nullptr) return;
+        float*& a = arena[T];
+        if (a == nullptr && cudaMalloc((void**) &a, kArenaFloats * sizeof(float)) != cudaSuccess) a = nullptr;
+        entries[T].clear();
+        used[T] = 0;
+    }
+    void add(int T, const char* tag, int64_t layer, const float* src, size_t count, cudaStream_t cs) {
+        if (!on(layer) || src == nullptr || count == 0) return;
+        float* a = arena[T];
+        if (a == nullptr) return;
+        size_t& u = used[T];
+        if (u + count > kArenaFloats) return;
+        cudaMemcpyAsync(a + u, src, count * sizeof(float), cudaMemcpyDeviceToDevice, cs);
+        entries[T].push_back({tag, layer, u, count});
+        u += count;
+    }
+    void flush(int T, int64_t pos0) {
+        auto it = entries.find(T);
+        if (dir == nullptr || it == entries.end()) return;
+        std::vector<float> h(used[T]);
+        if (cudaMemcpy(h.data(), arena[T], h.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        for (const Entry& e : it->second) {
+            char path[1024];
+            std::snprintf(path, sizeof path, "%s/p%lld_T%d_L%02lld_%s.bin", dir, (long long) pos0, T, (long long) e.layer, e.tag.c_str());
+            if (std::FILE* f = std::fopen(path, "wb")) {
+                const int64_t c = (int64_t) e.count;
+                std::fwrite(&c, sizeof c, 1, f);
+                std::fwrite(h.data() + e.off, sizeof(float), e.count, f);
+                std::fclose(f);
+            }
+        }
+    }
+};
+WinTrace& win_trace() { static WinTrace w; return w; }
+
 bool sh_stream_on() {
     static const bool on = [] {
         if (const char* v = std::getenv("STRATA_SH_STREAM")) return v[0] != '0';
@@ -1494,6 +1551,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: copy stream create failed";
         return false;
     }
+#if defined(STRATA_GPU_VULKAN)
+    // The copy stream on a queue of its own, as STRATA_COPY_HIP_PRIO does on HIP: on the window's queue its uploads and
+    // the host function raising flag B wait behind the window, which waits for flag B.  Where there is no second queue,
+    // flag B's waits stay host callbacks (they drain the window first, so the copies can run); the other hand-off
+    // words (the plan, the CPU's rows) depend on no GPU work, so their waits are GPU-side either way.
+    if (!strata::gpu::vulkan::stream_own_queue(reinterpret_cast<strata::gpu::Stream>(copy_)))
+        strata::gpu::vulkan::host_wait_only(h_flagB_);
+#endif
     if (ext_stream_ != nullptr) cs_ = ext_stream_;   // set_stream (pipelined windows): the stage's shared stream
     else if (make_stream(&cs_, gp_mid) != cudaSuccess) cs_ = nullptr;
     if (cs_ == nullptr || make_stream(&sh_cs_, gp_lo) != cudaSuccess) {
@@ -2544,6 +2609,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
+                if (win_trace().on(l)) {
+                    WinTrace& wt = win_trace();
+                    wt.add(T, "xm", l, xm, (size_t) n * N, cs);
+                    wt.add(T, "gdn_qkv", l, qkv + (size_t) tb * C, (size_t) n * C, cs);
+                    wt.add(T, "gdn_hbuf", l, hb + (size_t) tb * C, (size_t) n * C, cs);
+                    wt.add(T, "gdn_gate", l, gate + (size_t) tb * HV, (size_t) n * HV, cs);
+                    wt.add(T, "gdn_beta", l, beta + (size_t) tb * HV, (size_t) n * HV, cs);
+                    wt.add(T, "gdn_z", l, z_ + (size_t) tb * ZV, (size_t) n * ZV, cs);
+                    wt.add(T, "gdn_y", l, y_ + (size_t) tb * ZV, (size_t) n * ZV, cs);
+                    wt.add(T, "gdn_bo", l, bo_ + (size_t) tb * N, (size_t) n * N, cs);
+                }
                 }
             } else {
                 // ======================= QSA =======================
@@ -3824,6 +3900,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
 #endif
+        if (win_trace().on(l)) {
+            WinTrace& wt = win_trace();
+            wt.add(T, "moe_xm", l, mixed_ + (size_t) tb * N, (size_t) n * N, cs);
+            wt.add(T, "moe_logits", l, logits_ + (size_t) tb * g.n_expert, (size_t) n * g.n_expert, cs);
+            wt.add(T, "moe_ids", l, (const float*) (ids_ + (size_t) tb * K), (size_t) n * K, cs);
+            wt.add(T, "moe_w", l, w_ + (size_t) tb * K, (size_t) n * K, cs);
+            wt.add(T, "moe_shared", l, shared_ + (size_t) tb * N, (size_t) n * N, cs);
+            wt.add(T, "moe_parts", l, parts_ + (size_t) tb * K * N, (size_t) n * K * N, cs);
+            wt.add(T, "moe_out", l, bo_ + (size_t) tb * N, (size_t) n * N, cs);
+        }
         stamp(l, 24, grp);
 #ifdef STRATA_WITH_LOOP
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
@@ -4216,6 +4302,7 @@ bool Verifier::capture(int T, std::string& err) {
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
+    win_trace().reserve(T);
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -4223,7 +4310,7 @@ bool Verifier::capture(int T, std::string& err) {
         else
             (void) cudaGetLastError();
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     // #5636: an error an earlier unchecked call left in the thread's slot is said and cleared here; otherwise the first launch check of the capture
     // (copy_i32_from_mapped: "invalid argument" on sm_70 / sm_75) reads it and ends the engine as if that launch had failed
     (void) strata::core::take_pending_cuda_error("the verify window's capture");
@@ -4232,7 +4319,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = "verify: begin capture failed";
         return false;
     }
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     prio_forks_.clear();
     prio_tails_.clear();
 #endif
@@ -4290,7 +4377,7 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "\n%s\n", seq.c_str());
     }
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)   // a CUDA debug listing (node types, kernel names)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)   // a CUDA debug listing (node types, kernel names)
     if (std::getenv("STRATA_VERIFY_NODES") != nullptr) {   // what the window graph holds
         size_t nn = 0;
         cudaGraphGetNodes(graph, nullptr, &nn);
@@ -4349,7 +4436,7 @@ bool Verifier::capture(int T, std::string& err) {
     }
 #endif
     unsigned long long iflags = 0;
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     if (graph_prio_on()) {   // STRATA_GRAPH_PRIO: the nodes run at their own (captured or repaired) priorities
         apply_node_priorities(graph, T);
         iflags = cudaGraphInstantiateFlagUseNodePriority;
@@ -4993,10 +5080,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
             !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
 #if defined(STRATA_VERIFY_HGL)
-        // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
+        // A blocking instrumented launch cannot also serve the graph's CPU doorbells.  On Vulkan the launch is
+        // blocking BY CONSTRUCTION: the runtime runs the graph's records inline on the calling thread, host
+        // callback records included, so this thread can never reach service() to raise the PLE/doorbell words -
+        // and the first window deadlocks in wait_flag_ge (seen under gdb on an RX 6900 XT).  The helper
+        // thread is therefore the default here; STRATA_VERIFY_ASYNC_LAUNCH=0 keeps the inline arm for an A/B run.
         static const bool threaded_launch = [] {
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
-            return value != nullptr && value[0] == '1';
+#if defined(STRATA_GPU_VULKAN)
+            const bool dflt = true;
+#else
+            const bool dflt = false;
+#endif
+            return value != nullptr ? value[0] == '1' : dflt;
         }();
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
@@ -5030,11 +5126,19 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 return false;
             }
         }
-        cudaGraphExec_t run_exec = active_tree_ != nullptr
+        cudaGraphExec_t const win_exec = active_tree_ != nullptr
             ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
             : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
-        launch_o.emplace(run_exec, cs_, device_, threaded_launch,
-                         [this] { (void) release_gpu_waits(5000); });
+        bool launch_threaded = threaded_launch;
+#if defined(STRATA_GPU_VULKAN)
+        // A window kept as one prerecorded command buffer launches with one vkQueueSubmit that never waits for the
+        // GPU, so this thread launches it itself.  A helper thread started each window took 2.5 ms to get a core
+        // while the CPU experts' workers held them all (RX 7900 XTX, 2026-12-06), and the GPU idled meanwhile.
+        // STRATA_VK_INLINE_LAUNCH=0 keeps the helper thread for every window.
+        static const bool inline_launch = [] { const char* e = std::getenv("STRATA_VK_INLINE_LAUNCH"); return !(e && e[0] == '0'); }();
+        if (launch_threaded && inline_launch && strata::gpu::graph_launch_queues_only(win_exec, cs_)) launch_threaded = false;
+#endif
+        launch_o.emplace(win_exec, cs_, device_, launch_threaded, [this] { (void) release_gpu_waits(5000); });
         const cudaError_t le = launch_o->status();
         if (probe_this) {
             probe_done.store(true, std::memory_order_release);
@@ -5391,6 +5495,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
+    if (!batch_rec_) win_trace().flush(T, pos0);
     note_nonfinite(T, nullptr);
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
@@ -5551,6 +5656,15 @@ void Verifier::raise_flag(uint32_t* flag, uint32_t value) { strata::core::flag_r
 // rises and the graph waits for "flag B >= layer + 1", so raising it on the spot for a layer with nothing to copy
 // releases an earlier layer (or the other token group of a split window) whose uploads are still in flight.
 void Verifier::raise_flag_b_ordered(uint32_t want) {
+#if defined(STRATA_GPU_VULKAN)
+    // the copy queue writes flag B itself after the uploads queued before it: a host function would wake a worker
+    // thread from this planning thread every layer, and with the CPU pool's threads on every core that wake cost
+    // about 40 us (2.4 ms a round against HIP's 0.13).  The copy stream is drained before the next window resets the
+    // flag, and within a window every raise after the first upload goes through the stream in layer order, so the
+    // plain write is flag_raise_max's result.
+    if (copy_used_ && strata::gpu::vulkan::stream_write_word(reinterpret_cast<strata::gpu::Stream>(copy_), h_flagB_, want))
+        return;
+#endif
     FlagSet& fs = flag_sets_[(want - 1) % (sizeof flag_sets_ / sizeof flag_sets_[0])];
     const cudaError_t e = strata::core::raise_flag_b_ordered(copy_used_, copy_, &fs, h_flagB_, want);
     if (e != cudaSuccess) {
@@ -5592,6 +5706,9 @@ void Verifier::fetch_dma(void* ctx, const uint8_t* const* src, int n, size_t byt
 
 void Verifier::publish_plan(void* ctx) {
     Verifier* v = (Verifier*) ctx;
+#if defined(STRATA_GPU_VULKAN)
+    v->fixup_plan_ptrs();
+#endif
     strata_store_fence();
     *(volatile uint32_t*) v->h_flagA_ = v->cur_layer_ + 1;
 }
@@ -5609,6 +5726,37 @@ void Verifier::ensure_head_logits(int T) {
     }
     head_bitplane_used_ = false;
 }
+
+#if defined(STRATA_GPU_VULKAN)
+// The grouped shaders deref the plan slot's ptr/ptr2/dst2 entries through GL_EXT_buffer_reference: they must
+// hold VkDeviceAddresses.  The engine writes its own device pointers there (the port's allocation tokens), so
+// the entries are translated here, in the mapped host slot, as the router finishes each group - before flag A
+// rises, so the graph's copy_i32_from_mapped node carries addresses to the device plan every window.  The
+// slot is reused between windows: translation is idempotent (a live address stays), zeros stay zero (the
+// shaders' loop bound is the live n_groups, and they skip zero blobs), and an entry that matches no device
+// allocation - a pinned arena alias, say - is zeroed with one warning rather than left to fault the GPU.
+void Verifier::fixup_plan_ptrs() {
+    const int64_t cap = sink_.cap;
+    unsigned long long* fields[3] = { sink_.ptr, sink_.ptr2, sink_.dst2 };
+    const int64_t lens[3] = { cap, cap, sink_.staging_cap };
+    static long long vk_fixup_bad = 0;
+    for (int fi = 0; fi < 3; ++fi)
+        for (int64_t q = 0; q < lens[fi]; ++q) {
+            const unsigned long long v = fields[fi][q];
+            if (v == 0 || strata::gpu::vulkan::address_is_live(v)) continue;
+            uint64_t addr = 0;
+            if (strata::gpu::vulkan::device_address((const void*) (uintptr_t) v, &addr)) {
+                if (addr % 4 != 0) continue;   // buffer_reference_align: leave it, the dispatch will say so
+                fields[fi][q] = addr;
+                continue;
+            }
+            if (++vk_fixup_bad == 1)
+                std::fprintf(stderr, "strata vulkan: a plan pointer 0x%llx is no device allocation (zeroed)\n",
+                             (unsigned long long) v);
+            fields[fi][q] = 0;
+        }
+}
+#endif
 
 bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
                                std::string& err) {
@@ -6553,7 +6701,7 @@ bool Verifier::evict_window_graph(int keep_t, bool& evicted, std::string& err) {
 // will depend on); a tail note keeps a priority stream's current tail and the priority its nodes should run at
 // (1 = the device's highest, -1 = its lowest).  No-ops with the switch off, outside a capture, and on HIP / Metal.
 void Verifier::note_prio_fork(cudaStream_t from) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     if (!graph_prio_on()) return;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
@@ -6569,7 +6717,7 @@ void Verifier::note_prio_fork(cudaStream_t from) {
 }
 
 void Verifier::note_prio_tail(cudaStream_t on, int prio) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     if (!graph_prio_on()) return;
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     const cudaGraphNode_t* deps = nullptr;
@@ -6588,7 +6736,7 @@ void Verifier::note_prio_tail(cudaStream_t on, int prio) {
 // capture copied none from the streams (design 1's R1: some drivers read back 0 everywhere), each priority stream's
 // nodes are found by walking its noted tails back to the noted forks and the attribute is set per node.
 void Verifier::apply_node_priorities(cudaGraph_t graph, int T) {
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     int lo = 0, hi = 0;
     if (cudaDeviceGetStreamPriorityRange(&lo, &hi) != cudaSuccess) { (void) cudaGetLastError(); return; }
     auto histogram = [&](std::map<int, int>& h) {

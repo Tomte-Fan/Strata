@@ -92,6 +92,37 @@ bool hc_q8_env() {
         if (g12) std::fprintf(stderr, "strata: gfx12 (RDNA4): the hyper-connection projections are read as Q8_0 (quantized at load, "
                                       "decode faster, answers differ slightly); STRATA_HC_Q8=0 keeps the bf16 read\n");
         return g12;
+#elif defined(STRATA_GPU_VULKAN)
+        // The Vulkan engine on a discrete RDNA3 card (gfx1100 / gfx1101 / gfx1102): HIP's gfx11 default above, read by
+        // engine/vulkan's gr_q8.comp (fused_gr.cu launch_q8's gfx11 form).  7900 XTX, Qwen3.8-Flash-Next IQ3_S, a 6-token
+        // verify window: the hyper-connection down 1.04 -> 0.77 ms (GDN layers).  STRATA_HC_Q8=0 or
+        // STRATA_GFX11_DEFAULTS=0 keeps the bf16 read; other cards keep it too (HIP turns it on for gfx11 and up only).
+        if (!strata::core::gfx11_wmma_defaults_disabled(strata::qwen_defaults_026())) {
+            int dev11 = 0;
+            cudaDeviceProp p11;
+            const bool g11 = cudaGetDevice(&dev11) == cudaSuccess && cudaGetDeviceProperties(&p11, dev11) == cudaSuccess &&
+                             !p11.integrated && strata::kernels::gfx_arch_is_discrete_rdna3(p11.gcnArchName);
+            (void) cudaGetLastError();
+            if (g11) {
+                std::fprintf(stderr, "strata: gfx11 (RDNA3): 8-bit hyper-connection weights are on (quantized at load, "
+                                     "decode faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX11_DEFAULTS=0 keeps the bf16 read\n");
+                return true;
+            }
+        }
+        {   // gfx12 (RDNA4): HIP's gfx12 default above.  RX 9070 XT, IQ3_S, 0.15 PCIe share: 34.10 -> 35.64 tok/s (2026-12-07).
+            const char* d12 = std::getenv("STRATA_GFX12_DEFAULTS");
+            int dev12 = 0;
+            cudaDeviceProp p12;
+            const bool g12 = !(d12 != nullptr && d12[0] == '0') && cudaGetDevice(&dev12) == cudaSuccess &&
+                             cudaGetDeviceProperties(&p12, dev12) == cudaSuccess && strata::kernels::gfx_arch_is_gfx12(p12.gcnArchName);
+            (void) cudaGetLastError();
+            if (g12) {
+                std::fprintf(stderr, "strata: gfx12 (RDNA4): 8-bit hyper-connection weights are on (quantized at load, decode "
+                                     "faster, answers can differ slightly); STRATA_HC_Q8=0 or STRATA_GFX12_DEFAULTS=0 keeps the bf16 read\n");
+                return true;
+            }
+        }
+        return false;
 #else
         return false;
 #endif

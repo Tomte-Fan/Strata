@@ -25,6 +25,9 @@
 #include "strata/kernels/cpu/pool.hpp"
 
 #include <cuda_runtime.h>
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/gpu/vulkan.hpp"   // host_backed_prefix: the part of the arena the copy engine reads directly
+#endif
 #ifndef _WIN32
 #include <signal.h>
 #include <unistd.h>
@@ -6973,6 +6976,19 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     arena_ = a;
     base_ = a->data();
     pinned_bytes_ = a->registered_bytes;
+#if defined(STRATA_GPU_VULKAN)
+    {   // Vulkan: only the part of the registration backed by driver memory is copied by the GPU; the rest (past the GTT
+        // budget, engine/vulkan runtime.cpp back_with_gtt) would be staged by the CPU, 42 ms a round on a 64 GB RX 9070 XT
+        // computer.  A partial pin of that prefix sends the misses past it to the CPU instead, as a partial
+        // registration does on CUDA.
+        uint64_t backed = 0;
+        if (pinned_bytes_ > 0 && strata::gpu::vulkan::host_backed_prefix(base_, &backed) && backed < pinned_bytes_) {
+            std::fprintf(stderr, "strata generate: %.2f of the %.2f GiB expert arena is copied by the GPU (the rest of its "
+                                 "misses are computed by the CPU)\n", backed / 1073741824.0, pinned_bytes_ / 1073741824.0);
+            pinned_bytes_ = backed;
+        }
+    }
+#endif
     // plan v0.3 P6: device aliases of the mapped registration, for the PCIe share of the misses
     dev_slice_.clear();
     slice_bytes_ = a->slice_bytes;

@@ -652,7 +652,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
 #if !defined(STRATA_USE_HIP)
     int prio_hi = 0;
 #endif
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)   // (HIP, Metal: the default priority)
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)   // (HIP, Metal, Vulkan: the default priority)
     static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
     int prio_lo = 0;
 #ifdef STRATA_Q4_OPT
@@ -1165,8 +1165,8 @@ MtpProf g_mp;
 // STRATA_VERIFY_NODES=1 also lists the draft graphs' nodes (kernel names on HIP; counts on CUDA)
 void mtp_list_nodes(cudaGraph_t graph, const char* what) {
     if (std::getenv("STRATA_VERIFY_NODES") == nullptr || graph == nullptr) return;
-#if defined(STRATA_GPU_METAL)
-    (void) what;    // Metal has no graph nodes to list
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
+    (void) what;    // Metal has no graph nodes to list (the Vulkan graph shim records its own records, not nodes)
 #else
 #if defined(STRATA_USE_HIP)
     using NodeT = hipGraphNode_t;
