@@ -268,3 +268,23 @@ class DeepSeekFolder(UpdaterCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class VulkanEngineFit(unittest.TestCase):
+    """A Vulkan engine (engine/vulkan) runs on the AMD cards a HIP engine does (engine_component.MAKE_OF): Settings > Engine and
+    `strata components engines` list it as fitting an AMD computer, and as made for another kind of card on an NVIDIA-only one."""
+
+    def item(self, backend):
+        from types import SimpleNamespace
+        return SimpleNamespace(platform="linux-x86_64", backend=backend, min_runtime=None, cuda_archs=[], hip_archs=[], min_driver={})
+
+    def unfit(self, backend, wanted, other=frozenset()):
+        with mock.patch.object(lib, "backend_supported", lambda b, t: (True, "")), mock.patch.object(ec, "verify", lambda *a, **k: None):
+            return lib._unfit(self.item(backend), wanted=wanted, target="linux-x86_64", runtime=None, cuda_here=[], driver_here=None,
+                              hip_here=[], other_makes=other)
+
+    def test_a_vulkan_engine_fits_an_amd_computer_and_not_an_nvidia_one(self):
+        self.assertIsNone(self.unfit("vulkan", "hip"))
+        self.assertIsNone(self.unfit("hip", "hip"))
+        self.assertEqual(self.unfit("vulkan", "cuda")[1], "gpu_make")
+        self.assertIsNone(self.unfit("vulkan", "cuda", frozenset({"hip"})), "a PC with an NVIDIA and an AMD card")
