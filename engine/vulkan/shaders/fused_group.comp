@@ -1,0 +1,70 @@
+// fused_group.comp - the prompt's routing grouped by expert on the GPU, for the fused expert path (fused_native.cpp;
+// CUDA's fused::group / group_bounds in moe_fused.cu do the same work), so the host never waits for the router.
+//
+// The grouping table `scr` (ints; ne experts): [0, ne] the row offsets of the experts (sorted by expert), [ne + 1,
+// 2 ne + 1] their offsets in the list of 128-row tiles, [2 ne + 2, 3 ne + 2] the scatter's cursors, then one expert
+// per tile (iq_mmq_h11.comp's modes 2 and 3 read it).  The order of the rows within an expert is the atomics' and not
+// fixed; no output depends on it (each row's products are its own).
+//   mode 0: zero the cursors (one workgroup)
+//   mode 1: count the rows of each expert into the cursors from ids[n]
+//   mode 2: offsets, tile offsets and the tile list from the counts (one workgroup); the cursors become the offsets
+//   mode 3: slot[i] = the row of pair i, src[row] = its token i / k
+//   mode 4: the counts from the bounds of a gathered group (ids = bounds[ne + 1], one workgroup)
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int n;    // routed rows (tokens * k)
+    int k;
+    int ne;   // experts (at most 1024)
+} pc;
+
+layout(std430, binding = 1) readonly buffer IDS { int ids[]; };
+layout(std430, binding = 2) buffer SCR { int scr[]; };
+layout(std430, binding = 3) writeonly buffer SLOT { int slot[]; };
+layout(std430, binding = 4) writeonly buffer SRC { int srcv[]; };
+
+shared int cnt[1024], off[1025], toff[1025];
+
+void main() {
+    const int ne = pc.ne, cur = 2 * ne + 2, tl = 3 * ne + 3;
+    const int tid = int(gl_LocalInvocationIndex);
+    const int gid = int(gl_GlobalInvocationID.x), stride = int(gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    if (pc.mode == 0) {
+        for (int e = tid; e < ne; e += 256) scr[cur + e] = 0;
+    } else if (pc.mode == 1) {
+        for (int i = gid; i < pc.n; i += stride) atomicAdd(scr[cur + ids[i]], 1);
+    } else if (pc.mode == 4) {
+        for (int e = tid; e < ne; e += 256) scr[cur + e] = ids[e + 1] - ids[e];
+    } else if (pc.mode == 2) {
+        for (int e = tid; e < ne; e += 256) cnt[e] = scr[cur + e];
+        barrier();
+        if (tid == 0) {   // ne <= 1024 adds in shared memory
+            int o = 0, t = 0;
+            for (int e = 0; e < ne; ++e) {
+                off[e] = o;
+                toff[e] = t;
+                o += cnt[e];
+                t += (cnt[e] + 127) / 128;
+            }
+            off[ne] = o;
+            toff[ne] = t;
+        }
+        barrier();
+        for (int e = tid; e <= ne; e += 256) {
+            scr[e] = off[e];
+            scr[ne + 1 + e] = toff[e];
+            if (e < ne) scr[cur + e] = off[e];
+        }
+        for (int e = tid; e < ne; e += 256)
+            for (int t = toff[e]; t < toff[e + 1]; ++t) scr[tl + t] = e;
+    } else {
+        for (int i = gid; i < pc.n; i += stride) {
+            const int row = atomicAdd(scr[cur + ids[i]], 1);
+            slot[i] = row;
+            srcv[row] = i / pc.k;
+        }
+    }
+}

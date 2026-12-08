@@ -1,0 +1,188 @@
+// qsa_prompt_attn.comp - the prompt's QSA attention in one pass (kernels::qsa_prompt_attn_batch on Vulkan).
+//
+// The prompt used to run the decode attention (qsa_decode_attn.comp) over batches of 32 queries: per batch a chunk pass
+// over capacity / 64 workgroups per query and KV head (most of them past a short query's width), its partial sums
+// through global scratch, and a merge pass - 250 dispatches a layer at 4K tokens.  Here one workgroup takes one
+// (query, KV head) and walks the query's own selected cells in chunks of 64 with an online softmax (flash form): no
+// scratch, no merge pass, no workgroup past the width, one dispatch a layer.
+//
+//   grid (n_q, n_head_kv), 256 invocations.  Per chunk: thread t scores cell t % 64 for heads 3 (t / 64) .. +2 (the
+//   pack's 12 query heads a KV head) over all 256 dimensions; each head's running max m and sum l take the chunk
+//   (m' = max(m, chunk max), the old sum and values scaled by exp(m - m')); thread t then owns dimension t of the 12
+//   heads' value sums.  The output is acc / l (0 for a query with no cell), as the merge pass writes it.
+//
+// fp16 K/V (kv_mode 0) or int8 codes with an fp16 scale per 64 values (1): the pools, the page table and the selection
+// are read exactly as qsa_decode_attn.comp reads them.  Not the decode kernels' bits (one online softmax instead of
+// per-chunk maxima merged with a log-sum-exp): vk-qsa bounds it against them and against a float64 attention.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HD 256
+#define CHUNK 64
+#define G 12
+
+layout(push_constant) uniform Pc {
+    int n_head_kv;
+    int page_size;
+    int cap;
+    int kv_mode;     // 0 fp16, 1 int8 + scales
+    int n_head;
+    float scale;     // 1 / sqrt(HD)
+    int pad0, pad1;
+    uint64_t q;      // [n_q, n_head, HD]
+    uint64_t kp;     // k_pool (fp16) or k_q (int8)
+    uint64_t vp;     // v_pool or v_q
+    uint64_t ks;     // int8: k_scale [row][HD / 64]
+    uint64_t vs;     // int8: v_scale
+    uint64_t table;  // page table
+    uint64_t ids;    // [n_q, cap]
+    uint64_t step;   // [n_q, 4]: word 3 = the query's width
+    uint64_t attn;   // [n_q, n_head, HD]
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64V { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U128V { uvec4 v[]; };
+
+float f16at(uint64_t a, uint idx) {
+    const uint w = U32(a).u[idx >> 1u];
+    return unpackHalf2x16((idx & 1u) != 0u ? (w >> 16u) : (w & 0xFFFFu)).x;
+}
+
+shared float sq[G * HD];        // the KV head's 12 query rows
+shared float sp[G * CHUNK];     // a chunk's scores, then its weights, [h][cell]
+shared int srow[CHUNK];         // the pool row of each cell of the chunk, -1 when not resident
+shared float sm[G], sl[G], sa[G];   // per head: running max, running sum, this chunk's rescale of the old sums
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID, nwarp = gl_NumSubgroups;
+    const uint qi = gl_WorkGroupID.x, kvh = gl_WorkGroupID.y;
+    const uint64_t q_at = pc.q + uint64_t(qi) * uint64_t(pc.n_head) * uint64_t(HD) * 4u;
+    const uint64_t ids_at = pc.ids + uint64_t(qi) * uint64_t(pc.cap) * 4u;
+    const int width = min(I32(pc.step + uint64_t(qi) * 16u).i[3], pc.cap);
+
+    for (uint i = tid; i < uint(G * HD); i += 256u) sq[i] = F32(q_at).f[kvh * uint(G * HD) + i];
+    if (tid < uint(G)) {
+        sm[tid] = -3.402823466e38f;
+        sl[tid] = 0.0f;
+    }
+    float acc[G];
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+
+    for (int c0 = 0; c0 < width; c0 += CHUNK) {
+        const int n_here = min(CHUNK, width - c0);
+        if (tid < uint(CHUNK)) {
+            int r = -1;
+            if (int(tid) < n_here) {
+                const int cell = I32(ids_at).i[uint(c0) + tid];
+                if (cell >= 0) {
+                    const int page = I32(pc.table).i[uint(cell / pc.page_size)];
+                    if (page >= 0) r = (page * pc.n_head_kv + int(kvh)) * pc.page_size + cell % pc.page_size;
+                }
+            }
+            srow[tid] = r;
+        }
+        barrier();
+
+        {   // scores: cell c, heads h0 .. h0 + 2, all 256 dimensions
+            const uint c = tid % uint(CHUNK), h0 = (tid / uint(CHUNK)) * 3u;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
+            const int row = srow[c];
+            if (row >= 0) {
+                const uint r = uint(row);
+                if (pc.kv_mode == 0) {
+                    for (uint l = 0u; l < uint(HD / 8); ++l) {
+                        const uvec4 w = U128V(pc.kp).v[(r * uint(HD) + l * 8u) >> 3u];
+                        const vec2 k01 = unpackHalf2x16(w.x), k23 = unpackHalf2x16(w.y), k45 = unpackHalf2x16(w.z), k67 = unpackHalf2x16(w.w);
+                        const uint b = l * 8u;
+                        s0 += k01.x * sq[h0 * HD + b] + k01.y * sq[h0 * HD + b + 1u] + k23.x * sq[h0 * HD + b + 2u] + k23.y * sq[h0 * HD + b + 3u] +
+                              k45.x * sq[h0 * HD + b + 4u] + k45.y * sq[h0 * HD + b + 5u] + k67.x * sq[h0 * HD + b + 6u] + k67.y * sq[h0 * HD + b + 7u];
+                        s1 += k01.x * sq[(h0 + 1u) * HD + b] + k01.y * sq[(h0 + 1u) * HD + b + 1u] + k23.x * sq[(h0 + 1u) * HD + b + 2u] +
+                              k23.y * sq[(h0 + 1u) * HD + b + 3u] + k45.x * sq[(h0 + 1u) * HD + b + 4u] + k45.y * sq[(h0 + 1u) * HD + b + 5u] +
+                              k67.x * sq[(h0 + 1u) * HD + b + 6u] + k67.y * sq[(h0 + 1u) * HD + b + 7u];
+                        s2 += k01.x * sq[(h0 + 2u) * HD + b] + k01.y * sq[(h0 + 2u) * HD + b + 1u] + k23.x * sq[(h0 + 2u) * HD + b + 2u] +
+                              k23.y * sq[(h0 + 2u) * HD + b + 3u] + k45.x * sq[(h0 + 2u) * HD + b + 4u] + k45.y * sq[(h0 + 2u) * HD + b + 5u] +
+                              k67.x * sq[(h0 + 2u) * HD + b + 6u] + k67.y * sq[(h0 + 2u) * HD + b + 7u];
+                    }
+                } else {
+                    for (uint g = 0u; g < uint(HD / 64); ++g) {
+                        const float sc = f16at(pc.ks, r * uint(HD / 64) + g);
+                        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f;
+                        for (uint ll = 0u; ll < 8u; ++ll) {
+                            const uint b = g * 64u + ll * 8u;
+                            const uvec2 w = U64V(pc.kp).v[(r * uint(HD) + b) >> 3u];
+                            for (uint j = 0u; j < 4u; ++j) {
+                                const float ka = float(int(w.x << (24u - 8u * j)) >> 24), kb = float(int(w.y << (24u - 8u * j)) >> 24);
+                                t0 += ka * sq[h0 * HD + b + j] + kb * sq[h0 * HD + b + 4u + j];
+                                t1 += ka * sq[(h0 + 1u) * HD + b + j] + kb * sq[(h0 + 1u) * HD + b + 4u + j];
+                                t2 += ka * sq[(h0 + 2u) * HD + b + j] + kb * sq[(h0 + 2u) * HD + b + 4u + j];
+                            }
+                        }
+                        s0 += t0 * sc;
+                        s1 += t1 * sc;
+                        s2 += t2 * sc;
+                    }
+                }
+            }
+            const bool live = row >= 0;
+            sp[h0 * CHUNK + c] = live ? s0 * pc.scale : -3.402823466e38f;
+            sp[(h0 + 1u) * CHUNK + c] = live ? s1 * pc.scale : -3.402823466e38f;
+            sp[(h0 + 2u) * CHUNK + c] = live ? s2 * pc.scale : -3.402823466e38f;
+        }
+        barrier();
+
+        // the online softmax: subgroup w takes heads w, w + nwarp, ...; lanes walk the chunk's cells
+        for (uint h = warp; h < uint(G); h += nwarp) {
+            float mc = -3.402823466e38f;
+            for (uint c = lane; c < uint(CHUNK); c += gl_SubgroupSize) mc = max(mc, sp[h * CHUNK + c]);
+            mc = subgroupMax(mc);
+            const float mo = sm[h], mn = max(mo, mc);
+            float ls = 0.0f;
+            for (uint c = lane; c < uint(CHUNK); c += gl_SubgroupSize) {
+                const float s = sp[h * CHUNK + c];
+                const float p = (int(c) < n_here && srow[c] >= 0) ? exp(s - mn) : 0.0f;
+                sp[h * CHUNK + c] = p;
+                ls += p;
+            }
+            ls = subgroupAdd(ls);
+            if (lane == 0u) {
+                const float a = mo == -3.402823466e38f ? 0.0f : exp(mo - mn);
+                sa[h] = a;
+                sl[h] = sl[h] * a + ls;
+                sm[h] = mn;
+            }
+        }
+        barrier();
+
+        {   // values: thread t owns dimension t of the 12 heads
+            for (int h = 0; h < G; ++h) acc[h] *= sa[h];
+            for (int c = 0; c < n_here; ++c) {
+                const int row = srow[c];
+                if (row < 0) continue;
+                const uint r = uint(row);
+                float v;
+                if (pc.kv_mode == 0) v = f16at(pc.vp, r * uint(HD) + tid);
+                else {
+                    const uint w = U32(pc.vp).u[(r * uint(HD) + tid) >> 2u];
+                    v = float(int(w << (24u - 8u * (tid & 3u))) >> 24) * f16at(pc.vs, r * uint(HD / 64) + tid / 64u);
+                }
+                for (int h = 0; h < G; ++h) acc[h] = fma(sp[uint(h) * CHUNK + uint(c)], v, acc[h]);
+            }
+        }
+        barrier();   // sp and srow are rewritten by the next chunk
+    }
+
+    const uint64_t o_at = uint64_t(qi) * uint64_t(pc.n_head) * uint64_t(HD) + uint64_t(kvh) * uint64_t(G * HD);
+    for (int h = 0; h < G; ++h) {
+        const float l = sl[h];
+        F32(pc.attn).f[uint(o_at) + uint(h) * uint(HD) + tid] = l > 0.0f ? acc[h] / l : 0.0f;
+    }
+}

@@ -1,0 +1,167 @@
+// iq_mmq.comp - the prompt's expert products as int8 tiles (the Vulkan counterpart of HIP's OWN-I8 kernels).
+//
+// native_expert_grouped (iq_gu.comp / iq_down.comp) computes each (weight row, entry) dot on its own: a warp a row,
+// the activations read from global memory for every entry, the weight part decoded once per four entries.  That is
+// the decode shape (a few entries an expert) and it costs ~4.6 us an entry on an RX 6900 XT, so a prompt's groups
+// (tens of entries an expert) ran at ~1 TMAC/s.  Here one workgroup takes a 64-row x 32-entry tile of ONE expert:
+// every k step of 256 values, the 32 entries' q8_1 blocks and the 64 rows' weight blocks (decoded once, to int8
+// and one float scale per 32 values) go to shared memory, and each thread sums a 2-row x 4-entry block with dp4a.
+//
+//   mode 0 (gate/up): rows 0 .. 2*n_ff - 1 of the blob (gate, then up at up_off), activations = the token's q8_1
+//                     row (etok[e]), outputs gate[e * n_ff + r] / up[e * n_ff + r - n_ff] (iq_gu.comp's layout)
+//   mode 1 (down):    rows 0 .. n_embd - 1 at up_off (the down offset), activations = H's q8_1 row of the entry,
+//                     output out[edst[e] * n_embd + r] (iq_down.comp's layout)
+//
+// grid: x = row tiles, y = entry tiles inside an expert, z = the launch's groups (experts).  Each output is
+// sum over 32-value blocks, ascending, of (weight scale * activation scale) * float(integer dot): not the grouped
+// kernels' order or bits (an int8 tile kernel's, as on HIP); tests/vk_mmq_test.cpp bounds it against them.
+//
+// Formats: IQ3_XXS (18), IQ4_NL (20), IQ3_S (21), IQ2_S (22), IQ4_XS (23), Q2_0 (42), and the Unsloth UD packs'
+// Q4_K (12), Q5_K (13), Q8_0 (8), Q5_1 (7) - the host takes the grouped kernels for any other.  A format with a min
+// (Q4_K / Q5_K: w = d sc q - dmin m; Q5_1: w = d q + m) adds its per-block term times d_x * (sum of the codes).  A 32-value block carries two scales, one per 16 values (IQ2_S's; the others repeat one),
+// and the integer tails of the dots (IQ3_XXS's (ls * sumi + sumi / 2) / 2, IQ2_S's / 4) are exact float scales
+// here: d * (2 ls + 1) / 4 and d * (2 ls + 1) / 8.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef STRATA_DOT4_HW
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int fmt;        // weight format
+    int nsb;        // 32-value blocks a row (K / 32)
+    int rows;       // weight rows of the product (2 * n_ff, or n_embd)
+    int n_ff;       // mode 0: gate rows 0..n_ff-1, up rows n_ff..; unused in mode 1
+    uint row_bytes; // bytes a weight row
+    uint up_off;    // mode 0: byte offset of the up rows; mode 1: of the down rows
+    int mode;       // 0 gate/up, 1 down
+    int xbir;       // activation bytes a row (K / 32 * 36)
+    int n_embd;     // mode 1: the output row stride
+    int pad0;
+    uint64_t x_addr;
+    uint64_t o1_addr;   // mode 0: gate; mode 1: out
+    uint64_t o2_addr;   // mode 0: up
+} pc;
+
+layout(std430, binding = 1) readonly buffer GBLOB { uint64_t gblob[]; };
+layout(std430, binding = 2) readonly buffer GSTART { int gstart[]; };
+layout(std430, binding = 3) readonly buffer EMAP { int emap[]; };   // mode 0: entry -> token; mode 1: entry -> output row
+layout(std430, binding = 4) readonly buffer GNG { int gng[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+
+#include "iq_dots_impl.glsl"
+
+const uint BN = 64u, BM = 32u, KB = 8u;   // rows, entries, 32-value blocks a k step
+shared uvec4 ws[BN][KB * 2u + 1u];        // a row's 8 blocks as 16 uvec4 (+1: bank spread)
+shared vec2 wd[BN][KB];   // the block's two scales: values 0..15, 16..31
+shared float wm[BN][KB];  // the block's additive term (a min: Q4_K / Q5_K -dmin * m, Q5_1 +m; 0 for the others)
+shared uvec4 xs[BM][KB * 2u + 1u];
+shared float xd[BM][KB];
+shared float xsum[BM][KB];   // d * (sum of the block's 32 codes): what the additive term multiplies
+
+#include "iq_mmq_decode.glsl"
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int g = int(gl_WorkGroupID.z);
+    if (g >= gng[0] || gblob[g] == 0ul) return;   // workgroup-uniform
+    const int e0 = gstart[g] + int(gl_WorkGroupID.y * BM), e1 = gstart[g + 1];
+    if (e0 >= e1) return;
+    const int ne = min(int(BM), e1 - e0);
+    const uint n0 = gl_WorkGroupID.x * BN;
+    IQ blob = IQ(gblob[g]);
+    IQ x = IQ(pc.x_addr);
+    const bool down = pc.mode == 1;
+
+    // staging roles: X - entry tid / 8, block tid % 8 (one each); W - (row, block) tid and tid + 256
+    const uint xi = tid >> 3u, xb = tid & 7u;
+    const bool x_live = int(xi) < ne;
+    const uint xrow = x_live ? uint(down ? (e0 + int(xi)) : emap[e0 + int(xi)]) * uint(pc.xbir) : 0u;
+    // compute roles: rows 2*ty, 2*ty + 1; entries 4*tx .. 4*tx + 3
+    const uint ty = tid >> 3u, tx = tid & 7u;
+
+    float acc0[4] = float[4](0.0, 0.0, 0.0, 0.0), acc1[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    for (uint sb0 = 0u; sb0 < uint(pc.nsb); sb0 += KB) {
+        {   // X: block sb0 + xb of entry xi
+            const uint sb = sb0 + xb;
+            uvec4 a = uvec4(0u), b = uvec4(0u);
+            float d = 0.0;
+            int qsum = 0;
+            if (x_live && sb < uint(pc.nsb)) {
+                const uint yb = xrow + sb * 36u;
+                d = unpack_f16(iq_rd(x, yb) & 0xFFFFu);
+                a = uvec4(iq_rd(x, yb + 4u), iq_rd(x, yb + 8u), iq_rd(x, yb + 12u), iq_rd(x, yb + 16u));
+                b = uvec4(iq_rd(x, yb + 20u), iq_rd(x, yb + 24u), iq_rd(x, yb + 28u), iq_rd(x, yb + 32u));
+                for (uint i = 0u; i < 4u; ++i) qsum = dp4a(0x01010101, int(b[i]), dp4a(0x01010101, int(a[i]), qsum));
+            }
+            xs[xi][2u * xb] = a;
+            xs[xi][2u * xb + 1u] = b;
+            xd[xi][xb] = d;
+            xsum[xi][xb] = d * float(qsum);
+        }
+        for (uint t = tid; t < BN * KB; t += 256u) {   // W: block sb0 + (t % 8) of row n0 + t / 8, decoded
+            const uint wr = t >> 3u, wbk = t & 7u, sb = sb0 + wbk, r = n0 + wr;
+            int v[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
+            vec2 sc = vec2(0.0);
+            float mn = 0.0;
+            if (int(r) < pc.rows && sb < uint(pc.nsb)) {
+                uint off;
+                if (down) off = pc.up_off + r * pc.row_bytes;
+                else off = int(r) < pc.n_ff ? r * pc.row_bytes : pc.up_off + (r - uint(pc.n_ff)) * pc.row_bytes;
+                decode_block(blob, off, sb, v, sc, mn);
+            }
+            ws[wr][2u * wbk] = uvec4(v[0], v[1], v[2], v[3]);
+            ws[wr][2u * wbk + 1u] = uvec4(v[4], v[5], v[6], v[7]);
+            wd[wr][wbk] = sc;
+            wm[wr][wbk] = mn;
+        }
+        barrier();
+        for (uint b = 0u; b < KB; ++b) {
+            const uvec4 w0a = ws[2u * ty][2u * b], w0b = ws[2u * ty][2u * b + 1u];
+            const uvec4 w1a = ws[2u * ty + 1u][2u * b], w1b = ws[2u * ty + 1u][2u * b + 1u];
+            const vec2 d0 = wd[2u * ty][b], d1 = wd[2u * ty + 1u][b];
+            const float m0 = wm[2u * ty][b], m1 = wm[2u * ty + 1u][b];
+            for (uint c = 0u; c < 4u; ++c) {
+                const uint e = 4u * tx + c;
+                const uvec4 xa = xs[e][2u * b], xb2 = xs[e][2u * b + 1u];
+                int s0a = 0, s1a = 0, s0b = 0, s1b = 0;   // values 0..15 / 16..31
+                for (uint i = 0u; i < 4u; ++i) {
+                    s0a = dp4a(int(w0a[i]), int(xa[i]), s0a);
+                    s1a = dp4a(int(w1a[i]), int(xa[i]), s1a);
+                }
+                for (uint i = 0u; i < 4u; ++i) {
+                    s0b = dp4a(int(w0b[i]), int(xb2[i]), s0b);
+                    s1b = dp4a(int(w1b[i]), int(xb2[i]), s1b);
+                }
+                const float dy = xd[e][b];
+                acc0[c] += (d0.x * dy) * float(s0a) + (d0.y * dy) * float(s0b) + m0 * xsum[e][b];
+                acc1[c] += (d1.x * dy) * float(s1a) + (d1.y * dy) * float(s1b) + m1 * xsum[e][b];
+            }
+        }
+        barrier();
+    }
+
+    for (uint c = 0u; c < 4u; ++c) {
+        const int e = e0 + int(4u * tx + c);
+        if (e >= e1) break;
+        for (uint j = 0u; j < 2u; ++j) {
+            const uint r = n0 + 2u * ty + j;
+            if (int(r) >= pc.rows) continue;
+            const float v = j == 0u ? acc0[c] : acc1[c];
+            if (down) {
+                FOUT o = FOUT(pc.o1_addr);
+                o.f[uint(emap[e]) * uint(pc.n_embd) + r] = v;
+            } else if (int(r) < pc.n_ff) {
+                FOUT o = FOUT(pc.o1_addr);
+                o.f[uint(e) * uint(pc.n_ff) + r] = v;
+            } else {
+                FOUT o = FOUT(pc.o2_addr);
+                o.f[uint(e) * uint(pc.n_ff) + r - uint(pc.n_ff)] = v;
+            }
+        }
+    }
+}
