@@ -1,0 +1,54 @@
+// elementwise.comp - the scalar passes of kernels/elementwise.cu and verify_kernels.cu:
+// scale_inplace, add_inplace and add_streams_broadcast.
+//
+// Three modes, one module, because all three are the same flat loop over independent f32 words:
+//   mode 0  A[i] *= s                                    (scale_inplace)
+//   mode 1  A[i] += B[i]                                 (add_inplace)
+//   mode 2  R[t*N*hc + i] = H[t*N*hc + i] + E[t*N + i%N] (add_streams_broadcast, i over N*hc, t over tokens)
+//
+// Arithmetic order is the CUDA kernel's, unchanged: one multiply, or one add of the exact same operands.  The
+// broadcast's `i % n` is the residual of a flat index inside one token's row, as verify_kernels.cu writes it.
+//
+// silu_inplace is NOT here: elementwise.cu computes it in float64 (its comment records why - ref/gdn.py's numpy
+// oracle) and needs the fp64 extension, so it is its own module and its own capability question.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;     // 0 scale, 1 add, 2 add_streams_broadcast
+    int hc;       // broadcast only: streams per element
+    float s;      // scale only
+    int n_tok;    // broadcast only
+    uint64_t n;   // element count (scale/add) or n_embd (broadcast)
+    uint64_t a;   // x / dst / h
+    uint64_t b;   // src / e
+    uint64_t o;   // R (broadcast only)
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+void main() {
+    // 32-bit indexes: a buffer_reference array indexes with an integer no wider than 32 bits (glslc refuses a
+    // 64-bit one), and the dispatcher refuses counts beyond 2^32 - 1 for exactly that reason.
+    const uint i = gl_GlobalInvocationID.x;
+    F32 a = F32(pc.a);
+    if (pc.mode == 2) {
+        const uint t = gl_GlobalInvocationID.y;
+        const uint n = uint(pc.n);
+        const uint row = n * uint(pc.hc);
+        if (t >= uint(pc.n_tok) || i >= row) return;
+        F32 b = F32(pc.b), o = F32(pc.o);
+        o.f[t * row + i] = a.f[t * row + i] + b.f[t * n + (i % n)];
+        return;
+    }
+    if (uint64_t(i) >= pc.n) return;
+    if (pc.mode == 0) {
+        a.f[i] *= pc.s;
+    } else {
+        F32 b = F32(pc.b);
+        a.f[i] += b.f[i];
+    }
+}

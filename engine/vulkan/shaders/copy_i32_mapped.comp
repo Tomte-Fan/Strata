@@ -1,0 +1,40 @@
+// copy_i32_mapped.comp - the i32 handoff copy: three CUDA kernels ported as one module, chosen by push flags:
+//   copy_i32_from_mapped        (elementwise.cu:393) wait=0 unless=0
+//   copy_i32_from_mapped_unless (verify_kernels.cu:1608) wait=0 unless=1
+//   wait_copy_i32_from_mapped   (verify_kernels.cu:1659) wait=1
+// All three read a grid-stride range of `n` i32 words from src into dst.  The wait variant is the token-graph
+// doorbell (143-amdk): thread 0 spins until *flag >= val, the block then copies; the unless variant returns
+// the whole launch when *flag == val (the skip flag is the GPU-computed verify bit).  src is mapped pinned host
+// memory on the engine's side, so its loads are volatile (the CUDA `const volatile int32_t*`); the flag is
+// volatile too - the host writes it after the data, both through the same coherent import.
+//
+// The bindings are bound AT the argument pointers (the runtime folds each pointer's offset into the
+// descriptor), so every buffer here indexes from 0 - the port of `dst[i] = src[i]` is literal.
+#version 450
+
+layout(local_size_x = 128) in;   // the CUDA launches are 128-thread (copy: many blocks, unless/wait: one)
+
+layout(push_constant) uniform P {
+    uint wait;      // non-zero: thread 0 spins on the flag first (wait_copy_i32_from_mapped)
+    uint unless;    // non-zero: skip the whole copy when *flag == val (copy_i32_from_mapped_unless)
+    uint val;       // the flag value
+    uint n;         // words to copy (CUDA takes an int for the two one-block variants; host-side checked)
+} p;
+
+layout(binding = 1) readonly buffer Src { volatile uint v[]; } bsrc;
+layout(binding = 2) writeonly buffer Dst { uint v[]; } bdst;
+layout(binding = 3) readonly buffer Flag { volatile uint v[]; } bflag;   // skip / doorbell, u32
+
+void main() {
+    if (p.wait != 0u) {
+        if (gl_LocalInvocationID.x == 0u) {
+            while (bflag.v[0] < p.val) { }
+            memoryBarrierBuffer();   // the CUDA __threadfence_system() after the spin
+        }
+        barrier();
+    } else if (p.unless != 0u && bflag.v[0] == p.val) {
+        return;
+    }
+    const uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) bdst.v[i] = bsrc.v[i];
+}

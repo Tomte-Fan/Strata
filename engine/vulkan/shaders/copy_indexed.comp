@@ -1,0 +1,41 @@
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require   // int64_t row math and the uint64_t address in the push block
+#extension GL_EXT_buffer_reference : require   // the row offset may pass 2^31; SSBO indices may not be 64-bit
+
+// copy_indexed.comp - the GLSL twin of CUDA copy_indexed_kernel (verify_kernels.cu): with idx := *index,
+// copy src[idx*stride .. +n) into dst[0 .. n) when idx >= 0 and leave dst untouched when idx < 0. The
+// index is read on the device (the row the host picked lives in VRAM), so the host never waits for it.
+// CUDA indexes src with a size_t; here that product can pass 2^31, so src is reached through its
+// VkDeviceAddress (GL_EXT_buffer_reference, the fetch_blobs mechanism) and dst is a plain SSBO.
+// Both sides are device float arrays (the PLE history staging of the verify path); non-vectorised, as in
+// CUDA, because `stride` and `n` need not be multiples of 4. One thread per element, grid-stride like
+// the CUDA kernel (the host caps the grid at 64 groups of 256).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer SrcRef { readonly float s[]; };
+
+layout(std430, binding = 1) buffer Dst { float d[]; } u_dst;
+layout(std430, binding = 2) readonly buffer Idx { readonly int index; } u_idx;
+
+layout(push_constant) uniform Pc {
+    int stride;      // the int32 stride of the CUDA signature
+    uint n;          // elements to copy when index >= 0
+    uint pad0;
+    uint pad1;
+    uint64_t src;    // VkDeviceAddress of src (the host resolves the engine device-pointer token)
+} pc;
+
+void main() {
+    const int base = u_idx.index;
+    if (base < 0) {
+        return;
+    }
+    // 64-bit addressing the way fetch_blobs does it: fold the row offset into the pointer, index 32-bit.
+    const uint64_t row = uint64_t(base) * uint64_t(pc.stride) * 4u;
+    const uint64_t n = uint64_t(pc.n);
+    const uint64_t gsize = uint64_t(gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < n; i += gsize) {
+        u_dst.d[uint(i)] = SrcRef(pc.src + row + i * 4u).s[0];
+    }
+}

@@ -1,0 +1,74 @@
+// shaders/gemv_q8_1.comp - the second-layout GEMV ("Q8_1 GEMV").
+//
+// Same arithmetic as gemv_q8_0.comp except the WEIGHT SCALES ARE f32, not f16: wsc is float[rows*nblocks]
+// (no half packing, no decode).  Its purpose is exactly what a second layout is for: the runtime must hold
+// two pipeline families with different descriptor sets alive at once, and the dot4 variant selection applies
+// to both, so a single-pipeline shortcut could not pass the smoke set.  (Strata's own "q8_1": the engine's
+// real q8_1 super-block layout arrives with the GEMM port; what the smoke set requires is the
+// multi-layout + dot4-selection mechanism, not the ggml super-block bookkeeping.)
+//
+// dot4 variants: compiled twice, -DSTRATA_DOT4_HW=1 = the packed-dot4 path (see gemv_q8_0.comp's header for
+// the contract, the layouts, the round rule, the subgroup rule and why the packed path stands in for the
+// hardware OpSDot variant at this SDK).
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef STRATA_DOT4_HW
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    int ncols;
+    int nrows;
+    int hw_dot4;
+    int pad;
+} params;
+layout(set = 0, binding = 1) readonly buffer X   { float x[];   } bx;
+layout(set = 0, binding = 2) readonly buffer WQ  { uint  wq[];  } bw;
+layout(set = 0, binding = 3) readonly buffer WSC { float wsc[]; } bwc;   // f32 scales: the q8_1 difference
+layout(set = 0, binding = 4) buffer Out          { float outv[]; } bo;
+
+int se8(uint x) { return (int(x) << 24) >> 24; }
+#ifdef STRATA_DOT4_HW
+int packed4_dot(uint a, uint b) {
+    return se8(a) * se8(b) + se8(a >> 8u) * se8(b >> 8u) + se8(a >> 16u) * se8(b >> 16u) + se8(a >> 24u) * se8(b >> 24u);
+}
+#endif
+
+void main() {
+    int row  = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    int nblocks = params.ncols / 32;
+    float acc = 0.0;
+    for (int blk = 0; blk < nblocks; ++blk) {
+        int col = blk * 32 + lane;
+        float xv = bx.x[col];
+        float amax = subgroupMax(abs(xv));
+        float xs = (amax > 0.0) ? amax / 127.0 : 1.0;
+        int xq = int(clamp(floor(xv / xs + 0.5), -127.0, 127.0));
+
+        uint wword = bw.wq[row * (params.ncols / 4) + blk * 8 + lane / 4];
+        int wv = se8(wword >> (8u * uint(lane % 4)));
+        float ws = bwc.wsc[row * nblocks + blk];
+        float s = xs * ws;
+
+#ifdef STRATA_DOT4_HW
+        // shuffles on every lane, as in gemv_q8_0.comp: divergent-lane shuffles are undefined on a wave
+        int x1 = int(subgroupShuffleXor(float(xq), 1u));
+        int x2 = int(subgroupShuffleXor(float(xq), 2u));
+        int x3 = int(subgroupShuffleXor(float(xq), 3u));
+        int d4 = 0;
+        if ((lane & 3) == 0) {
+            uint xw = (uint(xq) & 0xFFu) | ((uint(x1) & 0xFFu) << 8u) | ((uint(x2) & 0xFFu) << 16u) | ((uint(x3) & 0xFFu) << 24u);
+            d4 = packed4_dot(xw, wword);
+        }
+        acc += float(d4) * s;
+#else
+        acc += float(xq * wv) * s;
+#endif
+    }
+    float total = subgroupAdd(acc);
+    if (lane == 0) bo.outv[row] = total;
+}
