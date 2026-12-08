@@ -1,0 +1,135 @@
+// vw_gdn_step.comp - the verify window's GDN recurrence (the native decode chain): kernels/cuda/
+// verify_kernels.cu's gdn_step_norm_multi_kernel (the ALL_OUT = false, Q = false instantiation), which walks the
+// window's tokens with the state in registers and writes the state only when it commits.
+//
+//   for t in [0, n):  S <- g S + k (beta (v - g S^T k))^T      g = exp(gate[t, head])
+//                     o  = (S^T q) / sqrt(128)
+//                     y[t] = rmsnorm(o) * gamma * sigmoid(z[t])     (only when t >= t_out_begin)
+//
+// One 512-thread block per VALUE head, thread (row group of 32, column) - the same shape as the single-token
+// `fused_gdn_step_norm.comp` this module mirrors line for line, so the window's T tokens are bitwise T calls of
+// the per-token kernel (verify_kernels.hpp's own contract for `gdn_step_norm_multi`).  The inputs come from the
+// window's rows of `hbuf` (q at [0, qk), k at [qk, 2qk), v at [2qk, ...), C = 128 (2 h_k + h_v) floats a row).
+//
+// `n_keep == nullptr` (the verify case) reads the state and leaves it alone; with a count, the first *n_keep
+// tokens are run and the state IS written - the commit.  The q8_1 image (STRATA_QFUSE) is not carried: the host
+// refuses a non-null `xq_out`.
+//
+// Pins 32: CUDA's 32-lane xor trees for the state reduction, the o readout and the RMS sum.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int h_k;
+    int h_v;
+    int t_out_begin;
+    int has_keep;
+    float eps;
+    int pad0;
+    int mode;         // 0 = gdn_step_norm_multi (one layer), 1 = gdn_step_commit_layers (grid.z = layer)
+    int pad1;
+    int64_t T;
+    int64_t state_stride;   // mode 1: floats between two layers' state
+    int64_t h_stride;       // mode 1: floats between two layers' h rows
+    int64_t gb_stride;      // mode 1: floats between two layers' gate/beta rows
+    uint64_t state, hbuf, gate, beta, z, gamma, y, nkeep;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+#define S 128
+#define RG 4
+#define RPG 32
+
+shared float sk[S], sq[S];
+shared float red_kv[RG * S], red_o[RG * S];
+shared float wsum[S * RG / 32];
+
+float warp_sum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint col = tid & 127u;
+    const uint rg = tid >> 7u;           // 0..3, the row group
+    const int head = int(gl_WorkGroupID.x);
+    // mode 1 is the commit's state-only body for one of the window's GDN layers: no output at all, and every
+    // buffer at its layer's stride (FLOATS).  `need_out` is false for every token, so z/gamma/y are never read.
+    const uint64_t layer = pc.mode == 1 ? uint64_t(gl_WorkGroupID.z) : uint64_t(0);
+    const uint64_t state_at = pc.state + layer * uint64_t(pc.state_stride) * uint64_t(4);
+    const uint64_t hbuf_at = pc.hbuf + layer * uint64_t(pc.h_stride) * uint64_t(4);
+    const uint64_t gate_at = pc.gate + layer * uint64_t(pc.gb_stride) * uint64_t(4);
+    const uint64_t beta_at = pc.beta + layer * uint64_t(pc.gb_stride) * uint64_t(4);
+    const int qh = head % pc.h_k;
+    const uint rowbase = rg * RPG;
+    const int C = S * (2 * pc.h_k + pc.h_v);
+    const int qk = S * pc.h_k;           // q at [0, qk), k at [qk, 2 qk), v at [2 qk, ...)
+    const int value_dim = S * pc.h_v;
+
+    // the tokens this launch runs: the whole window, or the committed prefix
+    const int64_t n = pc.has_keep != 0 ? int64_t(I32(pc.nkeep).i[0]) : pc.T;
+
+    const uint base = (rowbase * uint(pc.h_v) + uint(head)) * S + col;   // [row][head][col]
+    const uint stride = uint(pc.h_v) * S;
+    float s[RPG];
+    for (int r = 0; r < RPG; ++r) s[r] = F32(state_at).f[base + uint(r) * stride];
+
+    for (int64_t t = 0; t < n; ++t) {
+        const bool need_out = pc.mode == 0 && t >= int64_t(pc.t_out_begin);
+        const uint64_t row = uint64_t(t) * uint64_t(C);
+        // this token's k row (every thread), and its q row when the token's output is wanted
+        barrier();
+        if (tid < uint(S)) {
+            sk[tid] = F32(hbuf_at).f[uint(row + uint64_t(qk) + uint64_t(qh) * uint64_t(S) + uint64_t(tid))];
+            if (need_out) sq[tid] = F32(hbuf_at).f[uint(row + uint64_t(qh) * uint64_t(S) + uint64_t(tid))];
+        }
+        barrier();
+        const float g = exp(F32(gate_at).f[uint(t * int64_t(pc.h_v) + int64_t(head))]);
+        float kv = 0.0f;
+        for (int r = 0; r < RPG; ++r) kv = fma(s[r], sk[rowbase + uint(r)], kv);
+        red_kv[rg * S + col] = kv;
+        barrier();
+        const float kv_col = red_kv[col] + red_kv[S + col] + red_kv[2u * S + col] + red_kv[3u * S + col];
+        const float delta =
+            (F32(hbuf_at).f[uint(row + uint64_t(2 * qk) + uint64_t(head) * uint64_t(S) + uint64_t(col))] - g * kv_col) *
+            F32(beta_at).f[uint(t * int64_t(pc.h_v) + int64_t(head))];
+        if (!need_out) {
+            for (int r = 0; r < RPG; ++r) s[r] = fma(g, s[r], sk[rowbase + uint(r)] * delta);
+            continue;
+        }
+        float o = 0.0f;
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fma(g, s[r], sk[rowbase + uint(r)] * delta);
+            o = fma(s[r], sq[rowbase + uint(r)], o);
+        }
+        red_o[rg * S + col] = o;
+        barrier();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0u) {
+            oc = (red_o[col] + red_o[S + col] + red_o[2u * S + col] + red_o[3u * S + col]) * inversesqrt(float(S));
+            sq_part = oc * oc;
+        }
+        sq_part = warp_sum(sq_part);   // every thread takes the shuffles, as the single-token kernel does
+        if ((tid & 31u) == 0u) wsum[tid >> 5u] = sq_part;
+        barrier();
+        if (rg == 0u) {
+            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            const float scale = inversesqrt(ss / float(S) + pc.eps);
+            const uint64_t at = uint64_t(t) * uint64_t(value_dim) + uint64_t(head) * uint64_t(S) + uint64_t(col);
+            const float zz = F32(pc.z).f[uint(at)];
+            F32(pc.y).f[uint(at)] = oc * scale * F32(pc.gamma).f[col] * (1.0f / (1.0f + exp(-zz)));
+        }
+    }
+
+    // the commit: the state after the tokens run is kept
+    if (pc.has_keep != 0 && n > 0) {
+        for (int r = 0; r < RPG; ++r) F32(state_at).f[base + uint(r) * stride] = s[r];
+    }
+}
