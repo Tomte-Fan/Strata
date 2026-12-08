@@ -1,0 +1,15 @@
+// vulkan_forms.hpp - Vulkan-only entry points of the batched prompt kernels (src/engine/prefill_gr.cpp) that the shared contract (include/strata/prefill/kernels.hpp) does not carry: the FIRST
+// forms of kernels that were rewritten for speed with the same bits.  The engine falls back to them where the new form
+// does not apply (an unaligned buffer, an index past 32 bits); the tests compare the two forms bit for bit through
+// them, and the benches time them.
+#pragma once
+#include <cstdint>
+
+namespace strata::prefill {
+
+// gr_mix_r in its first, grid-stride form (pf_gr.comp mode 8).  gr_mix_r runs mode 6 where the buffers are aligned.
+void gr_mix_r_first_form(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed,
+                         uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
+                         uint16_t* mixed16_lo = nullptr);
+
+}  // namespace strata::prefill

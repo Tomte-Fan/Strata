@@ -1,0 +1,86 @@
+// pf_ple.comp - the PLE's batched kernels: kernels/cuda/native_ple_postops.cu's
+// broadcast_batch_kernel, conv_residual_batch_kernel and history_batch_kernel.
+//
+//   mode 0  broadcast_batch        gated[t, c, d] = value[t, d] * gate[t, c]
+//   mode 1  conv_residual_batch    the dilated conv over the chunk (taps 9, 6 and 3 tokens back, and this one; a tap
+//                                  before the chunk reads the history), its SiLU, and hidden += gated + activation
+//   mode 2  history_batch          the history after the chunk: the last nine normalized rows (older ones from the
+//                                  history itself when the chunk is shorter than nine)
+//
+// The chunk's three norms and the gate are the modules the decode PLE block already carries (`norm_qsa` grouped - the batch's
+// `rms_rep_kernel` is the same 1024-lane reduction with the gamma repeating every H rows - and `ple_gate`), so this
+// module is only the part that walks tokens.
+//
+// The arithmetic is native_ple_postops.cu's: `__fmul_rn` products, `__fadd_rn` per tap (never an FMA), the float
+// SiLU, `hidden + (gated + activation)`, and the row-fastest history layout.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int T;
+    int pad0, pad1;
+    int64_t N;      // n_embd
+    int64_t D;      // hc * n_embd
+    int64_t H;      // hc
+    int64_t HIST;   // 9
+    uint64_t a, b, c, d, e;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }   // __expf, as native_ple_postops.cu writes it
+
+void main() {
+    const uint64_t gid = uint64_t(gl_GlobalInvocationID.x);
+    const uint64_t stride = uint64_t(gl_WorkGroupSize.x) * uint64_t(gl_NumWorkGroups.x);
+    const uint64_t N = uint64_t(pc.N), D = uint64_t(pc.D), H = uint64_t(pc.H), HIST = uint64_t(pc.HIST);
+    F32 A = F32(pc.a), B = F32(pc.b), C = F32(pc.c);
+
+    if (pc.mode == 0) {
+        for (uint64_t i = gid; i < uint64_t(pc.T) * D; i += stride) {
+            const uint64_t t = i / D, d = i % D;
+            F32(pc.c).f[uint(i)] = A.f[uint(t * N + d % N)] * B.f[uint(t * H + d / N)];
+        }
+        return;
+    }
+
+    if (pc.mode == 1) {
+        // a = history, b = normalized, c = conv weights (f16), d = hidden, e = gated
+        const uint64_t T = uint64_t(pc.T);
+        U32 W = U32(pc.c);
+        F32 Hd = F32(pc.d), Ga = F32(pc.e);
+        for (uint64_t i = gid; i < T * D; i += stride) {
+            const uint64_t t = i / D, c = i % D;
+            float sum = 0.0f;
+            for (int k = 0; k < 4; ++k) {
+                const int64_t p = int64_t(t) - 9 + 3 * k;
+                const float x = p >= 0 ? B.f[uint(uint64_t(p) * D + c)]
+                                       : A.f[uint(c * HIST + uint64_t(9 + p))];
+                const uint off = uint(c * 4u) + uint(k);   // f16 weights, flat k + 4*c
+                const uint word = W.u[off >> 1u];
+                const float w = unpackHalf2x16((off & 1u) != 0u ? (word >> 16u) : (word & 0xFFFFu)).x;
+                const float term = x * w;
+                sum = k == 0 ? term : sum + term;
+            }
+            const float activation = sum / (1.0f + iq_expf(-sum));
+            Hd.f[uint(i)] = Hd.f[uint(i)] + (Ga.f[uint(i)] + activation);
+        }
+        return;
+    }
+
+    // mode 2: history_batch, one thread a channel (a = history, b = normalized)
+    for (uint64_t c = gid; c < D; c += stride) {
+        const uint64_t base = c * HIST;
+        for (uint64_t r = 0; r < HIST; ++r) {
+            const int64_t p = int64_t(pc.T) - int64_t(HIST) + int64_t(r);
+            const float v = p >= 0 ? B.f[uint(uint64_t(p) * D + c)]
+                                   : A.f[uint(base + uint64_t(int64_t(pc.T) + int64_t(r)))];
+            A.f[uint(base + r)] = v;
+        }
+    }
+}
