@@ -1,0 +1,185 @@
+// df2_topk.comp - the DFlash2 drafter's top-16 and the candidate selector's walk (kernels/cuda/dflash2.cu topk_part_kernel,
+// topk_merge_kernel, select_kernel), one mode each; src/engine/df2.cpp launches them.
+//
+//   mode 0  topk_part    grid (rows, kDf2TopBlocks): the best 16 of a chunk of a row, value-descending, ties to the lower index
+//   mode 1  topk_merge   grid rows: the best 16 of the 64 chunks' candidates, mapped to token ids
+//   mode 2  select       one workgroup: the selector's left-to-right walk (bf16 or Q4_0 codebooks); the picks and their
+//                        probabilities go to host-mapped memory, bound as buffers 1 and 2 (no device address there)
+//
+// The subgroup exchanges are the CUDA's lane-xor ones (xmov<O>), the warp sums the lane-xor butterfly, adds next to a multiply
+// the fma the CUDA's compilers contract them to, __expf iq_expf, and 1 / z a correctly rounded quotient (formed in double).
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int n;          // topk: logits a row
+    int rows;       // select: rows
+    int rank;       // select: 256
+    int q4;         // select: Q4_0 codebooks
+    int has_map;    // topk_merge: idx_map present
+    uint64_t a;     // topk_part: logits; topk_merge: cval; select: hp
+    uint64_t b;     // topk_part: cval; topk_merge: cidx; select: unary
+    uint64_t c;     // topk_part: cidx; topk_merge: idx_map; select: tok
+    uint64_t d;     // topk_merge: val; select: pred_cb
+    uint64_t e;     // topk_merge: tok; select: succ_cb
+    uint64_t f;     // select: anchor_tok
+} pc;
+
+layout(std430, binding = 1) buffer OUTT { int out_tok[]; };
+layout(std430, binding = 2) buffer OUTP { float out_prob[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+
+#include "q8_1_quant.glsl"   // iq_expf
+
+const int TOPK = 16, TOP_BLOCKS = 64, CHUNK_MAX = 4096;
+const float NEG_INF = -1.0 / 0.0;
+
+shared float vals[CHUNK_MAX];
+shared int sidx[TOP_BLOCKS * TOPK];
+shared float wv[8];
+shared int wi[8], wp[8];
+shared float sc[TOPK];
+shared int prev_s;
+
+bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
+
+void step2(inout float bv, inout int bi, uint o) {
+    const float ov = subgroupShuffleXor(bv, o);
+    const int oi = subgroupShuffleXor(bi, o);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+}
+void step3(inout float bv, inout int bi, inout int bp, uint o) {
+    const float ov = subgroupShuffleXor(bv, o);
+    const int oi = subgroupShuffleXor(bi, o);
+    const int op = subgroupShuffleXor(bp, o);
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; bp = op; }
+}
+
+float u16f(uint64_t base, uint idx) {   // the idx-th 16-bit word as bf16 -> float
+    const uint w = U32(base).u[idx >> 1u];
+    return uintBitsToFloat(((idx & 1u) != 0u ? (w >> 16u) : (w & 0xFFFFu)) << 16u);
+}
+uint u8_at(uint64_t base, uint64_t off) { return (U32(base + (off & ~3ul)).u[0] >> (8u * uint(off & 3ul))) & 0xFFu; }
+// value i of a ggml Q4_0 row of 256 (8 blocks of 18 bytes)
+float q4row_at(uint64_t row, int i) {
+    const uint64_t blk = row + uint64_t(i >> 5) * 18ul;
+    const float d = unpackHalf2x16(u8_at(blk, 0ul) | (u8_at(blk, 1ul) << 8u)).x;
+    const int j = i & 31;
+    const uint byte = u8_at(blk, 2ul + uint64_t(j & 15));
+    return float(int(j < 16 ? (byte & 15u) : (byte >> 4u)) - 8) * d;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex, lane = tid & 31u, warp = tid >> 5u;
+
+    if (pc.mode == 0) {
+        const int row = int(gl_WorkGroupID.x), blk = int(gl_WorkGroupID.y), n = pc.n;
+        const int cs = (n + TOP_BLOCKS - 1) / TOP_BLOCKS;
+        const int c0 = blk * cs, c1 = min(c0 + cs, n);
+        F32 logits = F32(pc.a);
+        for (int i = int(tid); i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits.f[row * n + c0 + i] : NEG_INF;
+        barrier();
+        for (int k = 0; k < TOPK; ++k) {
+            float bv = NEG_INF;
+            int bi = 0x7fffffff;
+            for (int i = int(tid); i < cs; i += 256)
+                if (better(vals[i], i, bv, bi)) { bv = vals[i]; bi = i; }
+            step2(bv, bi, 16u); step2(bv, bi, 8u); step2(bv, bi, 4u); step2(bv, bi, 2u); step2(bv, bi, 1u);
+            if (lane == 0u) { wv[warp] = bv; wi[warp] = bi; }
+            barrier();
+            if (tid == 0u) {
+                float v = wv[0];
+                int ix = wi[0];
+                for (int w = 1; w < 8; ++w)
+                    if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; }
+                const int o = (row * TOP_BLOCKS + blk) * TOPK + k;
+                F32(pc.b).f[o] = v;
+                I32(pc.c).i[o] = v == NEG_INF ? -1 : c0 + ix;
+                if (v != NEG_INF) vals[ix] = NEG_INF;
+            }
+            barrier();
+        }
+        return;
+    }
+
+    if (pc.mode == 1) {
+        const int NC = TOP_BLOCKS * TOPK;
+        const int row = int(gl_WorkGroupID.x);
+        for (int i = int(tid); i < NC; i += 256) { vals[i] = F32(pc.a).f[row * NC + i]; sidx[i] = I32(pc.b).i[row * NC + i]; }
+        barrier();
+        for (int k = 0; k < TOPK; ++k) {
+            float bv = NEG_INF;
+            int bi = 0x7fffffff, bp = -1;
+            for (int i = int(tid); i < NC; i += 256)
+                if (sidx[i] >= 0 && better(vals[i], sidx[i], bv, bi)) { bv = vals[i]; bi = sidx[i]; bp = i; }
+            step3(bv, bi, bp, 16u); step3(bv, bi, bp, 8u); step3(bv, bi, bp, 4u); step3(bv, bi, bp, 2u); step3(bv, bi, bp, 1u);
+            if (lane == 0u) { wv[warp] = bv; wi[warp] = bi; wp[warp] = bp; }
+            barrier();
+            if (tid == 0u) {
+                float v = wv[0];
+                int ix = wi[0], p = wp[0];
+                for (int w = 1; w < 8; ++w)
+                    if (better(wv[w], wi[w], v, ix)) { v = wv[w]; ix = wi[w]; p = wp[w]; }
+                if (p >= 0) sidx[p] = -1;
+                F32(pc.d).f[row * TOPK + k] = v;
+                I32(pc.e).i[row * TOPK + k] = p >= 0 ? (pc.has_map != 0 ? I32(pc.c).i[ix] : ix) : 0;
+            }
+            barrier();
+        }
+        return;
+    }
+
+    // mode 2: the selector, one workgroup of 256 (rank 256: thread t owns value t of the projected predecessor)
+    const int rank = pc.rank;
+    if (tid == 0u) prev_s = I32(pc.f).i[0];
+    barrier();
+    for (int i = 0; i < pc.rows; ++i) {
+        const int prev = prev_s;
+        float pv;
+        if (pc.q4 != 0) pv = q4row_at(pc.d + uint64_t(prev) * uint64_t(rank / 32 * 18), int(tid));
+        else pv = u16f(pc.d, uint(prev * rank) + tid);
+        vals[tid] = pv * F32(pc.a).f[i * rank + int(tid)];
+        barrier();
+        for (int j = int(warp) * 2; j < int(warp) * 2 + 2; ++j) {
+            const int t = I32(pc.c).i[i * TOPK + j];
+            float acc = 0.0;
+            if (pc.q4 != 0) {
+                const uint64_t row = pc.e + uint64_t(t) * uint64_t(rank / 32 * 18);
+                for (int e = 0; e < 8; ++e) acc = fma(q4row_at(row, int(lane) * 8 + e), vals[lane * 8u + uint(e)], acc);
+            } else {
+                const uvec4 raw = V4(pc.e + (uint64_t(t) * uint64_t(rank) + uint64_t(lane) * 8ul) * 2ul).v[0];
+                const uint u[4] = uint[4](raw.x, raw.y, raw.z, raw.w);
+                for (int e = 0; e < 4; ++e) {
+                    acc = fma(uintBitsToFloat(u[e] << 16u), vals[lane * 8u + uint(e) * 2u], acc);
+                    acc = fma(uintBitsToFloat(u[e] & 0xffff0000u), vals[lane * 8u + uint(e) * 2u + 1u], acc);
+                }
+            }
+            for (uint o = 16u; o >= 1u; o >>= 1u) acc += subgroupShuffleXor(acc, o);
+            if (lane == 0u) sc[j] = F32(pc.b).f[i * TOPK + j] + acc;
+        }
+        barrier();
+        if (tid == 0u) {
+            int bj = 0;
+            float bv = sc[0];
+            for (int j = 1; j < TOPK; ++j)
+                if (sc[j] > bv) { bv = sc[j]; bj = j; }
+            float z = 0.0;
+            for (int j = 0; j < TOPK; ++j) z += iq_expf(sc[j] - bv);
+            const int pick = I32(pc.c).i[i * TOPK + bj];
+            out_tok[i] = pick;
+            out_prob[i] = float(1.0lf / double(z));
+            prev_s = pick;
+        }
+        barrier();
+    }
+}
