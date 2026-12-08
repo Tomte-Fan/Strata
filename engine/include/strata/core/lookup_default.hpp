@@ -2,6 +2,10 @@
 // Header-only so a test can pin every condition.  Metal holds 8 rows in its windows (metal/src/engine/window.cpp MAXT) and has
 // no 12-row verify window: "metal window: window size out of range" ended the first Qwen serve request there, so a Metal
 // build keeps the option off.  (SYCL's generate.cpp has no such default at all.)
+// Vulkan (STRATA_GPU_VULKAN): no counterpart flag in the first Vulkan build - the verify windows run on the engine's own buffers there
+// (the session_zero seam of session.cpp needs no hand-over), and the ported Vulkan window will live in
+// engine/vulkan/src/engine/window.cpp; until its row limits are known the rule below is only reached through
+// narrow_window, which the Vulkan build does not set, so the option stays off there without a metal_build stand-in.
 #pragma once
 
 namespace strata::core {
