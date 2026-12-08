@@ -318,3 +318,21 @@ test('a card taken out of the PC does not decide the make; two present makes acc
     assert.equal(result.action, 'installed');
   } finally { t.cleanup(); }
 });
+
+test('the Vulkan engine is an AMD build: accepted on an AMD PC, refused by make on an NVIDIA one', async () => {
+  const { gpuBackendsHere, wrongMakeNotice } = await import('../server/bundled-engine.mjs');
+  assert.deepEqual(gpuBackendsHere({ STRATA_ENGINE_BACKEND: 'vulkan' }, { vendors: new Set(['1002']) }), ['vulkan'], 'an explicit choice of the Vulkan engine is kept');
+  assert.match(wrongMakeNotice({ backend: 'vulkan' }, 'cuda'), /for AMD cards/);
+  const t = setup();
+  try {
+    makePackage(t.bundle, '0.2.0', { platform: 'linux-x86_64', backend: 'vulkan', variant: 'vulkan' });
+    const amd = await installBundledEngine({ bundleDir: t.bundle, components: t.components, backend: ['hip'], platform: 'linux-x86_64' });
+    assert.equal(amd.action, 'installed', 'an AMD PC unpacks the Vulkan build');
+  } finally { t.cleanup(); }
+  const u = setup();
+  try {
+    makePackage(u.bundle, '0.2.0', { platform: 'linux-x86_64', backend: 'vulkan', variant: 'vulkan' });
+    const nv = await installBundledEngine({ bundleDir: u.bundle, components: u.components, backend: ['cuda'], platform: 'linux-x86_64' });
+    assert.equal(nv.action, 'wrong-make', 'an NVIDIA PC does not');
+  } finally { u.cleanup(); }
+});
