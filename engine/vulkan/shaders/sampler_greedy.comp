@@ -1,0 +1,107 @@
+// sampler_greedy.comp - sampler.cu's sampler_greedy_kernel: the greedy pick, one block per
+// token over the vocabulary.
+//
+// The CUDA kernel keeps the lowest index on a tie and ignores NaN (a strict `>` never wins), which is what the
+// serial scan did before it was parallelised - the whole correctness argument in that file.  The block is 1,024
+// threads, each walking its strided subset in ascending order with a strict `>`, then the warp `shfl_down`
+// reduction (lane 0 of each warp holds its warp's answer), the 32 leaders in shared, and the same reduction on
+// warp 0.  A tie between two `-inf` candidates leaves `n_vocab`, and the answer becomes 0, as in CUDA.
+//
+// THE PENALTY BITMAP IS NOT HERE.  sampler.cu builds a shared bitmap of the history's ids so the per-candidate
+// count is O(1); that is an optimisation over `history_count`, and this port does the count directly, one scan of
+// the (at most `penalty_last_n`) window per candidate.  The VALUES are identical - the count is the same - and
+// the cost is recorded as the correct-first port's cost, not a measurement.
+//
+// Pins 32: both reductions are 32-lane down-shuffle trees, lane 0 of each warp's result.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_vocab;
+    int history_len;
+    int plen;       // penalty_last_n: the tail window's length
+    int has_bias;
+    float repeat;
+    float freq;
+    float present;
+    int pad0;
+    uint64_t logits, history, bias;
+    uint dst_off;   // byte offset of the answer row inside the bound destination
+    int pad1;
+} pc;
+
+// THE DESTINATION IS A BINDING, NOT A BUFFER REFERENCE.  The verify window passes a PINNED HOST buffer as
+// `out` (CUDA kernels address pinned host directly); a host import here gets a shadow buffer and a descriptor,
+// and device_address() refuses it by design.  A descriptor at offset 0 with the byte offset in the push block
+// serves both a device allocation and a host import, which is the route doorbell.comp already takes.
+layout(std430, binding = 1) buffer OUTW { uint out_w[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+shared float sv[32];
+shared int si[32];
+
+// -infinity as a function: the system glslc (1.4.350) refuses a global const initialised by a bit cast
+float neg_inf() { return uintBitsToFloat(0xFF800000u); }
+
+// sampler.cu:93
+float apply_penalties(float logit, int count) {
+    if (count <= 0) return logit;
+    if (logit <= 0.0f) logit *= pc.repeat;
+    else logit /= pc.repeat;
+    logit -= float(count) * pc.freq + 1.0f * pc.present;
+    return logit;
+}
+
+void main() {
+    const uint t = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    F32 logits = F32(pc.logits);
+    I32 history = I32(pc.history);
+    int hlen = 0;
+    uint hbase = 0;
+    if (pc.history != 0u && pc.plen > 0) {
+        hlen = pc.plen < pc.history_len ? pc.plen : pc.history_len;
+        if (hlen < 0) hlen = 0;
+        hbase = (t * uint(pc.history_len)) + uint(pc.history_len - hlen);   // the window is the TAIL
+    }
+
+    float bv = neg_inf();
+    int best = pc.n_vocab;
+    const uint row = t * uint(pc.n_vocab);
+    for (int v = int(tid); v < pc.n_vocab; v += 1024) {
+        float s = logits.f[row + uint(v)];
+        if (pc.has_bias != 0) s += F32(pc.bias).f[uint(v)];
+        int count = 0;
+        for (int i = 0; i < hlen; ++i)
+            if (history.i[hbase + uint(i)] == v) ++count;
+        s = apply_penalties(s, count);
+        if (s > bv) { bv = s; best = v; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = subgroupShuffleDown(bv, uint(off));
+        const int oi = int(subgroupShuffleDown(float(best), uint(off)));
+        if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
+    }
+    const uint warp = tid >> 5u, lane = tid & 31u;
+    if (lane == 0u) { sv[warp] = bv; si[warp] = best; }
+    barrier();
+    if (warp == 0u) {
+        const int nw = 32;   // (1024 + 31) >> 5
+        float wv = lane < uint(nw) ? sv[lane] : neg_inf();
+        int wi = lane < uint(nw) ? si[lane] : pc.n_vocab;
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = subgroupShuffleDown(wv, uint(off));
+            const int oi = int(subgroupShuffleDown(float(wi), uint(off)));
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        // A tie between two `-inf` candidates leaves `wi == n_vocab`, and the serial version answered 0.
+        if (lane == 0u) out_w[(pc.dst_off >> 2u) + t] = uint((wi < pc.n_vocab) ? wi : 0);
+    }
+}

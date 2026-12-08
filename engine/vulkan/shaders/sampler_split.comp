@@ -1,0 +1,369 @@
+// sampler_split.comp - sampler.cu's sampled path as HIP runs it by default: the split top_k.
+//
+//   sampler_split        sampler_split_part_kernel   grid (n_blocks, rows), 128 threads: each warp keeps the top_k of
+//                                                    its 1,024 penalised logits in registers (k warp-argmax rounds),
+//                                                    warp 0 merges the four lists into the block's list in `cand`
+//   sampler_split_merge  sampler_split_merge_kernel  grid rows, 32 threads (-DSAMPLER_MERGE=1): the row's block lists
+//                                                    merged into its top_k list, then sampled_tail_warp: top_p's cut
+//                                                    in double, min_p, temperature, one Philox draw (or the Gumbel-max
+//                                                    pick, STRATA_SPEC_GUMBEL)
+//
+// The selection order is HIP's strict total order (larger value first, the smaller id on equality; NaN never wins a
+// `>`), so the list is the one sampler.cu selects, in the same order.  The tail is its arithmetic in its order: the
+// same double sums, `ex / sum` quotients and cumulative scans.  Two things are formed here because GLSL lacks them:
+//   - exp and log in double (d_exp, d_log): HIP calls the device libm's; these are within an ulp of it, which moves a
+//     pick only when the Philox draw lands within ~1e-16 of a cumulative boundary;
+//   - the float divisions: 1 / temperature comes from the host (correctly rounded, as HIP's `/`), and the repeat
+//     penalty's quotient is taken in double and rounded to float, which is the correctly rounded float quotient.
+// vk-sampler checks the picks against the host transcription of HIP's chain (sampler_parity's sampled_reference).
+//
+// Pins 32: the warp argmax, the list merge and the tail are 32-lane subgroup code.
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#ifdef SAMPLER_MERGE
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+#define SEL_MAX 64           // kSelMax: the widest top_k list
+#define PER_LANE 32          // kSplitPerLane
+#define WARP_SPAN 1024       // kSplitWarpSpan
+#define WARPS 4              // kSplitWarps
+#define BLOCK_SPAN 4096      // kSplitBlockSpan
+#define MAX_BLOCKS 64        // kSplitMaxBlocks
+
+layout(push_constant) uniform Pc {
+    int n_vocab, history_len, plen, has_bias;
+    int k, n_blocks, min_keep, gumbel;
+    float top_p, min_p, inv_t, repeat;   // inv_t: 1 / temperature, from the host
+    float freq, present;
+    uint dst_off;                        // byte offset of out[0] in the bound destination
+    int pad;
+    uint64_t seed, counter;
+    uint64_t logits, history, bias, cand;
+} pc;
+
+// the destination (binding, as sampler_greedy.comp: the verify window's `out` is pinned host memory)
+layout(std430, binding = 1) buffer OUTW { int out_w[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer IV2 { ivec2 v[]; };
+
+float neg_inf() { return uintBitsToFloat(0xFF800000u); }
+
+// (bv, bi) <- the first of (bv, bi) and (ov, oi) in the selection order
+void take_first(inout float bv, inout int bi, float ov, int oi) {
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+}
+// the first of the subgroup's 32 candidates, in every lane (an xor butterfly is exact for a strict total order)
+void warp_first(inout float bv, inout int bi) {
+    for (uint off = 16u; off > 0u; off >>= 1u) {
+        const float ov = subgroupShuffleXor(bv, off);
+        const int oi = subgroupShuffleXor(bi, off);
+        take_first(bv, bi, ov, oi);
+    }
+}
+
+#ifndef SAMPLER_MERGE
+// ---------------------------------------------------------------------------------------------------------------------
+// sampler_split_part_kernel
+
+int history_count(uint64_t hrow, int n, int v) {
+    I32 h = I32(hrow);
+    int c = 0;
+    for (int i = 0; i < n; ++i) if (h.i[i] == v) ++c;
+    return c;
+}
+// sampler.cu:93 apply_penalties; the quotient correctly rounded (in double, then to float)
+float apply_penalties(float logit, int count) {
+    if (count <= 0) return logit;
+    if (logit <= 0.0f) logit *= pc.repeat;
+    else logit = float(double(logit) / double(pc.repeat));
+    logit -= float(count) * pc.freq + (count > 0 ? 1.0f : 0.0f) * pc.present;
+    return logit;
+}
+
+shared uint bits[BLOCK_SPAN / 32];
+shared ivec2 wl[WARPS * SEL_MAX];
+
+void main() {
+    const int t = int(gl_WorkGroupID.y);
+    const int nv = pc.n_vocab, k = pc.k;
+    const int warp = int(gl_LocalInvocationIndex >> 5u), lane = int(gl_LocalInvocationIndex & 31u);
+    const int blo = int(gl_WorkGroupID.x) * BLOCK_SPAN;
+    const uint64_t lrow = pc.logits + uint64_t(t) * uint64_t(nv) * 4ul;
+
+    uint64_t hrow = 0ul;
+    int hlen = 0;
+    if (pc.history != 0ul) {
+        hlen = pc.plen < pc.history_len ? pc.plen : pc.history_len;
+        if (hlen < 0) hlen = 0;
+        hrow = pc.history + (uint64_t(t) * uint64_t(pc.history_len) + uint64_t(pc.history_len - hlen)) * 4ul;   // the TAIL
+    }
+    // the membership bitmap of this block's 4,096 logits
+    const bool use_bits = hrow != 0ul && hlen > 0;
+    if (use_bits) {
+        for (int w = int(gl_LocalInvocationIndex); w < BLOCK_SPAN / 32; w += 128) bits[w] = 0u;
+        barrier();
+        I32 h = I32(hrow);
+        for (int i = int(gl_LocalInvocationIndex); i < hlen; i += 128) {
+            const int hv = h.i[i];
+            if (hv >= 0 && hv < nv && hv >= blo && hv - blo < BLOCK_SPAN) atomicOr(bits[(hv - blo) >> 5], 1u << uint((hv - blo) & 31));
+        }
+        barrier();
+    }
+
+    const int lo = blo + warp * WARP_SPAN;
+    F32 l = F32(lrow);
+    F32 b = F32(pc.bias);
+    float s[PER_LANE];
+    for (int j = 0; j < PER_LANE; ++j) {
+        const int v = lo + 32 * j + lane;
+        s[j] = v < nv ? (pc.has_bias != 0 ? l.f[v] + b.f[v] : l.f[v]) : neg_inf();
+    }
+    if (use_bits) {
+        for (int j = 0; j < PER_LANE; ++j) {
+            const int v = lo + 32 * j + lane, bb = v - blo;
+            if (v < nv && (bits[bb >> 5] & (1u << uint(bb & 31))) != 0u) s[j] = apply_penalties(s[j], history_count(hrow, hlen, v));
+        }
+    }
+
+    float prev_v = uintBitsToFloat(0x7F800000u);   // +inf and id -1: round 0 takes every logit
+    int prev_i = -1;
+    int i = 0;
+    for (; i < k; ++i) {
+        float b0 = neg_inf(), b1 = neg_inf();
+        int i0 = nv, i1 = nv;
+        for (int j = 0; j < PER_LANE; j += 2) {
+            const int v0 = lo + 32 * j + lane, v1 = v0 + 32;
+            const float x0 = s[j], x1 = s[j + 1];
+            if ((x0 < prev_v || (x0 == prev_v && v0 > prev_i)) && x0 > b0) { b0 = x0; i0 = v0; }
+            if ((x1 < prev_v || (x1 == prev_v && v1 > prev_i)) && x1 > b1) { b1 = x1; i1 = v1; }
+        }
+        take_first(b0, i0, b1, i1);
+        warp_first(b0, i0);
+        if (i0 >= nv) break;                  // the same in every lane: nothing left in these 1,024 logits
+        if (lane == 0) wl[warp * SEL_MAX + i] = ivec2(i0, floatBitsToInt(b0));
+        prev_v = b0;
+        prev_i = i0;
+    }
+    for (int r = i + lane; r < k; r += 32) wl[warp * SEL_MAX + r] = ivec2(nv, int(0xFF800000u));   // sentinels
+    barrier();
+    if (warp == 0) {
+        // warp_merge_lists over the four warp lists (stride SEL_MAX); lane L < 4 owns list L
+        IV2 dst = IV2(pc.cand + ((uint64_t(t) * uint64_t(pc.n_blocks) + uint64_t(gl_WorkGroupID.x)) * uint64_t(k)) * 8ul);
+        float hv = neg_inf();
+        int hi = nv, pos = 0;
+        if (lane < WARPS) { const ivec2 c = wl[lane * SEL_MAX]; hi = c.x; hv = intBitsToFloat(c.y); }
+        for (int r = 0; r < k; ++r) {
+            float bv = hv;
+            int bi = hi;
+            warp_first(bv, bi);
+            if (lane == 0) dst.v[r] = ivec2(bi, floatBitsToInt(bv));
+            if (bi < nv && hi == bi) {
+                if (++pos < k) { const ivec2 c = wl[lane * SEL_MAX + pos]; hi = c.x; hv = intBitsToFloat(c.y); }
+                else { hi = nv; hv = neg_inf(); }
+            }
+        }
+    }
+}
+
+#else
+// ---------------------------------------------------------------------------------------------------------------------
+// sampler_split_merge_kernel + sampled_tail_warp
+
+// Philox 4x32-10 (sampler.cu philox_uniform): 24 bits of mantissa, uniform in [0, 1)
+float philox_uniform(uint64_t seed, uint64_t counter) {
+    uint c0 = uint(counter), c1 = uint(counter >> 32), c2 = uint(seed), c3 = uint(seed >> 32);
+    for (uint i = 0u; i < 10u; ++i) {
+        uint hi0, lo0, hi1, lo1;
+        umulExtended(0x9E3779B9u, c0, hi0, lo0);
+        umulExtended(0xBB67AE85u, c2, hi1, lo1);
+        const uint n0 = hi1 ^ c1 ^ i, n1 = lo1, n2 = hi0 ^ c3, n3 = lo0;
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+    }
+    return float(c0 >> 8u) * (1.0f / 16777216.0f);
+}
+
+// exp in double: n = round(x / ln 2), r = x - n ln 2 in two fmas (|r| <= 0.347), the Taylor polynomial to r^13
+// (truncation below 2^-58), times 2^n.  Below -745 (under the smallest denormal) it is 0, as exp's.
+double d_inf() { return packDouble2x32(uvec2(0u, 0x7FF00000u)); }
+double d_nan() { return packDouble2x32(uvec2(0u, 0x7FF80000u)); }
+double d_exp(double x) {
+    if (isnan(x)) return x;
+    if (x < -745.2lf) return 0.0lf;
+    if (x > 709.78lf) return d_inf();
+    const double n = round(x * 1.4426950408889634074lf);
+    double r = fma(-n, 6.93147180369123816490e-01lf, x);
+    r = fma(-n, 1.90821492927058770002e-10lf, r);
+    double p = 1.0lf / 6227020800.0lf;                 // 1/13!
+    p = fma(p, r, 1.0lf / 479001600.0lf);
+    p = fma(p, r, 1.0lf / 39916800.0lf);
+    p = fma(p, r, 1.0lf / 3628800.0lf);
+    p = fma(p, r, 1.0lf / 362880.0lf);
+    p = fma(p, r, 1.0lf / 40320.0lf);
+    p = fma(p, r, 1.0lf / 5040.0lf);
+    p = fma(p, r, 1.0lf / 720.0lf);
+    p = fma(p, r, 1.0lf / 120.0lf);
+    p = fma(p, r, 1.0lf / 24.0lf);
+    p = fma(p, r, 1.0lf / 6.0lf);
+    p = fma(p, r, 0.5lf);
+    p = fma(p, r, 1.0lf);
+    p = fma(p, r, 1.0lf);
+    const int e = int(n);
+    return e < -1000 ? ldexp(ldexp(p, e + 600), -600) : ldexp(p, e);
+}
+// log in double for x > 0: x = m 2^e with m in [sqrt(1/2), sqrt(2)), log m = 2 atanh(s), s = (m - 1) / (m + 1),
+// |s| <= 0.172, the odd series to s^25
+double d_log(double x) {
+    if (isnan(x) || x < 0.0lf) return d_nan();
+    if (x == 0.0lf) return -d_inf();
+    if (isinf(x)) return x;
+    int e;
+    double m = frexp(x, e);
+    if (m < 0.70710678118654752440lf) { m *= 2.0lf; e -= 1; }
+    const double s = (m - 1.0lf) / (m + 1.0lf), s2 = s * s;
+    double q = 1.0lf / 25.0lf;
+    q = fma(q, s2, 1.0lf / 23.0lf);
+    q = fma(q, s2, 1.0lf / 21.0lf);
+    q = fma(q, s2, 1.0lf / 19.0lf);
+    q = fma(q, s2, 1.0lf / 17.0lf);
+    q = fma(q, s2, 1.0lf / 15.0lf);
+    q = fma(q, s2, 1.0lf / 13.0lf);
+    q = fma(q, s2, 1.0lf / 11.0lf);
+    q = fma(q, s2, 1.0lf / 9.0lf);
+    q = fma(q, s2, 1.0lf / 7.0lf);
+    q = fma(q, s2, 1.0lf / 5.0lf);
+    q = fma(q, s2, 1.0lf / 3.0lf);
+    const double lm = fma(2.0lf * s * s2, q, 2.0lf * s);
+    const double de = double(e);
+    return fma(de, 6.93147180369123816490e-01lf, fma(de, 1.90821492927058770002e-10lf, lm));
+}
+// sampler.cu gumbel_exp: Exp(1) from a splitmix64 hash of (seed, counter, token id)
+double gumbel_exp(uint64_t seed, uint64_t counter, uint token) {
+    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ul) ^ (uint64_t(token) * 0xD1B54A32D192ED03ul);
+    z += 0x9E3779B97F4A7C15ul;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ul;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBul;
+    z ^= z >> 31;
+    const double u = (double(z >> 11) + 0.5lf) * (1.0lf / 9007199254740992.0lf);
+    return -d_log(u);
+}
+
+shared ivec2 lists[MAX_BLOCKS * SEL_MAX];
+shared int sel_ids[SEL_MAX];
+shared float sel_logit[SEL_MAX];
+shared double ex[SEL_MAX];
+shared double sh_sum;
+shared int sh_cut;
+
+void main() {
+    const int t = int(gl_WorkGroupID.x), lane = int(gl_LocalInvocationIndex);
+    const int nv = pc.n_vocab, k = pc.k, nb = pc.n_blocks;
+    IV2 src = IV2(pc.cand + uint64_t(t) * uint64_t(nb) * uint64_t(k) * 8ul);
+    for (int e = lane; e < nb * k; e += 32) lists[e] = src.v[e];
+    barrier();
+    // warp_merge_lists(lists, nb, k, k): lane owns lists lane and lane + 32
+    float hv[2];
+    int hi[2], pos[2];
+    for (int m = 0; m < 2; ++m) {
+        const int L = lane + 32 * m;
+        pos[m] = 0;
+        hv[m] = neg_inf();
+        hi[m] = nv;
+        if (L < nb) { const ivec2 c = lists[L * k]; hi[m] = c.x; hv[m] = intBitsToFloat(c.y); }
+    }
+    for (int i = 0; i < k; ++i) {
+        float bv = hv[0];
+        int bi = hi[0];
+        take_first(bv, bi, hv[1], hi[1]);
+        warp_first(bv, bi);
+        if (lane == 0) { sel_ids[i] = bi < nv ? bi : 0; sel_logit[i] = bv; }
+        if (bi < nv) {
+            for (int m = 0; m < 2; ++m) {
+                if (hi[m] != bi) continue;
+                if (++pos[m] < k) { const ivec2 c = lists[(lane + 32 * m) * k + pos[m]]; hi[m] = c.x; hv[m] = intBitsToFloat(c.y); }
+                else { hi[m] = nv; hv[m] = neg_inf(); }
+            }
+        }
+    }
+    barrier();
+
+    // sampled_tail_warp
+    const float inv_t = pc.inv_t;
+    int n_keep = k;
+    float mx = sel_logit[0];
+    for (int i = 1; i < k; ++i) mx = max(mx, sel_logit[i]);
+    if (pc.top_p < 1.0f) {
+        for (int i = lane; i < k; i += 32) ex[i] = d_exp(double(sel_logit[i]) - double(mx));
+        barrier();
+        if (lane == 0) {
+            double sum = 0.0lf;
+            for (int i = 0; i < k; ++i) sum += ex[i];
+            sh_sum = sum;
+        }
+        barrier();
+        const double sum = sh_sum;
+        for (int i = lane; i < k; i += 32) ex[i] = ex[i] / sum;
+        barrier();
+        if (lane == 0) {
+            int cut = k;
+            double cum = 0.0lf;
+            for (int i = 0; i < k; ++i) {
+                cum += ex[i];
+                if (cum >= double(pc.top_p)) { cut = i + 1; break; }
+            }
+            sh_cut = cut;
+        }
+        barrier();
+        int cut = sh_cut;
+        if (cut < pc.min_keep) cut = pc.min_keep < k ? pc.min_keep : k;
+        n_keep = cut;
+        barrier();
+    }
+    if (pc.min_p > 0.0f) {
+        const float thresh = sel_logit[0] + float(d_log(double(pc.min_p)));
+        for (int i = 0; i < n_keep; ++i)
+            if (sel_logit[i] < thresh) { n_keep = i; break; }
+    }
+    float smx = sel_logit[0] * inv_t;
+    for (int i = 1; i < n_keep; ++i) smx = max(smx, sel_logit[i] * inv_t);
+    for (int i = lane; i < n_keep; i += 32) ex[i] = d_exp(double(sel_logit[i] * inv_t) - double(smx));
+    barrier();
+    if (lane == 0) {
+        double sum = 0.0lf;
+        for (int i = 0; i < n_keep; ++i) sum += ex[i];
+        sh_sum = sum;
+    }
+    barrier();
+    const double sum = sh_sum;
+    for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
+    barrier();
+    if (lane == 0) {
+        int pi = n_keep > 0 ? n_keep - 1 : 0;
+        int pick = sel_ids[pi];
+        const uint64_t ctr = pc.counter + uint64_t(t);
+        if (pc.gumbel != 0) {
+            double best = -1.0lf;
+            for (int i = 0; i < n_keep; ++i) {
+                const double r = ex[i] / gumbel_exp(pc.seed, ctr, uint(sel_ids[i]));
+                if (r > best) { best = r; pick = sel_ids[i]; }
+            }
+        } else {
+            const float u = philox_uniform(pc.seed, ctr);
+            double cum = 0.0lf;
+            for (int i = 0; i < n_keep; ++i) {
+                cum += ex[i];
+                if (double(u) < cum) { pick = sel_ids[i]; break; }
+            }
+        }
+        out_w[pc.dst_off / 4u + uint(t)] = pick;
+    }
+}
+#endif

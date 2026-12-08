@@ -1,0 +1,49 @@
+// qsa_gate.comp - the two QSA output gates:
+//
+//   mode 0  qsa_gate_apply_f32 (qsa.cu:793): out = (float)((double)attn * sigmoid(q_full's second half)), the
+//           multiply and the sigmoid in DOUBLE, narrowed once - the form the caller whose weight wants Q8_K uses.
+//   mode 1  native_qsa_gate_apply (native_qsa.cu's `gate`): the same multiply and sigmoid in FLOAT, with
+//           expf - the native path's own arithmetic, not the double one.
+//
+// Both read `q_full[h][head_dim + d]`: the gate is the SECOND half of each head's 2*head_dim block, not
+// element-interleaved.  One invocation per output element, the launchers' 256-thread grid.
+//
+// fp64_exp.glsl writes the double exp from arithmetic (this front-end has no double-precision `exp`); the
+// device gate compares mode 0 against the host's libm double formula.
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int n_head;
+    int head_dim;
+    int pad0;
+    uint64_t attn;
+    uint64_t q_full;
+    uint64_t dst;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+#include "fp64_exp.glsl"
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    const uint n = uint(pc.n_head) * uint(pc.head_dim);
+    if (i >= n) return;
+    const uint h = i / uint(pc.head_dim), d = i - h * uint(pc.head_dim);
+    const uint at = h * 2u * uint(pc.head_dim) + uint(pc.head_dim) + d;
+    const float raw = F32(pc.q_full).f[at];
+    if (pc.mode == 0) {
+        const double g = double(raw);
+        const double sig = 1.0 / (1.0 + exp_d(-g));
+        F32(pc.dst).f[i] = float(double(F32(pc.attn).f[i]) * sig);
+    } else {
+        const float sig = 1.0f / (1.0f + exp(-raw));
+        F32(pc.dst).f[i] = F32(pc.attn).f[i] * sig;
+    }
+}
