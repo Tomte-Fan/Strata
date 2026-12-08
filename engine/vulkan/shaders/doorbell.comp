@@ -1,0 +1,86 @@
+// doorbell.comp - elementwise.cu's two handoff kernels: `doorbell_publish` and `doorbell_ring`.
+//
+//   mode 0  doorbell_publish_kernel   x -> mapped host copy, ids[k] and weights[k] too, then the sequence
+//                                     increment; one block of 256, one thread a float
+//   mode 1  doorbell_ring_kernel      the sequence increment alone
+//   mode 2  doorbell_publish_res      the same publish, but the payload is copied only when an expert the router
+//                                     chose is NOT resident in VRAM (the residency table says so): a resident
+//                                     expert is computed on the GPU, so the CPU pool does not need its input
+//
+// THE DESTINATIONS ARE MAPPED PINNED HOST MEMORY, so they are BINDINGS, not push-constant device addresses:
+// this runtime folds a host import's shadow buffer into a descriptor (`copy_*_mapped.comp`'s route), while
+// `device_address` deliberately refuses a pinned host pointer ("host imports and addressable allocations do not
+// mix").  The payload stores and the ring store are volatile, and the ring is ordered after the payload by
+// `memoryBarrierBuffer()` - the port's form of `__threadfence_system()`, the same substitution and the same
+// reason `copy_i32_mapped.comp` records: without it the host can observe the ring and then read a payload that
+// has not landed.
+//
+// `doorbell_publish`'s kernel is ONE thread a float in a single block (n_embd = 2560, ten passes); kept that
+// shape so the payload lands in the same order.  All seven bindings are bound on every launch (mode 1 points
+// the unused ones at the ring itself and never writes them).
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int n;
+    int k;
+    int has_w;     // mode 0: the weights exist; mode 2: unused (n_expert travels here)
+    int n_expert;  // mode 2 only
+    int vec4_ok;   // the payload's source and destination are 16-byte aligned and n % 4 == 0: copied a vec4 a thread
+} pc;
+
+layout(binding = 1) readonly buffer X { float v[]; } bx;
+layout(binding = 2) buffer XOUT { volatile float v[]; } bxout;
+// the same two payload bindings seen as vec4s (aliased: one descriptor each), for the 16-byte copy: a quarter of the
+// stores over PCIe (a 6-token window's payload is 15,360 floats: 60 dependent 4-byte stores a thread from one block)
+layout(binding = 1) readonly buffer X4 { vec4 v[]; } bx4;
+layout(binding = 2) buffer XOUT4 { volatile vec4 v[]; } bxout4;
+layout(binding = 3) readonly buffer IDS { int v[]; } bids;
+layout(binding = 4) buffer IDSOUT { volatile int v[]; } bidsout;
+layout(binding = 5) readonly buffer W { float v[]; } bw;
+layout(binding = 6) buffer WOUT { volatile float v[]; } bwout;
+layout(binding = 7) buffer SEQ { volatile uint v[]; } bseq;
+layout(binding = 8) readonly buffer RES { int v[]; } bres;
+
+shared uint any_miss;
+
+void main() {
+    const uint t = gl_LocalInvocationIndex;
+    if (pc.mode == 2) {
+        // the CUDA's __syncthreads_or(any_miss): a miss is a chosen expert the table says is not resident
+        if (t == 0u) any_miss = 0u;
+        barrier();
+        if (int(t) < pc.k) {
+            const int id = bids.v[t];
+            bidsout.v[t] = id;
+            if (id < 0 || id >= pc.has_w * 0 + pc.n_expert || bres.v[id] < 0) atomicOr(any_miss, 1u);
+        }
+        barrier();
+        if (any_miss != 0u) {
+            if (pc.vec4_ok != 0) for (int i = int(t); i < pc.n / 4; i += 256) bxout4.v[i] = bx4.v[i];
+            else for (int i = int(t); i < pc.n; i += 256) bxout.v[i] = bx.v[i];
+            memoryBarrierBuffer();
+        }
+        barrier();
+        if (t == 0u) bseq.v[0] = bseq.v[0] + 1u;
+        return;
+    }
+    if (pc.mode == 0) {
+        if (pc.vec4_ok != 0) for (int i = int(t); i < pc.n / 4; i += 256) bxout4.v[i] = bx4.v[i];
+        else for (int i = int(t); i < pc.n; i += 256) bxout.v[i] = bx.v[i];
+        if (int(t) < pc.k) {
+            bidsout.v[t] = bids.v[t];
+            if (pc.has_w != 0) bwout.v[t] = bw.v[t];
+        }
+        memoryBarrierBuffer();   // __threadfence_system(): the payload before the ring
+        barrier();
+        if (t == 0u) bseq.v[0] = bseq.v[0] + 1u;
+        return;
+    }
+    if (t == 0u) {
+        memoryBarrierBuffer();
+        bseq.v[0] = bseq.v[0] + 1u;
+    }
+}
