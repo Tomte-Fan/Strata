@@ -1,0 +1,50 @@
+// copy_rows_mapped.comp - copy `rows` rows of `row4` float4s from mapped pinned host memory into device rows,
+// zeroing the rows the GPU-computed hit list names (elementwise.cu:238 copy_rows_from_mapped_kernel, used by
+// copy_rows_from_mapped and - with wait=1 - copy_rows_from_mapped_after, both 128 threads x `rows` blocks).
+// Block r owns device row r.  Thread 0 waits on the doorbell flag (the _after variant: every block's thread 0
+// polls the mapped flag, as the CUDA code has no blockIdx guard), then scans the hit list for row r; after the
+// barrier the whole block either copies or zeroes its row.  The hit list and its count are ordinary device
+// buffers (the verify pass wrote them before this launch on the same stream); src and the flag are mapped host
+// memory, so both are volatile, exactly the CUDA `const volatile float4*` / `const volatile uint32_t*`.
+//
+// The bindings are bound AT the argument pointers (the runtime folds each pointer's offset into the
+// descriptor), so every buffer here indexes from 0.
+#version 450
+
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform P {
+    uint wait;   // non-zero: thread 0 of every block spins on *flag >= val first (the _after variant)
+    uint val;
+    uint row4;   // float4 units per row (width / 4)
+    uint pad0;
+} p;
+
+layout(binding = 1) readonly buffer Src { volatile vec4 v[]; } bsrc;
+layout(binding = 2) writeonly buffer Dst { vec4 v[]; } bdst;
+layout(binding = 3) readonly buffer Hits { int v[]; } bhit;
+layout(binding = 4) readonly buffer Count { int v[]; } bcnt;
+layout(binding = 5) readonly buffer Flag { volatile uint v[]; } bflag;
+
+shared int hit;
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    if (gl_LocalInvocationID.x == 0u) {
+        if (p.wait != 0u) {
+            while (bflag.v[0] < p.val) { }
+            memoryBarrierBuffer();   // CUDA __threadfence_system() after the spin
+        }
+        int h = 0;
+        const int c = bcnt.v[0];
+        for (int i = 0; i < c; ++i) h |= (bhit.v[i] == int(row)) ? 1 : 0;
+        hit = h;
+    }
+    barrier();
+    const uint rb = row * p.row4;
+    if (hit != 0) {
+        for (uint i = gl_LocalInvocationID.x; i < p.row4; i += 128u) bdst.v[rb + i] = vec4(0.0, 0.0, 0.0, 0.0);
+    } else {
+        for (uint i = gl_LocalInvocationID.x; i < p.row4; i += 128u) bdst.v[rb + i] = bsrc.v[rb + i];
+    }
+}
