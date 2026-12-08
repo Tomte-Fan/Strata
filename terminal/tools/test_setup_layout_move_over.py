@@ -74,6 +74,28 @@ class MoveOver(unittest.TestCase):
         self.assertIn(str(c), out)
         self.assertEqual(len(moved), 8)
 
+    def test_a_backend_source_folder_stays(self):
+        (self.clone / "engine" / "vulkan" / "src").mkdir(parents=True)           # engine/vulkan: the Vulkan backend's sources
+        (self.clone / "engine" / "vulkan" / "CMakeLists.txt").write_text("\n", encoding="utf-8")
+        self.run_it()
+        self.assertTrue((self.clone / "engine" / "vulkan" / "CMakeLists.txt").exists())
+        self.assertFalse((self.root / "engine" / "vulkan").exists())
+
+    def test_every_source_entry_of_this_checkout_is_known(self):
+        # a new top-level folder of engine/ that this set does not name is moved out of the clone as an old engine on the first run
+        # (engine/vulkan was, by a test that ran setup in a checkout of its branch)
+        import subprocess
+        repo = ROOT.parent
+        try:
+            out = subprocess.run(["git", "-C", str(repo), "ls-files", "engine"], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            self.skipTest("git is not available")
+        if out.returncode != 0 or not out.stdout.strip():
+            self.skipTest("not a git checkout")
+        tops = {line.split("/")[1] for line in out.stdout.splitlines() if line.count("/") >= 1}
+        unknown = sorted(t for t in tops if t not in setup.ENGINE_SOURCE_ENTRIES and not t.startswith((".", "build")))
+        self.assertEqual(unknown, [], "engine/ entries that move_over_old_layout would move away")
+
     def test_it_happens_once(self):
         self.run_it()
         (self.clone / "strata-late.json").write_text("{}", encoding="utf-8")
