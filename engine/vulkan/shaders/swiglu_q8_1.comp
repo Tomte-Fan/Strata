@@ -1,0 +1,59 @@
+// swiglu_q8_1.comp - the fused SwiGLU + q8_1 quantisation pass of native_expert_grouped
+// (iq_kernels.cu:2857 swiglu_q8_1_entries_kernel + q8_1_store at 2830).
+//
+// One thread per hidden element i in [grp_start[0] * n_ff, grp_start[*n_groups] * n_ff), grid-strided like CUDA,
+// and each warp's 32 lanes hold exactly one 32-value q8_1 block (n_ff % 32 == 0 puts every warp start on a block
+// boundary).  The value is h = (g / (1 + __expf(-g))) * up[i] with the product rounded on its own (CUDA's
+// __fmul_rn - a plain multiply here, since 1 + e is a separate add that cannot fuse into it), then the block is
+// quantised exactly as q8_1_finite.hpp does: d = finite(amax / 127), q = round(x / d) clamped to +-127, and the
+// block's ds pair and 32 codes are written by whole 32-bit words.
+//
+// __expf is ex2.approx.f32(x * log2 e): iq_expf below writes the same two operations (multiply by the f32 log2 e,
+// then exp2), which is what RADV's OpExp lowers to anyway.  It is the one place in this path where the value is a
+// hardware transcendental: the device test reports device-vs-host agreement on it instead of assuming bits.
+//
+// The block writer itself (q8_1_finite_ / q8_1_roundf_ / q8_1_quant_ / q8_1_store, and the FQ81 buffer type)
+// is shaders/q8_1_quant.glsl, shared with mmvq.comp's native_quantize_q8_1: the pack's two q8_1 producers must
+// write the same bytes.
+//
+// Pins 32: the amax / sum butterflies are CUDA's 32-lane xor trees, and the 4-lane code gather below relies on the
+// 32 lanes of one warp being one subgroup.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_ff;      // hidden size: one q8_1 block per 32 consecutive hidden columns
+    int ng;        // unused: kept for the push block's size; the count is read live from GNG
+    int pad0;
+    int pad1;
+    uint64_t gate_addr;
+    uint64_t up_addr;
+    uint64_t hq_addr;   // block_q8_1[cap_entries * n_ff / 32]: {d, s} then 32 codes
+} pc;
+
+layout(std430, binding = 1) readonly buffer GSTART { int gstart[]; };
+layout(std430, binding = 2) readonly buffer GNG { int gng[]; };   // *n_groups, read live like CUDA's grp_start[*n_groups]
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+
+// iq_expf is q8_1_quant.glsl's (the two SwiGLU producers share it)
+#include "q8_1_quant.glsl"
+
+void main() {
+    FOUT gate = FOUT(pc.gate_addr), up = FOUT(pc.up_addr);
+    FQ81 hq = FQ81(pc.hq_addr);
+    const int lo = gstart[0] * pc.n_ff, hi = gstart[gng[0]] * pc.n_ff;   // live, as CUDA reads grp_start[*n_groups]
+    const int stride = int(gl_NumWorkGroups.x * gl_WorkGroupSize.x);
+    for (int i = lo + int(gl_WorkGroupID.x * gl_WorkGroupSize.x + gl_LocalInvocationIndex.x); i < hi; i += stride) {
+        const float g = gate.f[i];
+        // precise: the division stays div.rn (CUDA's), the product is rounded on its own (__fmul_rn) instead of
+        // contracting into q8_1_store's first add
+        const precise float e = 1.0f + iq_expf(-g);
+        const precise float h = (g / e) * up.f[i];
+        q8_1_store(h, hq, i);
+    }
+}

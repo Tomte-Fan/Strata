@@ -1,0 +1,242 @@
+// rdna_gr.comp - HIP's RDNA hyper-connection read (kernels/cuda/rdna_gr.cu rdna_gr_down<T, 2> + rdna_gr_up<T>, the bf16
+// weights): split-K down with the window's activations staged a half stream at a time, then the up projection folding
+// the partials.  HIP runs it on gfx11 with STRATA_HIP_FAST_DEC (its RDNA3 default) when the weights are bf16.
+//
+//   rdna_gr     down   grid (ceil(PR / 16), 2 HC): block (rg, slice) takes rows rg * 16 .. + 15 (two a warp; rows LR .. PR - 1
+//                  are the inject rows) over the half stream `slice` (stream c = slice >> 1, half h = slice & 1).  The
+//                  weights' 5 chunks a lane a row are loaded first; the T tokens' R' * w_norm for the half stream go to
+//                  shared memory; block rg 0 also sums R'^2 over it (ss).  part[(k * 2 HC + slice) * PR + row] = the dot.
+//   rdna_gr_up  up       grid N / 16: rs = rsqrt((ss of the stream's two halves) / N + eps); per row j of the down projection
+//                  s = sum_c fma(rs[c], part[2c] + part[2c + 1], s): lo = silu(s / HC) (or inject_out = s), then the up
+//                  rows (4 lanes a row) against lo and the epilogue of gr_up_kernel.
+//
+// Not bitwise the plain read (fused_gr_read.comp): rs multiplies the partial sums instead of xn, and a row's sum is split
+// over the 8 half streams.  HIP checks its read against the plain one within a bound; vk-gr does the same.  Every
+// operation is HIP's in its order: wsum is the DPP butterfly (xor 1, 2, 4, 8 within a row of 16, then permlanex16),
+// whose values are the xor tree 1, 2, 4, 8, 16's; HIP's correctly rounded float divisions are fma-refined float
+// divisions here (within an ulp).
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define N 2560
+#define HC 4
+#define D 10240
+#define LR 320
+#define PR 324
+#define LU 10
+#define H 1280
+#define TH 256
+#define WV 8
+#define HQ 5
+#define UC 16
+#define MAX_T 8
+
+layout(push_constant) uniform Pc {
+    int mode;      // unused (the module says which kernel); kept for the block's layout
+    int apply;     // fold the previous half's gr_write
+    float eps;
+    uint T;        // tokens, 1 .. 8
+    uint sR;       // token strides in floats: R and R_out
+    uint sN;       // bo_prev and mixed
+    uint sHC;      // inj_prev, rs and inject_out
+    uint sLR;      // lo
+    uint64_t R, R_out, bo_prev, inj_prev, w_norm, w_down, w_up, w_inject;
+    uint64_t lo, rs, inject_out, mixed;
+} pc;
+
+// the scratch: part [T][2 HC][PR], then ss [T][2 HC]
+layout(std430, binding = 1) buffer SCR { float scr[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer U4 { uvec4 v; };
+
+uint64_t tok(uint64_t base, uint stride, uint k) { return base + uint64_t(k) * uint64_t(stride) * 4ul; }
+vec4 ld4f(uint64_t base, uint elem) { return V4(base + uint64_t(elem) * 4ul).v; }
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }   // __expf
+// a / b in float refined with fmas (within an ulp of the correctly rounded quotient), as gr_q8.comp: the fp64
+// division that formed HIP's exact quotient is a long sequence at RDNA's fp64 rate.  This read is held to HIP's
+// tolerance against the plain read (vk-gr), not to its bits.
+float div_fma(float a, float b) {
+    float r = 1.0f / b;
+    // b infinite (1 + exp(-x) for a very negative x) or zero: the refinement would form inf * 0 = NaN; a * (1 / b)
+    // is then the quotient (0, or an infinity)
+    if (!(abs(b) <= 3.4028234e38f) || b == 0.0f) return a * r;
+    r = fma(fma(-b, r, 1.0f), r, r);
+    const float q = a * r;
+    return fma(fma(-b, q, a), r, q);
+}
+float sigm(float x) { return div_fma(1.0f, 1.0f + iq_expf(-x)); }
+float wsum(float v) {
+    for (uint o = 1u; o <= 16u; o <<= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+// dot8: 8 bf16 of w against x0, x1 in element order, an fma each
+float dot8(uvec4 w, vec4 x0, vec4 x1, float acc) {
+    acc = fma(uintBitsToFloat(w.x << 16u), x0.x, acc); acc = fma(uintBitsToFloat(w.x & 0xffff0000u), x0.y, acc);
+    acc = fma(uintBitsToFloat(w.y << 16u), x0.z, acc); acc = fma(uintBitsToFloat(w.y & 0xffff0000u), x0.w, acc);
+    acc = fma(uintBitsToFloat(w.z << 16u), x1.x, acc); acc = fma(uintBitsToFloat(w.z & 0xffff0000u), x1.y, acc);
+    acc = fma(uintBitsToFloat(w.w << 16u), x1.z, acc); acc = fma(uintBitsToFloat(w.w & 0xffff0000u), x1.w, acc);
+    return acc;
+}
+
+// two modules (shaders/CMakeLists.txt: rdna_gr is the down, rdna_gr_up = -DRDNA_GR_UP=1), so each declares only its own
+// shared memory (40 KB for the down's activations would otherwise sit on every up block too)
+#ifndef RDNA_GR_UP
+shared vec4 xs[MAX_T * (H / 4)];        // [T][H / 4]
+shared float sq[WV][MAX_T];
+
+void down() {
+    const uint t = gl_LocalInvocationIndex, lane = t & 31u, wv = t >> 5u;
+    const uint rg = gl_WorkGroupID.x, slice = gl_WorkGroupID.y, c = slice >> 1u, h = slice & 1u;
+    const uint T = pc.T;
+    uvec4 w4[2][HQ];
+    bool act[2];
+    const uint e0 = c * uint(N) + h * uint(H);
+    for (uint r = 0u; r < 2u; ++r) {
+        const uint row = (rg * uint(WV) + wv) * 2u + r;
+        act[r] = row < uint(LR) || (row < uint(PR) && pc.w_inject != 0ul);
+        const uint64_t wb = row < uint(LR) ? pc.w_down + uint64_t(row) * uint64_t(D) * 2ul
+                                           : pc.w_inject + uint64_t(row - uint(LR)) * uint64_t(D) * 2ul;
+        for (uint q = 0u; q < uint(HQ); ++q)
+            w4[r][q] = act[r] ? U4(wb + uint64_t(e0 + (lane + 32u * q) * 8u) * 2ul).v : uvec4(0u);
+    }
+    for (uint it = t; it < T * uint(H / 4); it += uint(TH)) {
+        const uint k = it / uint(H / 4), i = (it - k * uint(H / 4)) * 4u;
+        vec4 r = ld4f(tok(pc.R, pc.sR, k), e0 + i);
+        if (pc.apply != 0) {
+            const float gw = 2.0f * sigm(F32(tok(pc.inj_prev, pc.sHC, k)).f[c] / float(HC));
+            const vec4 b = ld4f(tok(pc.bo_prev, pc.sN, k), h * uint(H) + i);
+            r = vec4(fma(b.x, gw, r.x), fma(b.y, gw, r.y), fma(b.z, gw, r.z), fma(b.w, gw, r.w));
+        }
+        const vec4 g = ld4f(pc.w_norm, e0 + i);
+        xs[k * uint(H / 4) + (i >> 2u)] = vec4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+    if (rg == 0u) {
+        for (uint k = 0u; k < T; ++k) {
+            const float gw = pc.apply != 0 ? 2.0f * sigm(F32(tok(pc.inj_prev, pc.sHC, k)).f[c] / float(HC)) : 0.0f;
+            float s = 0.0f;
+            for (uint i = t * 4u; i < uint(H); i += uint(TH) * 4u) {
+                vec4 r = ld4f(tok(pc.R, pc.sR, k), e0 + i);
+                if (pc.apply != 0) {
+                    const vec4 b = ld4f(tok(pc.bo_prev, pc.sN, k), h * uint(H) + i);
+                    r = vec4(fma(b.x, gw, r.x), fma(b.y, gw, r.y), fma(b.z, gw, r.z), fma(b.w, gw, r.w));
+                }
+                s = fma(r.w, r.w, fma(r.z, r.z, fma(r.y, r.y, fma(r.x, r.x, s))));
+            }
+            const float v = wsum(s);
+            if (lane == 0u) sq[wv][k] = v;
+        }
+    }
+    barrier();
+    if (rg == 0u && t < T) {
+        float s = 0.0f;
+        for (uint w = 0u; w < uint(WV); ++w) s += sq[w][t];
+        scr[T * uint(2 * HC * PR) + t * uint(2 * HC) + slice] = s;
+    }
+    for (uint k0 = 0u; k0 < T; k0 += 2u) {
+        const bool two = k0 + 1u < T;
+        const uint k1 = two ? k0 + 1u : k0;
+        float acc0[2], acc1[2];
+        for (uint r = 0u; r < 2u; ++r) { acc0[r] = 0.0f; acc1[r] = 0.0f; }
+        for (uint q = 0u; q < uint(HQ); ++q) {
+            const uint j4 = (lane + 32u * q) * 2u;   // the chunk's 8 floats as two vec4
+            const vec4 a0 = xs[k0 * uint(H / 4) + j4], a1 = xs[k0 * uint(H / 4) + j4 + 1u];
+            const vec4 b0 = two ? xs[k1 * uint(H / 4) + j4] : vec4(0.0f), b1 = two ? xs[k1 * uint(H / 4) + j4 + 1u] : vec4(0.0f);
+            for (uint r = 0u; r < 2u; ++r) {
+                acc0[r] = dot8(w4[r][q], a0, a1, acc0[r]);
+                acc1[r] = dot8(w4[r][q], b0, b1, acc1[r]);
+            }
+        }
+        for (uint r = 0u; r < 2u; ++r) {
+            const uint row = (rg * uint(WV) + wv) * 2u + r;
+            const float v0 = wsum(acc0[r]), v1 = wsum(acc1[r]);
+            if (act[r] && lane == 0u) scr[(k0 * uint(2 * HC) + slice) * uint(PR) + row] = v0;
+            if (act[r] && lane == 1u && two) scr[(k1 * uint(2 * HC) + slice) * uint(PR) + row] = v1;
+        }
+    }
+}
+
+#else
+shared vec4 lo4[MAX_T * (LR / 4)];    // lo [T][LR] as float4, read two a chunk as HIP's float4 loads
+shared float rs_s[MAX_T][HC];
+shared float g_s[MAX_T][HC][UC];
+
+void up() {
+    const uint t = gl_LocalInvocationIndex, bx = gl_WorkGroupID.x;
+    const uint T = pc.T;
+    const uint rr = t >> 2u, q = t & 3u;
+    const uint c = rr / uint(UC), dd = rr - c * uint(UC), d = bx * uint(UC) + dd, i = c * uint(N) + d;
+    uvec4 w[LU];
+    for (uint u = 0u; u < uint(LU); ++u) w[u] = U4(pc.w_up + (uint64_t(i) * uint64_t(LR) + uint64_t((q + 4u * u) * 8u)) * 2ul).v;
+    float rv[MAX_T];
+    const float wn = F32(pc.w_norm).f[i];
+    for (uint k = 0u; k < uint(MAX_T); ++k) rv[k] = k < T ? F32(tok(pc.R, pc.sR, k)).f[i] : 0.0f;
+    if (t < T * uint(HC)) {
+        const uint k = t / uint(HC), cs = t - k * uint(HC);
+        const uint sb = T * uint(2 * HC * PR) + k * uint(2 * HC);
+        const float s = scr[sb + 2u * cs] + scr[sb + 2u * cs + 1u];
+        rs_s[k][cs] = inversesqrt(div_fma(s, float(N)) + pc.eps);
+        if (bx == 0u) F32(tok(pc.rs, pc.sHC, k)).f[cs] = rs_s[k][cs];
+    }
+    barrier();
+    for (uint idx = t; idx < T * uint(PR); idx += uint(TH)) {
+        const uint k = idx / uint(PR), j = idx - k * uint(PR);
+        const uint p = k * uint(2 * HC * PR) + j;
+        float s = 0.0f;
+        for (uint cc = 0u; cc < uint(HC); ++cc) s = fma(rs_s[k][cc], scr[p + (2u * cc) * uint(PR)] + scr[p + (2u * cc + 1u) * uint(PR)], s);
+        if (j < uint(LR)) {
+            const float x = s / float(HC);
+            const float l = div_fma(x, 1.0f + iq_expf(-x));
+            lo4[k * uint(LR / 4) + (j >> 2u)][j & 3u] = l;
+            if (bx == 0u) F32(tok(pc.lo, pc.sLR, k)).f[j] = l;
+        } else if (bx == 0u && pc.w_inject != 0ul) {
+            F32(tok(pc.inject_out, pc.sHC, k)).f[j - uint(LR)] = s;
+        }
+    }
+    barrier();
+    float acc[MAX_T];
+    for (uint k = 0u; k < uint(MAX_T); ++k) {
+        const uint kk = min(k, T - 1u);
+        float a = 0.0f;
+        for (uint u = 0u; u < uint(LU); ++u) {
+            const uint j = (q + 4u * u) * 8u;
+            a = dot8(w[u], lo4[kk * uint(LR / 4) + (j >> 2u)], lo4[kk * uint(LR / 4) + (j >> 2u) + 1u], a);
+        }
+        a += subgroupShuffleXor(a, 1u);
+        a += subgroupShuffleXor(a, 2u);
+        acc[k] = a;
+    }
+    if (q == 0u) {
+        for (uint k = 0u; k < T; ++k) {
+            float r = rv[k];
+            if (pc.apply != 0) {
+                r = fma(F32(tok(pc.bo_prev, pc.sN, k)).f[d], 2.0f * sigm(F32(tok(pc.inj_prev, pc.sHC, k)).f[c] / float(HC)), r);
+                F32(tok(pc.R_out, pc.sR, k)).f[i] = r;
+            }
+            g_s[k][c][dd] = r * wn * rs_s[k][c] * sigm(acc[k]);
+        }
+    }
+    barrier();
+    if (t < T * uint(UC)) {
+        const uint k = t / uint(UC), col = t - k * uint(UC);
+        float s = 0.0f;
+        for (uint cc = 0u; cc < uint(HC); ++cc) s += g_s[k][cc][col];
+        F32(tok(pc.mixed, pc.sN, k)).f[bx * uint(UC) + col] = s / float(HC);
+    }
+}
+
+#endif
+
+void main() {
+#ifdef RDNA_GR_UP
+    up();
+#else
+    down();
+#endif
+}

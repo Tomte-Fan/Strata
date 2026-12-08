@@ -1,0 +1,61 @@
+// rope_neox.comp - rope_neox_apply of kernels/cuda/rope.cu: the NEOX partial rotation over a table.
+//
+// One invocation per ROW, exactly as the CUDA kernel (its comment records why: one thread per pair let 32 threads
+// write the same row around the rotation with no barrier, an intermittent race).  The pairing is NEOX -
+// (i, i + n_rot/2), not the adjacent (2i, 2i+1) - and only the first n_rot of head_dim are rotated; the tail is
+// copied through.
+//
+// `pos` is a DEVICE array, not a host scalar: a captured graph bakes host arguments in, so a host position would
+// replay the first token's forever (rope.hpp's note).  `mtab` is the vision path's per-cell table, three
+// positions per sequence position - mrope_pos's `tab[pos*3 + pair%3]`, and pos itself when absent.
+//
+// The table is (max_pos, n_rot/2) and its values are the float64 reference's, narrowed once on the host, so the
+// rotation is the only arithmetic here: a*c - b*s and a*s + b*c, the same two expressions CUDA writes.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int64_t rows;
+    int head_dim;
+    int n_rot;
+    int half_rot;  // n_rot / 2
+    int pad0;
+    uint64_t x, dst, cos_tab, sin_tab, pos, mtab;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+// mrope_pos (mrope.hpp): the vision path's per-cell table, three positions per sequence position.
+// (An `if`, not a ternary: this glslc cannot parse a buffer_reference constructor inside `? :`.)
+int mrope_pos(int p, int pair) {
+    if (pc.mtab == uint64_t(0)) return p;
+    return I32(pc.mtab).i[uint(p) * 3u + uint(pair % 3)];
+}
+
+void main() {
+    const uint r = gl_GlobalInvocationID.x;
+    if (uint64_t(r) >= uint64_t(pc.rows)) return;
+    F32 x = F32(pc.x);
+    F32 o = F32(pc.dst);
+    F32 ct = F32(pc.cos_tab);
+    F32 st = F32(pc.sin_tab);
+    const uint base = r * uint(pc.head_dim);   // a buffer_reference array takes a 32-bit index
+
+    for (int d = pc.n_rot; d < pc.head_dim; ++d) o.f[base + uint(d)] = x.f[base + uint(d)];   // the untouched tail
+
+    const int p = I32(pc.pos).i[r];
+    for (int i = 0; i < pc.half_rot; ++i) {
+        const uint toff = uint(mrope_pos(p, i)) * uint(pc.half_rot);
+        const float c = ct.f[toff + uint(i)];
+        const float s = st.f[toff + uint(i)];
+        const float a = x.f[base + uint(i)];
+        const float b = x.f[base + uint(pc.half_rot + i)];
+        // explicit fma, as nvcc contracts `a*c - b*s` / `a*s + b*c`; the gate's reference is std::fmaf
+        o.f[base + uint(i)] = fma(a, c, -(b * s));
+        o.f[base + uint(pc.half_rot + i)] = fma(a, s, b * c);
+    }
+}

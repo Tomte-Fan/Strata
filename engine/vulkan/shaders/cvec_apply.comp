@@ -1,0 +1,78 @@
+// cvec_apply.comp - the control vector on the residual stack (cvec.cu:46 cvec_kernel, grid (hc, T) x 256).
+// Block (c, t) owns stream c of token t: the pending FFN write R += bo * 2 sigmoid(inj / hc) (the fused
+// read's arithmetic, exactly its fmaf and __expf forms), then h . v over the row, then the project/add
+// update.  The flag `on` is the per-request switch and `s` the per-layer scale; with both inert and no
+// write the block returns without touching R, so a stock request stays bit-identical (cvec.hpp's contract).
+//
+// The block reduction mirrors the CUDA one lane-for-lane: a width-32 xor butterfly (pin 32: the workgroup
+// IS eight 32-lane subgroups, so subgroupShuffleXor is the warp shuffle), per-subgroup partials, then a
+// second xor butterfly over the 8 partials in subgroup 0 - CUDA's shfl_xor lanes 8..31 reading zero, so
+// the lanes >= 8 here contribute 0.0 as well.  n_embd <= 4096 = MAXK * 256, the register staging.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P {
+    int mode;      // 0 = project (h - s (h.v) v), 1 = add (h + d)
+    int layer;     // the row of dir and s
+    int n;         // n_embd
+    int hc;
+    int write;     // non-zero: apply the pending FFN write first
+    uint r_ld;     // row stride of R, floats (host port checked T * r_ld < 2^31)
+    uint bo_ld;
+    uint inj_ld;
+} p;
+
+layout(binding = 1) buffer R { float v[]; } bR;
+layout(binding = 2) readonly buffer Dir { float v[]; } bdir;
+layout(binding = 3) readonly buffer S { float v[]; } bs;
+layout(binding = 4) readonly buffer On { int v[]; } bon;
+layout(binding = 5) readonly buffer Bo { float v[]; } bbo;    // the dummy bound when write == 0
+layout(binding = 6) readonly buffer Inj { float v[]; } binj;  // idem
+
+shared float part[8];
+
+void main() {
+    const uint c = gl_WorkGroupID.x;
+    const uint t = gl_WorkGroupID.y;
+    const uint row = t * p.r_ld + c * uint(p.n);
+    const float s = bs.v[uint(p.layer)];
+    const bool steer = bon.v[0] != 0 && s != 0.0;   // uniform over the block
+    const bool write = p.write != 0;
+    if (!steer && !write) return;
+    const uint vbase = uint(p.layer) * uint(p.n);
+    const float w = write ? 1.0 / (1.0 + exp2(-(binj.v[t * p.inj_ld + c] / float(p.hc)) * 1.4426950408889634)) * 2.0 : 0.0;
+    float x[16];
+    float dot = 0.0;
+    for (int k = 0; k < 16; ++k) {
+        const uint d = gl_LocalInvocationID.x + uint(k) * 256u;
+        if (d < uint(p.n)) {
+            float xv = bR.v[row + d];
+            if (write) xv = fma(bbo.v[t * p.bo_ld + d], w, xv);
+            x[k] = xv;
+            if (steer && p.mode == 0) dot = fma(xv, bdir.v[vbase + d], dot);
+        }
+    }
+    if (steer && p.mode == 0) {
+        for (uint o = 16u; o > 0u; o >>= 1u) dot += subgroupShuffleXor(dot, o);
+        if (gl_SubgroupInvocationID == 0u) part[gl_SubgroupID] = dot;
+        barrier();
+        if (gl_SubgroupID == 0u) {
+            float q = gl_SubgroupInvocationID < 8u ? part[gl_SubgroupInvocationID] : 0.0;
+            for (uint o = 16u; o > 0u; o >>= 1u) q += subgroupShuffleXor(q, o);
+            if (gl_SubgroupInvocationID == 0u) part[0] = q;
+        }
+        barrier();
+        dot = part[0] * s;   // s (h . v)
+    }
+    for (int k = 0; k < 16; ++k) {
+        const uint d = gl_LocalInvocationID.x + uint(k) * 256u;
+        if (d < uint(p.n)) {
+            float xv = x[k];
+            if (steer) xv = p.mode == 0 ? fma(-dot, bdir.v[vbase + d], xv) : xv + bdir.v[vbase + d];
+            bR.v[row + d] = xv;
+        }
+    }
+}

@@ -1,0 +1,26 @@
+// kv_ring_table.comp - kv_ring_table of kernels/cuda/kv_stream.cu: the static ring table,
+// `page_table[b] = b % n_slots`, so block b lives in slot b % n_slots and the pool wraps after n_slots pages.
+//
+// 64 workgroups x 256 threads, grid-strided, CUDA's launch shape.  The table is an i32 array; a context this
+// backend can index (n_blocks < 2^32) is far beyond the model's, and the host refuses beyond it rather than
+// wrapping.  The table's entries are the block -> slot map `kv_ring_restore` fills and the gather reads.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int64_t n_blocks;
+    int64_t n_slots;
+    uint64_t table;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+void main() {
+    const uint nb = uint(pc.n_blocks), ns = uint(pc.n_slots);
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    for (uint i = gl_WorkGroupID.x * 256u + gl_LocalInvocationIndex; i < nb; i += stride)
+        I32(pc.table).i[i] = int(i % ns);
+}
