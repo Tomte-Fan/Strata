@@ -79,6 +79,8 @@ int main(int argc, char** argv) {
             std::printf("strata-vision metal\n");
 #elif defined(STRATA_VISION_SYCL)
             std::printf("strata-vision sycl (Intel GPU)\n");
+#elif defined(STRATA_VISION_VULKAN)
+            std::printf("strata-vision vulkan (AMD Radeon, Mesa RADV)\n");
 #else
             std::printf("strata-vision\n");
 #endif
