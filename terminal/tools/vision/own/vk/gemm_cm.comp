@@ -1,0 +1,131 @@
+// gemm.comp's float16 product on the matrix cores (VK_KHR_cooperative_matrix, 16x16x16 float16 x float16 -> float32 at subgroup scope; RX 7000 / 9000),
+// after engine/vulkan/shaders/pf_gemm_cm.comp:
+//
+//   Y[b][m][n] = sum_k X[b][m][k] * W[b][n][k]        X, W float16; W row-major [n][k]; Y float32 or float16 (flags bit 1)
+//
+// The host sends a product here only when K, ldx and ldw are multiples of 8 and every row starts 16-byte aligned (the operands load 8 halves at a time).
+// One workgroup: 128 rows x BN columns (BN = 128, or 64 with -DCM_BN=64), 256 invocations = 8 subgroups of 32 (the host pins 32), 2 along the rows x 4 along
+// the columns.  k in steps of 32, X's and W's tiles in shared memory as rows of 32 halves (4 uvec4, padded to 5), double-buffered, the next step's loads in
+// registers while this step multiplies.  Rows past M and columns past N load as zeros and are not stored; a 16 x 16 block that crosses M or N is stored
+// element by element through shared memory.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v; };
+
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint64_t x, w, y; int M, N, K, ldx, ldw, ldy, bsx, bsw, bsy, flags; } pc;
+
+#ifndef CM_BN
+#define CM_BN 128
+#endif
+const uint BM = 128u, BN = CM_BN, BK = 32u;
+const uint RS = BK / 8u + 1u;
+const uint ROWS = BM + BN;
+const uint BUF = ROWS * RS;
+const uint WN = BN / 4u;
+const uint FM = 4u, FN = WN / 16u;
+const uint NL = ROWS * 4u / 256u;
+
+shared uvec4 sh[2u * BUF];
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACCH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+uvec4 fetch(uint r, uint c, uint k0) {
+    const uint k = k0 + c * 8u;
+    if (k >= uint(pc.K)) return uvec4(0u);
+    const uint b = gl_WorkGroupID.z;
+    if (r < BM) {
+        const uint m = gl_WorkGroupID.y * BM + r;
+        if (m >= uint(pc.M)) return uvec4(0u);
+        return V4(pc.x + uint64_t(b * uint(pc.bsx) + m * uint(pc.ldx) + k) * 2ul).v;
+    }
+    const uint n = gl_WorkGroupID.x * BN + (r - BM);
+    if (n >= uint(pc.N)) return uvec4(0u);
+    return V4(pc.w + uint64_t(b * uint(pc.bsw) + n * uint(pc.ldw) + k) * 2ul).v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint K = uint(pc.K);
+    const uint sg = gl_SubgroupID;
+    const uint wm = sg >> 2u, wn = sg & 3u;
+
+    ACC acc[FM][FN];
+    for (uint i = 0u; i < FM; ++i)
+        for (uint j = 0u; j < FN; ++j) acc[i][j] = ACC(0.0);
+
+    uvec4 r[NL];
+    for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        r[l] = fetch(idx >> 2u, idx & 3u, 0u);
+    }
+    for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        sh[(idx >> 2u) * RS + (idx & 3u)] = r[l];
+    }
+    barrier();
+
+    const uint ns = (K + BK - 1u) / BK;
+    for (uint s = 0u; s < ns; ++s) {
+        const uint cur = (s & 1u) * BUF;
+        const bool more = s + 1u < ns;
+        if (more)
+            for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                r[l] = fetch(idx >> 2u, idx & 3u, (s + 1u) * BK);
+            }
+        for (uint kk = 0u; kk < BK / 8u; kk += 2u) {
+            MATA a[FM];
+            MATB bm[FN];
+            for (uint i = 0u; i < FM; ++i)
+                coopMatLoad(a[i], sh, cur + (wm * 64u + i * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutRowMajor);
+            for (uint j = 0u; j < FN; ++j)
+                coopMatLoad(bm[j], sh, cur + (BM + wn * WN + j * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutColumnMajor);
+            for (uint i = 0u; i < FM; ++i)
+                for (uint j = 0u; j < FN; ++j) acc[i][j] = coopMatMulAdd(a[i], bm[j], acc[i][j]);
+        }
+        if (more) {
+            const uint nxt = BUF - cur;
+            for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                sh[nxt + (idx >> 2u) * RS + (idx & 3u)] = r[l];
+            }
+        }
+        barrier();
+    }
+
+    const uint M = uint(pc.M), N = uint(pc.N), ldy = uint(pc.ldy);
+    const bool h16 = (pc.flags & 2) != 0;
+    const uint yb = gl_WorkGroupID.z * uint(pc.bsy);
+    for (uint i = 0u; i < FM; ++i)
+        for (uint j = 0u; j < FN; ++j) {
+            const uint m0 = gl_WorkGroupID.y * BM + wm * 64u + i * 16u;
+            const uint n0 = gl_WorkGroupID.x * BN + wn * WN + j * 16u;
+            if (m0 >= M || n0 >= N) continue;
+            if (m0 + 16u <= M && n0 + 16u <= N) {
+                if (h16) {
+                    ACCH hm = ACCH(acc[i][j]);
+                    coopMatStore(hm, F16(pc.y).v, yb + m0 * ldy + n0, ldy, gl_CooperativeMatrixLayoutRowMajor);
+                } else {
+                    coopMatStore(acc[i][j], F32(pc.y).v, yb + m0 * ldy + n0, ldy, gl_CooperativeMatrixLayoutRowMajor);
+                }
+                continue;
+            }
+            coopMatStore(acc[i][j], sh, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = gl_SubgroupInvocationID; e < 256u; e += 32u) {
+                const uint m = m0 + (e >> 4u), n = n0 + (e & 15u);
+                if (m >= M || n >= N) continue;
+                st_kind(pc.y, yb + m * ldy + n, uintBitsToFloat(sh[sg * 64u + (e >> 2u)][e & 3u]), h16 ? 1 : 0);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+}
