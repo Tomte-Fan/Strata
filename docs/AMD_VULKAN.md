@@ -96,6 +96,32 @@ How it gets there, so the numbers can be checked:
 - **Decode** keeps whole verify windows on the GPU with one submit each, and waits for the CPU's expert rows on the
   GPU itself (`VK_AMD_device_coherent_memory`), not through host callbacks.
 
+## Pictures
+
+The engine folder carries two picture readers: `strata-vision`, on the CPU, and `strata-vision-vulkan`, on the card
+through Vulkan. Neither needs ROCm. Strata picks one by the card's memory, as for every engine: the GPU reader on a card
+with 24 GB or more, the CPU reader below that. `--vision gpu` or `--vision cpu` chooses for yourself. If the GPU reader
+does not start, the server reads pictures on the CPU and says so in its log.
+
+The GPU reader runs on the engine's card, chosen the same way (`HIP_VISIBLE_DEVICES`, `STRATA_VULKAN_RENDER_NODE`). It
+keeps about 1.2 GB of VRAM. It starts before the engine, so the engine leaves that room free.
+
+Time to read one picture with Qwen3.8-Flash-Next's picture tower. The RX 7900 XTX and RX 6900 XT are in one computer
+(Fedora, EPYC 7453); the RX 9070 XT is in another (CachyOS, Ryzen 7 7800X3D):
+
+| Picture | RX 9070 XT | RX 7900 XTX | RX 6900 XT | CPU reader (7800X3D / EPYC) |
+|---|---|---|---|---|
+| 320 x 240 (80 image tokens) | 0.02 s | 0.02 s | 0.06 s | 0.29 s / 0.4 s |
+| 896 x 896 photo (784 image tokens) | 0.16 s | not measured | not measured | 4.1 s / not measured |
+| 1,600 x 1,200, read at 972 image tokens | 0.26-0.29 s | 0.25 s | 0.79 s | 5.5 s / 7.9 s |
+
+On a card under 24 GB the reader's 1.2 GB comes out of the expert cache. On the RX 9070 XT (16 GB) the cache had 15%
+fewer slots and text replies were about 6% slower (74 against 79 tok/s, one run each), which is why such a card keeps
+the CPU reader unless you ask for `--vision gpu`.
+
+The RX 7000 and 9000 cards do the products on their matrix cores. The RX 6000 cards have none and use plain kernels.
+The GPU reader's output matches the CPU reader's (cosine similarity 0.99999 or higher on all three cards).
+
 ## The GTT limit (64 GB computers)
 
 The experts that do not fit in the card live in pinned system memory that the GPU reads directly. The kernel lets the
