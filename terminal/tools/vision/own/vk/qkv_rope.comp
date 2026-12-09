@@ -1,0 +1,28 @@
+// y [rows][3D] (the fused qkv product of tokens row0 ..) + bias -> q, k (2-D rotary applied; q times 1/sqrt(head size)) as float16 [token][D], and v
+// transposed per head as float16 vt[h * hd + j][token] (row length ldv), so P V is a product of the same shape as Q K^T (vit_gpu.cu k_qkv_rope).
+#version 450
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint64_t y, bias, q, k, vt; int row0, nbx, heads, hd, ldv; float theta_scale, qscale; } pc;
+void main() {
+    const int t = pc.row0 + int(gl_WorkGroupID.x), heads = pc.heads, hd = pc.hd, D = heads * hd, half_ = hd / 2, quarter = hd / 4;
+    const int b = t / 4, r = t % 4;
+    const int ty = 2 * (b / pc.nbx) + r / 2, tx = 2 * (b % pc.nbx) + r % 2;
+    F32 Y = F32(pc.y); F32 B = F32(pc.bias);
+    const uint yr = gl_WorkGroupID.x * uint(3 * D);
+    for (int i = int(gl_LocalInvocationID.x); i < 2 * heads * half_; i += 256) {
+        const int part = i / (heads * half_), rem = i % (heads * half_), h = rem / half_, j = rem % half_;
+        const int base = part * D + h * hd;
+        const float a = Y.v[yr + uint(base + j)] + B.v[base + j], c = Y.v[yr + uint(base + j + half_)] + B.v[base + j + half_];
+        const float freq = pow(pc.theta_scale, float(j % quarter));
+        const float ang = float(j < quarter ? ty : tx) * freq;
+        const float sn = sin(ang), cs = cos(ang);
+        const uint dst = uint(t) * uint(D) + uint(h * hd);
+        const float sc = part == 0 ? pc.qscale : 1.0;
+        F16 O = F16(part == 0 ? pc.q : pc.k);
+        O.v[dst + uint(j)] = float16_t((a * cs - c * sn) * sc);
+        O.v[dst + uint(j + half_)] = float16_t((a * sn + c * cs) * sc);
+    }
+    F16 V = F16(pc.vt);
+    for (int e = int(gl_LocalInvocationID.x); e < D; e += 256) V.v[uint(e) * uint(pc.ldv) + uint(t)] = float16_t(Y.v[yr + uint(2 * D + e)] + B.v[2 * D + e]);
+}

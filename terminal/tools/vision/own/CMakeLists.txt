@@ -53,11 +53,55 @@ if(STRATA_VIT_OWN_SYCL OR STRATA_VISION_SYCL)
   find_package(MKL REQUIRED)        # the oneMKL ggml-sycl links too (MKL::MKL_SYCL::BLAS)
 endif()
 
+option(STRATA_VIT_OWN_VULKAN "the own tower on an AMD Radeon through Vulkan (vit_vulkan.cpp, Mesa RADV; Linux; needs glslc)" OFF)
+set(_vit_vulkan OFF)
+if(STRATA_VIT_OWN_VULKAN OR STRATA_VISION_VULKAN)
+  if(_vit_cuda OR _vit_hip OR _vit_sycl)
+    message(FATAL_ERROR "strata_vit_own: Vulkan is its own program, not together with CUDA, HIP or SYCL")
+  endif()
+  set(_vit_vulkan ON)
+  if(NOT DEFINED VULKAN_SDK AND DEFINED ENV{VULKAN_SDK})
+    set(VULKAN_SDK "$ENV{VULKAN_SDK}")
+  endif()
+  if(DEFINED VULKAN_SDK AND EXISTS "${VULKAN_SDK}/lib/VulkanLoader/lib/libvulkan.so")
+    set(Vulkan_LIBRARY "${VULKAN_SDK}/lib/VulkanLoader/lib/libvulkan.so" CACHE FILEPATH "Vulkan loader")
+  endif()
+  find_package(Vulkan REQUIRED)
+  find_program(GLSLC glslc REQUIRED HINTS "${VULKAN_SDK}/bin")
+  # the shaders, GLSL -> SPIR-V at build time, each embedded as generated/vk_<name>_spv.h (gemm_cm64: gemm_cm.comp with 64-column tiles)
+  set(_vk_dir ${CMAKE_CURRENT_SOURCE_DIR}/vk)
+  set(_vk_gen ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  set(_vk_headers)
+  foreach(_spec "gemm:gemm:" "gemm_cm:gemm_cm:" "gemm_cm64:gemm_cm:-DCM_BN=64" "layernorm:layernorm:" "patch_post:patch_post:" "qkv_rope:qkv_rope:"
+                "rowops:rowops:" "softmax:softmax:")
+    string(REPLACE ":" ";" _parts "${_spec}")
+    list(GET _parts 0 _name)
+    list(GET _parts 1 _src)
+    list(LENGTH _parts _np)
+    set(_def "")
+    if(_np GREATER 2)
+      list(GET _parts 2 _def)
+    endif()
+    set(_spv ${_vk_gen}/vk_${_name}.spv)
+    set(_hdr ${_vk_gen}/vk_${_name}_spv.h)
+    add_custom_command(
+      OUTPUT ${_spv} ${_hdr}
+      COMMAND ${CMAKE_COMMAND} -E make_directory ${_vk_gen}
+      COMMAND ${GLSLC} ${_def} ${_vk_dir}/${_src}.comp -O --target-env=vulkan1.3 -o ${_spv}
+      COMMAND ${CMAKE_COMMAND} -DSPV=${_spv} -DHDR=${_hdr} -DNAME=vk_${_name} -P ${_vk_dir}/embed_spv.cmake
+      DEPENDS ${_vk_dir}/${_src}.comp ${_vk_dir}/common.glsl ${_vk_dir}/embed_spv.cmake
+      COMMENT "glslc ${_src}.comp ${_def}"
+      VERBATIM)
+    list(APPEND _vk_headers ${_hdr})
+  endforeach()
+  add_custom_target(strata_vit_vk_shaders DEPENDS ${_vk_headers})
+endif()
+
 option(STRATA_VIT_OWN_METAL "the own tower on a Mac's GPU (vit_metal.mm, Metal; macOS only)" OFF)
 set(_vit_metal OFF)
 if(APPLE AND (STRATA_VIT_OWN_METAL OR STRATA_VISION_METAL))
-  if(_vit_cuda OR _vit_hip OR _vit_sycl)
-    message(FATAL_ERROR "strata_vit_own: Metal is its own program, not together with CUDA, HIP or SYCL")
+  if(_vit_cuda OR _vit_hip OR _vit_sycl OR _vit_vulkan)
+    message(FATAL_ERROR "strata_vit_own: Metal is its own program, not together with CUDA, HIP, SYCL or Vulkan")
   endif()
   set(_vit_metal ON)
   # the kernels are embedded in the program as strings and compiled when the reader starts (nothing to ship beside it; the Command Line Tools have no
@@ -158,6 +202,14 @@ if(_vit_sycl)
   target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_GPU STRATA_VIT_SYCL)
   target_link_libraries(strata_vit_own INTERFACE $<LINK_ONLY:MKL::MKL_SYCL::BLAS>)     # INTERFACE + LINK_ONLY: the programs link oneMKL, nothing else compiles with its options
   target_link_options(strata_vit_own PUBLIC -fsycl)
+endif()
+
+if(_vit_vulkan)
+  target_sources(strata_vit_own PRIVATE vit_vulkan.cpp)
+  target_include_directories(strata_vit_own PRIVATE ${_vk_gen})
+  add_dependencies(strata_vit_own strata_vit_vk_shaders)
+  target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_GPU STRATA_VIT_VULKAN)
+  target_link_libraries(strata_vit_own PUBLIC Vulkan::Vulkan)
 endif()
 
 if(_vit_metal)

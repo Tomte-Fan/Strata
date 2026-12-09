@@ -1,0 +1,24 @@
+// Row-wise epilogues, one workgroup a row of n (vit_gpu.cu): op 0  x[r] += y[r] + bias (k_add_bias_res);  op 1  out[r] = gelu_tanh(y[r] + bias) into
+// `kind` (k_bias_gelu_cast);  op 2  y[r] += bias (k_add_bias);  op 3  out[r] = x[r] (float16 rows) into `kind`.
+#version 450
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint64_t x, y, bias, out_; int n, op, kind; } pc;
+void main() {
+    const uint base = gl_WorkGroupID.x * uint(pc.n), n = uint(pc.n);
+    F32 Y = F32(pc.y); F32 B = F32(pc.bias);
+    for (uint i = gl_LocalInvocationID.x; i < n; i += 256u) {
+        if (pc.op == 0) {
+            F32 X = F32(pc.x);
+            X.v[base + i] += Y.v[base + i] + B.v[i];
+        } else if (pc.op == 1) {
+            const float x = Y.v[base + i] + B.v[i];
+            const float g = 0.5 * x * (1.0 + tanh(clamp(0.79788456080286535587989211986876 * x * (1.0 + 0.044715 * x * x), -15.0, 15.0)));   // (tanh is exactly +-1 in float32 past +-9; the clamp keeps RADV's exp-based tanh finite)
+            st_kind(pc.out_, base + i, g, pc.kind);
+        } else if (pc.op == 2) {
+            Y.v[base + i] += B.v[i];
+        } else {
+            st_kind(pc.out_, base + i, float(F16(pc.x).v[base + i]), pc.kind);
+        }
+    }
+}

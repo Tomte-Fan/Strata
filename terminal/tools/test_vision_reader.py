@@ -163,6 +163,22 @@ class Choose(unittest.TestCase):
         self.assertIn("no GPU picture reader", r.note)
         self.assertEqual(VR.choose(d, "cpu", windows=False).exe.name, "strata-vision")
 
+    def test_the_vulkan_reader_is_the_gpu_reader_of_the_amd_vulkan_folder(self):
+        """The AMD Vulkan engine's folder: strata-vision-vulkan with the CPU reader behind it, on any card (its package lists "spirv", no gfx)."""
+        d = folder("strata-vision", "strata-vision-vulkan")
+        for ask in ("yes", "gpu"):
+            r = VR.choose(d, ask, windows=False, gpu_arch="gfx1100", archs=["spirv"])
+            self.assertEqual((r.mode, r.exe.name, r.cpu_exe.name), ("gpu", "strata-vision-vulkan", "strata-vision"), ask)
+        self.assertEqual(VR.choose(d, "cpu", windows=False, gpu_arch="gfx1100", archs=["spirv"]).exe.name, "strata-vision")
+        self.assertTrue(VR.is_amd_reader(d / "strata-vision-vulkan"))
+        self.assertTrue(VR.is_amd_reader("component:engine/strata-vision-hip.exe"))
+        self.assertFalse(VR.is_amd_reader(d / "strata-vision"))
+        self.assertFalse(VR.is_amd_reader("strata-vision-sycl"))
+        # no 700 MiB room in the run config for it: it is loaded before the engine, and the 700 would replace the Vulkan engine's own 1280 MiB reserve
+        self.assertFalse(VR.keeps_reader_room(d / "strata-vision-vulkan"))
+        self.assertTrue(VR.keeps_reader_room(d / "strata-vision-hip"))
+        self.assertTrue(VR.keeps_reader_room("strata-vision-sycl.exe"))
+
     def test_hip_present_gives_the_gpu_reader_with_the_cpu_one_to_fall_back_on(self):
         d = folder("strata-vision", "strata-vision-hip")
         for ask in ("yes", "on", "gpu"):

@@ -59,7 +59,8 @@ def sha256(path: Path) -> str:
 def wanted(path: Path) -> bool:
     name = path.name.lower()
     return (name.endswith((".dll", ".so", ".dylib", ".metallib")) or ".so." in name or name == "build.json"
-            or name.startswith("license") or name in ("strata-vision", "strata-vision.exe", "strata-vision-hip", "strata-vision-hip.exe"))   # the picture readers (CPU, AMD GPU) beside the engine
+            or name.startswith("license") or name in ("strata-vision", "strata-vision.exe", "strata-vision-hip", "strata-vision-hip.exe",
+                                                         "strata-vision-vulkan"))   # the picture readers (CPU, AMD GPU: HIP or Vulkan) beside the engine
 
 
 READER_NAMES = ("strata-vision", "strata-vision.exe")
@@ -235,7 +236,7 @@ def build(src: Path, backend: str, version: str, target: str, out: Path, *, entr
             manifest["notes"] = notes
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         if os.name != "nt":
-            for exe_name in (entrypoint, "strata-vision", "strata-vision-hip", *shape_engine.extra_programs(shape)):      # the programs setup starts (a shape's second program too): executable in the tar
+            for exe_name in (entrypoint, "strata-vision", "strata-vision-hip", "strata-vision-vulkan", *shape_engine.extra_programs(shape)):      # the programs setup starts (a shape's second program too): executable in the tar
                 if (staging / exe_name).is_file():
                     (staging / exe_name).chmod(0o755)
         ec.verify(ec.read_manifest(staging, component_id), full=True)

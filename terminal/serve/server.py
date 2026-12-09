@@ -3472,7 +3472,7 @@ class Vision:
             except (RuntimeError, OSError) as e:
                 text = str(e) + chr(10) + vision_log_tail(log, since=since)
                 if not vision_reader.retry_gpu_start(linux=sys.platform.startswith("linux"), arm=platform.machine().lower() in ("aarch64", "arm64"),
-                                                     hip="hip" in Path(str(args[0])).name.lower(), text=text, retries_done=retries,
+                                                     hip=vision_reader.is_amd_reader(args[0]), text=text, retries_done=retries,
                                                      next_start_s=time.monotonic() - first + vision_reader.CONTEXT_RETRY_WAIT_S):
                     if prof and retries:
                         print(f"vit-prof: GPU reader did not start after {retries} retries, {time.monotonic() - first:.2f} s", flush=True)
@@ -3498,7 +3498,7 @@ class Vision:
     def visible_cards(self):
         """(is it the AMD reader, the cards its environment shows it: CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES or None)."""
         args, _log, env = self.spawn
-        amd = "hip" in Path(str(args[0])).name.lower()
+        amd = vision_reader.is_amd_reader(args[0])
         return amd, (env if env is not None else os.environ).get("HIP_VISIBLE_DEVICES" if amd else "CUDA_VISIBLE_DEVICES")
 
     def use_cpu(self) -> bool:
@@ -4108,7 +4108,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args and vision_reader.keeps_reader_room(cfg["vision"].get("exe")):
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[strata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '

@@ -5,6 +5,7 @@
 #         [-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=native] [-DSTRATA_PORTABLE=OFF]
 #         [-DSTRATA_VISION_SYCL=ON -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx (oneAPI sourced; Linux)]
 #         [-DSTRATA_VISION_HIP=ON -DSTRATA_VISION_HIP_ARCHS="gfx1200;gfx1201" + the HIP compiler the engine build uses]
+#         [-DSTRATA_VISION_VULKAN=ON (Linux; glslc and the Vulkan headers: VULKAN_SDK or the distribution's packages)]
 #         [-DSTRATA_VISION_ORACLES=ON -DLLAMA_DIR=<a llama.cpp checkout at the pin, outside this repository>: also the test oracle that needs llama.cpp's
 #          mtmd (strata-vision-prep-oracle); nothing of it reaches strata-vision]
 #   cmake --build build-vision --target strata-vision
@@ -25,11 +26,15 @@ endif()
 set(LLAMA_DIR "" CACHE PATH "a llama.cpp checkout at the pin (engine/third_party/ggml/VERSION.txt), outside this repository: for the test oracle only (STRATA_VISION_ORACLES)")
 option(STRATA_VISION_CUDA "run the vision encoder on an NVIDIA GPU (our tower with cuBLAS)" OFF)
 option(STRATA_VISION_HIP "run the vision encoder on an AMD GPU (our tower with hipBLAS); the program is named strata-vision-hip" OFF)
+option(STRATA_VISION_VULKAN "run the vision encoder on an AMD Radeon through Vulkan (Mesa RADV, no ROCm; Linux; needs glslc); the program is named strata-vision-vulkan" OFF)
 option(STRATA_VISION_SYCL "run the vision encoder on an Intel GPU (our tower with oneMKL, needs the oneAPI icx/icpx compilers); the program is named strata-vision-sycl" OFF)
 set(STRATA_VISION_HIP_ARCHS "" CACHE STRING "the gfx architectures strata-vision-hip is compiled for (';'-separated)")
 option(STRATA_VISION_ORACLES "also build the llama.cpp-based test oracles (not part of any package)" OFF)
 if(STRATA_VISION_HIP AND STRATA_VISION_CUDA)
   message(FATAL_ERROR "strata-vision: STRATA_VISION_CUDA and STRATA_VISION_HIP are two different programs")
+endif()
+if(STRATA_VISION_VULKAN AND (STRATA_VISION_CUDA OR STRATA_VISION_HIP OR STRATA_VISION_SYCL))
+  message(FATAL_ERROR "strata-vision: STRATA_VISION_VULKAN is its own program: not together with CUDA, HIP or SYCL")
 endif()
 if(STRATA_VISION_SYCL AND (STRATA_VISION_CUDA OR STRATA_VISION_HIP))
   message(FATAL_ERROR "strata-vision: STRATA_VISION_SYCL is its own program: not together with CUDA or HIP")
@@ -91,6 +96,11 @@ if(STRATA_VISION_HIP)
 endif()
 if(APPLE AND STRATA_VISION_METAL)
   target_compile_definitions(strata-vision PRIVATE STRATA_VISION_METAL)
+endif()
+if(STRATA_VISION_VULKAN)
+  # the AMD Vulkan reader is its own program, beside the CPU reader "strata-vision" it falls back on (the AMD Vulkan engine's folder)
+  set_target_properties(strata-vision PROPERTIES OUTPUT_NAME strata-vision-vulkan)
+  target_compile_definitions(strata-vision PRIVATE STRATA_VISION_VULKAN)
 endif()
 if(STRATA_VISION_SYCL)
   # the Intel GPU reader is its own program too, beside the CPU reader "strata-vision" it falls back on

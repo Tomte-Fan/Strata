@@ -1,0 +1,33 @@
+// In place: a row of n float16 scores (row stride ld) becomes float16 probabilities; the row's padding n .. ld-1 becomes 0 (it is P V's inner dimension).
+// One workgroup a row; the row is read three times (maximum, sum, write), float32 throughout (vit_gpu.cu k_softmax_rows_long).
+#version 450
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint64_t s; int n, ld; } pc;
+shared float red[256];
+float wg_red(float x, bool mx) {
+    red[gl_LocalInvocationID.x] = x;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1u) {
+        if (gl_LocalInvocationID.x < o) {
+            const float u = red[gl_LocalInvocationID.x + o];
+            red[gl_LocalInvocationID.x] = mx ? max(red[gl_LocalInvocationID.x], u) : red[gl_LocalInvocationID.x] + u;
+        }
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+void main() {
+    F16 S = F16(pc.s);
+    const uint base = gl_WorkGroupID.x * uint(pc.ld), n = uint(pc.n), lid = gl_LocalInvocationID.x;
+    float m = -3.0e38;
+    for (uint j = lid; j < n; j += 256u) m = max(m, float(S.v[base + j]));
+    m = wg_red(m, true);
+    float sum = 0.0;
+    for (uint j = lid; j < n; j += 256u) sum += exp(float(S.v[base + j]) - m);
+    const float inv = 1.0 / wg_red(sum, false);
+    for (uint j = lid; j < n; j += 256u) S.v[base + j] = float16_t(exp(float(S.v[base + j]) - m) * inv);
+    for (uint j = n + lid; j < uint(pc.ld); j += 256u) S.v[base + j] = float16_t(0.0);
+}
