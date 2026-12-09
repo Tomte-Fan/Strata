@@ -349,7 +349,8 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
                 ok(f"The expert cache is sized from the graphics memory ({f'{carve:g} GB ' if carve > 0 else ''}carve-out + shared), not from the RAM.")
     if vision != "none":
         args += ["--vision"]
-        if VISION[vision]["reserve_mib"]:
+        from strata_control import vision_reader as VR
+        if VISION[vision]["reserve_mib"] and not (reader is not None and reader.mode == "gpu" and not VR.keeps_reader_room(reader.exe)):
             args += ["--vram-reserve-mib", str(VISION[vision]["reserve_mib"])]
         if vision == "gpu" and a.vram_reserve_mib is None and 0 < gpu.get("vram_gb", 0.0) <= 12.5:
             # a tip only (recommend, never force): on a 12 GB card the encoder's 700 MiB can leave ~200 MiB free
