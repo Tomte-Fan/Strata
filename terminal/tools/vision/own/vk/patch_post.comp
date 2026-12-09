@@ -1,0 +1,21 @@
+// x[t] += patch bias + the position table resized (bilinear, align corners) to the token's grid position (vit_gpu.cu k_patch_post).  One workgroup a token.
+#version 450
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint64_t x, bias, pos; int G, pw, ph, nbx, D; } pc;
+void main() {
+    const int t = int(gl_WorkGroupID.x), b = t / 4, r = t % 4, G = pc.G, D = pc.D;
+    const int ty = 2 * (b / pc.nbx) + r / 2, tx = 2 * (b % pc.nbx) + r % 2;
+    float sfx = float(pc.pw) / float(G), sfy = float(pc.ph) / float(G);
+    if (pc.pw > 1 && G > 1) sfx = float(pc.pw - 1) / float(G - 1);
+    if (pc.ph > 1 && G > 1) sfy = float(pc.ph - 1) / float(G - 1);
+    const float fy = float(ty) / sfy, fx = float(tx) / sfx;
+    int y0 = int(floor(fy)), x0 = int(floor(fx)), y1 = y0 + 1, x1 = x0 + 1;
+    y0 = clamp(y0, 0, G - 1); y1 = clamp(y1, 0, G - 1); x0 = clamp(x0, 0, G - 1); x1 = clamp(x1, 0, G - 1);
+    const float dy = clamp(fy - float(y0), 0.0, 1.0), dx = clamp(fx - float(x0), 0.0, 1.0);
+    const uint a = uint((y0 * G + x0) * D), bb = uint((y0 * G + x1) * D), c = uint((y1 * G + x0) * D), d = uint((y1 * G + x1) * D);
+    F32 X = F32(pc.x); F32 P = F32(pc.pos); F32 B = F32(pc.bias);
+    const uint xr = uint(t) * uint(D);
+    for (uint i = gl_LocalInvocationID.x; i < uint(D); i += 256u)
+        X.v[xr + i] += B.v[i] + (P.v[a + i] * (1.0 - dx) * (1.0 - dy) + P.v[bb + i] * dx * (1.0 - dy) + P.v[c + i] * (1.0 - dx) * dy + P.v[d + i] * dx * dy);
+}
