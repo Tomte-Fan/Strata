@@ -176,7 +176,8 @@ void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int 
     small(pc, grid((uint32_t) rows), "rms_quant", stream);
 }
 
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int block_len) {
+    if (block_len > 0) throw std::invalid_argument("df2_conv_quant: per-block conv positions (block_len) are not ported");
     if (H % 32 != 0) throw std::invalid_argument("df2_conv_quant: H must be a multiple of 32");
     PcSmall pc{};
     pc.mode = 2;
@@ -192,7 +193,8 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream) {
+                        float eps, void* xq, float* xd, void* stream, int block_len) {
+    if (block_len > 0) throw std::invalid_argument("df2_conv_rms_quant: per-block conv positions (block_len) are not ported");
     if (H > 3 * 1024 || H % 32 != 0) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     PcSmall pc{};
     pc.mode = 3;

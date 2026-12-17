@@ -36,4 +36,8 @@ void set_model_has_input_scale(bool) {}
 
 namespace strata::prefill::fp8_mxf_tc {
 bool wanted(int, int) { return false; }
+// engine 0.1.81: the FP16 expert-down image the mxf8f6f4 path asks for (moe_fp8_mxf_tc_absent.cpp's answers; that
+// file also defines quantize_act/experts, which this build's named-abort stubs already cover)
+void want_dm_f16(bool) {}
+bool dm_f16_used() { return false; }
 }  // namespace strata::prefill::fp8_mxf_tc

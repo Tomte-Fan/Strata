@@ -14,12 +14,16 @@ file(READ ${SPV} _bytes HEX)
 string(LENGTH "${_bytes}" _nhex)
 math(EXPR _len "${_nhex} / 2")
 
-# requiredSubgroupSize: walk the words for OpExecutionMode / OpExecutionModeId with mode 36 (SubgroupSize).
-string(LENGTH "${_bytes}" _cap)
+# requiredSubgroupSize: walk the words for OpExecutionMode / OpExecutionModeId with mode 36 (SubgroupSize).  Only the
+# module's first 16 KiB: SPIR-V's logical layout puts every OpExecutionMode right after the capabilities, extensions,
+# imports, memory model and entry points, ahead of the debug names, types and code.  Walking a whole multi-megabyte
+# module here took a quarter of an hour (every step expands the full string).
+file(READ ${SPV} _head LIMIT 16384 HEX)
+string(LENGTH "${_head}" _cap)
 set(_sgs "none")
 set(_i 0)
 while(_i LESS _cap)
-  string(SUBSTRING "${_bytes}" ${_i} 8 _word)
+  string(SUBSTRING "${_head}" ${_i} 8 _word)
   string(SUBSTRING "${_word}" 0 2 _b0)
   string(SUBSTRING "${_word}" 2 2 _b1)
   string(SUBSTRING "${_word}" 4 2 _b2)
@@ -30,13 +34,13 @@ while(_i LESS _cap)
     # operands: [1] entry point id, [2] execution model, [3] mode.  Look for mode 36 in word 3.
     math(EXPR _mi "${_i} + 24")
     if(_mi LESS _cap)
-      string(SUBSTRING "${_bytes}" ${_mi} 8 _mw)
+      string(SUBSTRING "${_head}" ${_mi} 8 _mw)
       string(SUBSTRING "${_mw}" 0 2 _m0)
       string(SUBSTRING "${_mw}" 2 2 _m1)
       if(_m0 STREQUAL "24" AND _m1 STREQUAL "00")     # 0x00000024 = 36 = SubgroupSize
         math(EXPR _vi "${_mi} + 8")
         if(_vi LESS _cap)
-          string(SUBSTRING "${_bytes}" ${_vi} 8 _vw)
+          string(SUBSTRING "${_head}" ${_vi} 8 _vw)
           string(SUBSTRING "${_vw}" 0 2 _v0)          # the size is 32 (0x20) or 64 (0x40): one byte
           if(_v0 STREQUAL "20")
             set(_sgs "32")

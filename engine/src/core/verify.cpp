@@ -2066,6 +2066,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
     if (hits.h_res != nullptr && hits.d_res != nullptr && hits.cache_base != nullptr) {
         const char* v_ar = std::getenv("STRATA_VERIFY_ALL_RESIDENT");
+#if defined(STRATA_GPU_VULKAN)
+        // Vulkan: the all-resident graph plans on the device (resident_plan) and writes blob pointers into the plan,
+        // where this backend needs VkDeviceAddresses, translated on the host (fixup_plan_ptrs: the expert cache spans
+        // several buffers).  The doorbell graph's host plan runs instead (every expert still computes in VRAM).
+        if (true)
+            strata::dispatch::note("init: all-resident graph declined: the Vulkan build plans on the host");
+        else
+#endif
         if (v_ar == nullptr || std::atoi(v_ar) != 0) {
             bool all_ok = true;
             for (int64_t l = lb_; l < le_ && all_ok; ++l) {

@@ -108,6 +108,8 @@
 #include "iq_gu_gs_spv.h"
 #include "iq_gu_gs_dot4_spv.h"
 #include "iq_down_f42_spv.h"
+#include "iq_down_gs_spv.h"
+#include "iq_down_gs_dot4_spv.h"
 #include "iq_down_f42_dot4_spv.h"
 #include "iq_down_spv.h"
 #include "iq_mmq_spv.h"
@@ -116,6 +118,8 @@
 #include "iq_gu_dot4_spv.h"
 #include "iq_down_dot4_spv.h"
 #include "iq_mmq_dot4_spv.h"
+#include "iq_mmq_big_spv.h"
+#include "iq_mmq_big_dot4_spv.h"
 #include "mmvq_dot4_spv.h"
 #include "mmvq_lds_dot4_spv.h"
 #include "mmvq_multi_dot4_spv.h"
@@ -166,6 +170,8 @@
 #include "ple_legacy_spv.h"
 #include "ple_iq4nl_spv.h"
 #include "router_top_spv.h"
+#include "router_generic_spv.h"
+#include "router_generic_fast_spv.h"
 #include "shexp_spv.h"
 #include "moe_combine_spv.h"
 #include "bf16_bulk_spv.h"
@@ -177,6 +183,8 @@
 #include "pf_convert_spv.h"
 #include "fused_group_spv.h"
 #include "pf_gemm_spv.h"
+#include "pf_gemm_big_spv.h"
+#include "pf_gemm_big_d2_spv.h"
 #include "pf_gr_spv.h"
 #include "pf_dequant_spv.h"
 #include "pf_ple_spv.h"
@@ -218,10 +226,16 @@
 #include "hostmap_probe_spv.h"
 #include "cm_probe_spv.h"
 #include "qsa_prompt_attn_spv.h"
+#include "qsa_prompt_attn_cm_spv.h"
 #include "iq_mmq_cm_spv.h"
 #include "iq_mmq_h11_spv.h"
+#include "gdn_chunk_spv.h"
+#include "gdn_chunk_prep_spv.h"
+#include "qsa_prompt_attn_r_spv.h"
+#include "qsa_prompt_attn_r16_spv.h"
 #include "pf_gemm_cm_spv.h"
 #include "pf_gemm_cm256_spv.h"
+#include "pf_gemm_red_spv.h"
 
 #include <algorithm>
 #include <atomic>
@@ -627,9 +641,11 @@ constexpr ShaderEntry kShaders[] = {
     {"iq_gu_ed", "iq_gu_ed", iq_gu_ed_spv, sizeof(iq_gu_ed_spv), false, 32, 256},   // iq_gu.comp -DIQ_GU_ED=1
     {"iq_gu_gs", "iq_gu_gs", iq_gu_gs_spv, sizeof(iq_gu_gs_spv), false, 32, 256},   // iq_gu.comp -DIQ_GU_GS=1
     {"iq_down_f42", "iq_down_f42", iq_down_f42_spv, sizeof(iq_down_f42_spv), false, 32, 256},   // iq_down.comp -DIQ_FMT=42
+    {"iq_down_gs", "iq_down_gs", iq_down_gs_spv, sizeof(iq_down_gs_spv), false, 32, 256},   // iq_down.comp -DIQ_DOWN_GS=1
     {"iq_down", "iq_down", iq_down_spv, sizeof(iq_down_spv), false, 32, 256},
     // the prompt's expert groups as int8 tiles (engine/experts.cpp's native_expert_i8): no subgroup operation
     {"iq_mmq", "iq_mmq", iq_mmq_spv, sizeof(iq_mmq_spv), false, 0, 256},
+    {"iq_mmq_big", "iq_mmq_big", iq_mmq_big_spv, sizeof(iq_mmq_big_spv), false, 0, 128},   // iq_mmq.comp -DMMQ_BIG=1
     // Token embedding (iq_kernels.cu's embed_rows_kernel / iq_dequant_f32): one 256-value block a workgroup,
     // no subgroup operation, so no pin.
     {"embed_rows", "embed_rows", embed_rows_spv, sizeof(embed_rows_spv), false, 0, 32},
@@ -706,6 +722,10 @@ constexpr ShaderEntry kShaders[] = {
     // is dim3(32,8), flattened here to 256 with subgroup 0 working).  shexp's double reduction is shared-memory
     // (this front-end has no 64-bit shuffle), so it does not pin; the rest are maps.
     {"router_top", "router_top", router_top_spv, sizeof(router_top_spv), false, 32, 256},
+    // router_top10.cu's generic router (Qwen4-35B-A3B's 256 / 8 on the q4_lite build): its reductions are shared-memory
+    // trees over 256 threads (double, no 64-bit shuffle here), so it pins nothing
+    {"router_generic", "router_generic", router_generic_spv, sizeof(router_generic_spv), false, 0, 256},
+    {"router_generic_fast", "router_generic_fast", router_generic_fast_spv, sizeof(router_generic_fast_spv), false, 32, 256},
     {"shexp", "shexp", shexp_spv, sizeof(shexp_spv), false, 0, 256},
     {"moe_combine", "moe_combine", moe_combine_spv, sizeof(moe_combine_spv), false, 0, 256},
     {"bf16_bulk", "bf16_bulk", bf16_bulk_spv, sizeof(bf16_bulk_spv), false, 0, 256},
@@ -743,6 +763,9 @@ constexpr ShaderEntry kShaders[] = {
     // The prompt GEMM: 16x64 a workgroup with the k axis in shared-memory steps; no subgroup operation
     // (the accumulate is per thread in FP32, in k order), so no pin.
     {"pf_gemm", "pf_gemm", pf_gemm_spv, sizeof(pf_gemm_spv), false, 0, 256},
+    // pf_gemm's TILE shape with a 128 x 128 tile (8 x 8 a thread) for a card without float16 matrices: the same k order
+    {"pf_gemm_big", "pf_gemm_big", pf_gemm_big_spv, sizeof(pf_gemm_big_spv), false, 32, 256},   // wave32: 2-7% on the 6900 XT
+    {"pf_gemm_big_d2", "pf_gemm_big_d2", pf_gemm_big_d2_spv, sizeof(pf_gemm_big_d2_spv), false, 32, 256},   // FP16 dot2 (VALVE)
     // The batched hyper-connection: gr_norm's block sum is CUDA's warp tree + leaders (a 32-lane xor
     // tree), so it PINS 32; the rest are elementwise maps.
     {"pf_gr", "pf_gr", pf_gr_spv, sizeof(pf_gr_spv), false, 32, 256},
@@ -802,6 +825,7 @@ constexpr ShaderEntry kShaders[] = {
     {"iq_gu_dot4", "iq_gu", iq_gu_dot4_spv, sizeof(iq_gu_dot4_spv), true, 32, 256},
     {"iq_down_dot4", "iq_down", iq_down_dot4_spv, sizeof(iq_down_dot4_spv), true, 32, 256},
     {"iq_mmq_dot4", "iq_mmq", iq_mmq_dot4_spv, sizeof(iq_mmq_dot4_spv), true, 0, 256},
+    {"iq_mmq_big_dot4", "iq_mmq_big", iq_mmq_big_dot4_spv, sizeof(iq_mmq_big_dot4_spv), true, 0, 128},
     {"mmvq_dot4", "mmvq", mmvq_dot4_spv, sizeof(mmvq_dot4_spv), true, 32, 256},
     {"mmvq_lds_dot4", "mmvq_lds", mmvq_lds_dot4_spv, sizeof(mmvq_lds_dot4_spv), true, 32, 256},
     {"mmvq_multi_dot4", "mmvq_multi", mmvq_multi_dot4_spv, sizeof(mmvq_multi_dot4_spv), true, 32, 256},
@@ -821,15 +845,23 @@ constexpr ShaderEntry kShaders[] = {
     {"iq_gu_ed_dot4", "iq_gu_ed", iq_gu_ed_dot4_spv, sizeof(iq_gu_ed_dot4_spv), true, 32, 256},
     {"iq_gu_gs_dot4", "iq_gu_gs", iq_gu_gs_dot4_spv, sizeof(iq_gu_gs_dot4_spv), true, 32, 256},
     {"iq_down_f42_dot4", "iq_down_f42", iq_down_f42_dot4_spv, sizeof(iq_down_f42_dot4_spv), true, 32, 256},
+    {"iq_down_gs_dot4", "iq_down_gs", iq_down_gs_dot4_spv, sizeof(iq_down_gs_dot4_spv), true, 32, 256},
     // the modules on cooperative matrices, after everything above (kFamilies counts positions): built only where the
     // device enabled VK_KHR_cooperative_matrix with the shapes they use (needs), always one subgroup of 32 (pin)
     {"cm_probe", "cm_probe", cm_probe_spv, sizeof(cm_probe_spv), false, 32, 32, kNeedCmS8 | kNeedCmF16},
     // the prompt's attention in one pass (no cooperative matrices: every device), its softmax reductions over 32 lanes
     {"qsa_prompt_attn", "qsa_prompt_attn", qsa_prompt_attn_spv, sizeof(qsa_prompt_attn_spv), false, 32, 256},
+    {"qsa_prompt_attn_cm", "qsa_prompt_attn_cm", qsa_prompt_attn_cm_spv, sizeof(qsa_prompt_attn_cm_spv), false, 32, 256, kNeedCmF16},
     {"iq_mmq_cm", "iq_mmq_cm", iq_mmq_cm_spv, sizeof(iq_mmq_cm_spv), false, 32, 256, kNeedCmS8},
     {"iq_mmq_h11", "iq_mmq_h11", iq_mmq_h11_spv, sizeof(iq_mmq_h11_spv), false, 32, 256, kNeedCmF16},
+    {"gdn_chunk", "gdn_chunk", gdn_chunk_spv, sizeof(gdn_chunk_spv), false, 32, 256, kNeedCmF16},
+    {"gdn_chunk_prep", "gdn_chunk", gdn_chunk_prep_spv, sizeof(gdn_chunk_prep_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=1
+    {"qsa_prompt_attn_r", "qsa_prompt_attn_r", qsa_prompt_attn_r_spv, sizeof(qsa_prompt_attn_r_spv), false, 32, 128, kNeedCmF16},
+    {"qsa_prompt_attn_r16", "qsa_prompt_attn_r", qsa_prompt_attn_r16_spv, sizeof(qsa_prompt_attn_r16_spv), false, 32, 128, kNeedCmF16},   // -DBL=16
     {"pf_gemm_cm", "pf_gemm_cm", pf_gemm_cm_spv, sizeof(pf_gemm_cm_spv), false, 32, 256, kNeedCmF16},
     {"pf_gemm_cm256", "pf_gemm_cm256", pf_gemm_cm256_spv, sizeof(pf_gemm_cm256_spv), false, 32, 256, kNeedCmF16},
+    // pf_gemm_cm's split-k partials summed in order (one element an invocation, no subgroup operation)
+    {"pf_gemm_red", "pf_gemm_red", pf_gemm_red_spv, sizeof(pf_gemm_red_spv), false, 0, 256},
 };
 constexpr int kShaderCount = static_cast<int>(sizeof(kShaders) / sizeof(kShaders[0]));
 constexpr int kFamilies[] = {0, 1, 3, 5, 6, 7};   // the generic twins; the dot4 variants are reached through them
@@ -1004,6 +1036,9 @@ struct Runtime {
     // VK_KHR_cooperative_matrix enabled, and which 16x16x16 subgroup shapes the device lists: int8 x int8 -> int32 and
     // float16 x float16 -> float32 (STRATA_VK_COOPMAT=0 leaves it off: the cm modules are then never built)
     bool cm = false, cm_s8 = false, cm_f16 = false;
+    // VK_VALVE_shader_mixed_float_dot_product enabled with float16 x float16 -> float32 (OpFDot2MixAcc32VALVE, RDNA2's
+    // v_dot2_f32_f16): pf_gemm_big's FP16 form (STRATA_VK_MIXDOT=0 leaves it off)
+    bool mixdot = false;
     bool idot = false;   // VK_KHR_shader_integer_dot_product enabled: the _dot4 twins of the i-quant modules run
     bool dev_coherent = false;   // VK_AMD_device_coherent_memory enabled: pinned host memory can be device-uncached
     PFN_vkGetMemoryHostPointerPropertiesEXT pfnGetMemoryHostPointerProperties = nullptr;
@@ -1864,6 +1899,28 @@ bool rt_init() {
         feats.pNext = &cm_e;
         denable.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     }
+#ifdef VK_VALVE_shader_mixed_float_dot_product   // headers 1.4.3xx; older ones build without it
+    VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE md_e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
+    {
+        const char* e = std::getenv("STRATA_VK_MIXDOT");
+        // only on a card without float16 matrices (RDNA2): its one user, pf_gemm_big, runs only there
+        if (!(e && e[0] == '0') && !g_rt.cm && have_dev(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME) &&
+            v12_q.shaderFloat16 == VK_TRUE) {
+            VkPhysicalDeviceShaderMixedFloatDotProductFeaturesVALVE md_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE};
+            VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+            f2.pNext = &md_q;
+            vkGetPhysicalDeviceFeatures2(g_rt.phys, &f2);
+            g_rt.mixdot = md_q.shaderMixedFloatDotProductFloat16AccFloat32 == VK_TRUE;
+        }
+    }
+    if (g_rt.mixdot) {
+        v12.shaderFloat16 = VK_TRUE;
+        md_e.shaderMixedFloatDotProductFloat16AccFloat32 = VK_TRUE;
+        md_e.pNext = feats.pNext;
+        feats.pNext = &md_e;
+        denable.push_back(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
+    }
+#endif
     // VK_AMD_device_coherent_memory: pinned host memory the GPU does not cache, so a dispatch can poll a word the CPU
     // raises (wait_spin.comp) and the CPU sees the GPU's stores without a fence.  STRATA_VK_HOST_UNCACHED=0: off.
     VkPhysicalDeviceCoherentMemoryFeaturesAMD dcm_e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COHERENT_MEMORY_FEATURES_AMD};
@@ -3706,6 +3763,7 @@ const PipelineInfo* pipeline_by_name(const char* family) {
 }
 
 bool device_has_hw_dot4() { return impl::g_rt.has_hw_dot4; }
+bool device_has_mixed_dot2() { return impl::g_ready && impl::g_rt.mixdot; }
 bool device_has_coopmat(bool s8, bool f16) { return impl::g_ready && (!s8 || impl::g_rt.cm_s8) && (!f16 || impl::g_rt.cm_f16) && impl::g_rt.cm; }
 namespace {
 std::mutex g_hwo_mu;

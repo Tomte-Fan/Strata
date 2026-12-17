@@ -52,6 +52,13 @@ void row_dot_multi(IQ w, IQ x, uint wrow, uint ycol[IQ_NC], int n, int lane, out
     else if (IQ_FMT == 22) { BODY(dot_iq2_s, 8, 2) } \
     else if (IQ_FMT == 12) { BODY(dot_q4_k, 16, 2) } \
     else if (IQ_FMT == 13) { BODY(dot_q5_k, 16, 2) } \
+    else if (IQ_FMT == 10) { BODY(dot_q2_k, 8, 1) } \
+    else if (IQ_FMT == 11) { BODY(dot_q3_k, 8, 1) } \
+    else if (IQ_FMT == 16) { BODY(dot_iq2_xxs, 8, 2) } \
+    else if (IQ_FMT == 17) { BODY(dot_iq2_xs, 8, 2) } \
+    else if (IQ_FMT == 19) { BODY(dot_iq1_s, 8, 1) } \
+    else if (IQ_FMT == 29) { BODY(dot_iq1_m, 8, 1) } \
+    else if (IQ_FMT == 14) { BODY(dot_q6_k, 32, 1) } \
     else if (IQ_FMT == 8) { BODY(dot_q8_0, 4, 2) } \
     else if (IQ_FMT == 7) { BODY##P(dot_q5_1, 2, 2) } \
     else { BODY(dot_q2_0, 2, 1) }
@@ -120,6 +127,12 @@ void dot_iq3_s_two(IQ w, IQ y, uint wrow, uint y0, uint y1, int kbx, int iqs, in
     else if (IQ_FMT == 22) { BODY(IQ_TWO_PLAIN, dot_iq2_s, 8, 2) } \
     else if (IQ_FMT == 12) { BODY(IQ_TWO_PLAIN, dot_q4_k, 16, 2) } \
     else if (IQ_FMT == 13) { BODY(IQ_TWO_PLAIN, dot_q5_k, 16, 2) } \
+    else if (IQ_FMT == 10) { BODY(IQ_TWO_PLAIN, dot_q2_k, 8, 1) } \
+    else if (IQ_FMT == 11) { BODY(IQ_TWO_PLAIN, dot_q3_k, 8, 1) } \
+    else if (IQ_FMT == 16) { BODY(IQ_TWO_PLAIN, dot_iq2_xxs, 8, 2) } \
+    else if (IQ_FMT == 17) { BODY(IQ_TWO_PLAIN, dot_iq2_xs, 8, 2) } \
+    else if (IQ_FMT == 19) { BODY(IQ_TWO_PLAIN, dot_iq1_s, 8, 1) } \
+    else if (IQ_FMT == 29) { BODY(IQ_TWO_PLAIN, dot_iq1_m, 8, 1) } \
     else if (IQ_FMT == 8) { BODY(IQ_TWO_PLAIN, dot_q8_0, 4, 2) } \
     else if (IQ_FMT == 7) { BODY(IQ_TWO_PREC, dot_q5_1, 2, 2) } \
     else { BODY(IQ_TWO_PLAIN, dot_q2_0, 2, 1) }
@@ -143,6 +156,12 @@ void dot_iq3_s_two(IQ w, IQ y, uint wrow, uint y0, uint y1, int kbx, int iqs, in
     else if (IQ_FMT == 22) { BODY(IQ_FOUR_PLAIN, dot_iq2_s, 8, 2) } \
     else if (IQ_FMT == 12) { BODY(IQ_FOUR_PLAIN, dot_q4_k, 16, 2) } \
     else if (IQ_FMT == 13) { BODY(IQ_FOUR_PLAIN, dot_q5_k, 16, 2) } \
+    else if (IQ_FMT == 10) { BODY(IQ_FOUR_PLAIN, dot_q2_k, 8, 1) } \
+    else if (IQ_FMT == 11) { BODY(IQ_FOUR_PLAIN, dot_q3_k, 8, 1) } \
+    else if (IQ_FMT == 16) { BODY(IQ_FOUR_PLAIN, dot_iq2_xxs, 8, 2) } \
+    else if (IQ_FMT == 17) { BODY(IQ_FOUR_PLAIN, dot_iq2_xs, 8, 2) } \
+    else if (IQ_FMT == 19) { BODY(IQ_FOUR_PLAIN, dot_iq1_s, 8, 1) } \
+    else if (IQ_FMT == 29) { BODY(IQ_FOUR_PLAIN, dot_iq1_m, 8, 1) } \
     else if (IQ_FMT == 8) { BODY(IQ_FOUR_PLAIN, dot_q8_0, 4, 2) } \
     else if (IQ_FMT == 7) { BODY(IQ_FOUR_PREC, dot_q5_1, 2, 2) } \
     else { BODY(IQ_FOUR_PLAIN, dot_q2_0, 2, 1) }
@@ -318,3 +337,73 @@ void row_dot_40_sub8(IQ w, IQ x, uint wrow, uint ycol[IQ_NC], int n, int t, out 
         r[c] = v;
     }
 }
+
+// ---- Qwen4-35B-A3B's rows (n_embd 2048, n_ff 512): gate/up rows of 64 calls (the i-quants, IQ4_XS, Q2_K, Q3_K) or 128
+// (Q4_K, Q5_K), down rows of 16 (the i-quants, IQ4_XS, Q2_K, Q3_K, Q2_0), 32 (Q4_K, Q5_K, IQ4_NL) or 64 (Q6_K, Q8_0) calls.
+// IQ_SUB_ROW(NAME, LN, CALLS) defines a row dot on LN lanes (8 or 16) for a row of exactly CALLS calls: lane t (0..LN-1)
+// plays the 32-lane warp's lanes v = t + j LN (j < 32 / LN), each adding its calls v, v + 32, ... in that lane's order (a
+// lane with no call keeps its 0), then the xor tree's steps 16 .. LN as adds between those sums in the tree's order, and
+// the rest (LN / 2 .. 1) as shuffles: every add the 32-lane row_dot_multi makes, so the same bits.  Every call of a lane
+// goes out with nothing between them for one entry (the format chosen once, as IQ_ONE_FMT does for the 80-call rows);
+// two to four entries take acc_call's per-call form (a full unroll per format for them made the modules 5-6 MB).
+#define IQ_SUB_VL(LN) (32 / (LN))
+#define IQ_SUB_NI(CALLS) ((CALLS) < 32 ? 1 : (CALLS) / 32)
+#define IQ_SUB_ONE(DOT, IPB, STEP) \
+    for (int j_ = 0; j_ < IQ_SUB_VL(IQ_SUB_LN); ++j_) \
+        if (j_ * IQ_SUB_LN < IQ_SUB_CALLS) \
+            for (int i_ = 0; i_ < IQ_SUB_NI(IQ_SUB_CALLS); ++i_) IQ_ONE(DOT, IPB, STEP, t + j_ * IQ_SUB_LN + 32 * i_, s1[j_]);
+#define IQ_SUB_ONEP(DOT, IPB, STEP) \
+    for (int j_ = 0; j_ < IQ_SUB_VL(IQ_SUB_LN); ++j_) \
+        if (j_ * IQ_SUB_LN < IQ_SUB_CALLS) \
+            for (int i_ = 0; i_ < IQ_SUB_NI(IQ_SUB_CALLS); ++i_) IQ_ONE_P(DOT, IPB, STEP, t + j_ * IQ_SUB_LN + 32 * i_, s1[j_]);
+#define IQ_SUB_ROW(NAME) \
+void NAME(IQ w, IQ x, uint wrow, uint ycol[IQ_NC], int n, int t, out float r[IQ_NC]) { \
+    if (n == 1) { \
+        float s1[IQ_SUB_VL(IQ_SUB_LN)]; \
+        for (int j = 0; j < IQ_SUB_VL(IQ_SUB_LN); ++j) s1[j] = 0.0f; \
+        IQ_ONE_FMT(IQ_SUB_ONE) \
+        for (int o = 16; o >= IQ_SUB_LN; o >>= 1) \
+            for (int j = 0; j < o / IQ_SUB_LN; ++j) s1[j] = s1[j] + s1[j + o / IQ_SUB_LN]; \
+        float v = s1[0]; \
+        for (int o = IQ_SUB_LN / 2; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o)); \
+        r[0] = v; \
+        for (int c = 1; c < IQ_NC; ++c) r[c] = 0.0f; \
+        return; \
+    } \
+    float s4[IQ_SUB_VL(IQ_SUB_LN)][IQ_NC]; \
+    for (int j = 0; j < IQ_SUB_VL(IQ_SUB_LN); ++j) { \
+        for (int c = 0; c < IQ_NC; ++c) s4[j][c] = 0.0f; \
+        if (j * IQ_SUB_LN < IQ_SUB_CALLS) \
+            for (int i = 0; i < IQ_SUB_NI(IQ_SUB_CALLS); ++i) { \
+                float a_[IQ_NC]; \
+                for (int c = 0; c < IQ_NC; ++c) a_[c] = s4[j][c]; \
+                acc_call(w, x, wrow, ycol, n, t + j * IQ_SUB_LN + 32 * i, a_); \
+                for (int c = 0; c < IQ_NC; ++c) s4[j][c] = a_[c]; \
+            } \
+    } \
+    for (int c = 0; c < IQ_NC; ++c) { \
+        float u[IQ_SUB_VL(IQ_SUB_LN)]; \
+        for (int j = 0; j < IQ_SUB_VL(IQ_SUB_LN); ++j) u[j] = s4[j][c]; \
+        for (int o = 16; o >= IQ_SUB_LN; o >>= 1) \
+            for (int j = 0; j < o / IQ_SUB_LN; ++j) u[j] = u[j] + u[j + o / IQ_SUB_LN]; \
+        float v = u[0]; \
+        for (int o = IQ_SUB_LN / 2; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o)); \
+        r[c] = c < n ? v : 0.0f; \
+    } \
+}
+#define IQ_SUB_LN 16
+#define IQ_SUB_CALLS 64
+IQ_SUB_ROW(row_dot_64_sub16)
+#undef IQ_SUB_CALLS
+#define IQ_SUB_CALLS 128
+IQ_SUB_ROW(row_dot_128_sub16)
+#undef IQ_SUB_CALLS
+#undef IQ_SUB_LN
+#define IQ_SUB_LN 8
+#define IQ_SUB_CALLS 16
+IQ_SUB_ROW(row_dot_16_sub8)
+#undef IQ_SUB_CALLS
+#define IQ_SUB_CALLS 32
+IQ_SUB_ROW(row_dot_32_sub8)
+#undef IQ_SUB_CALLS
+#undef IQ_SUB_LN

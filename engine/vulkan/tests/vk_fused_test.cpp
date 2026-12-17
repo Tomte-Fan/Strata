@@ -35,8 +35,8 @@ void* dev(size_t bytes) {
     return p;
 }
 
-void run_case(int gu_t, int d_t, int tokens) {
-    const int n_embd = 2560, n_ff = 640, NE = 512, K = 8, NB = 16;
+void run_case(int gu_t, int d_t, int tokens, int n_embd = 2560, int n_ff = 640) {
+    const int NE = 512, K = 8, NB = 16;
     const strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(gu_t, d_t, n_embd, n_ff);
     std::mt19937 rng(uint32_t(gu_t * 131 + d_t * 7 + tokens));
     const int64_t n = (int64_t) tokens * K;
@@ -184,6 +184,21 @@ int main() {
     run_case(23, 20, 4000);                    // its IQ4_XS gate/up layer
     run_case(22, 42, 4000);                    // IQ2_S gate/up, Q2_0 down
     run_case(18, 42, 4000);                    // IQ3_XXS gate/up, Q2_0 down
+    // Qwen4-35B-A3B's Unsloth files (n_embd 2048, n_ff 512): UD-Q4_K_XL's three pairs, UD-IQ4_XS's IQ4_XS / Q4_K
+    run_case(12, 13, 4000, 2048, 512);
+    run_case(12, 14, 4000, 2048, 512);
+    run_case(13, 14, 4000, 2048, 512);
+    run_case(23, 12, 4000, 2048, 512);
+    run_case(10, 11, 4000, 2048, 512);   // ISTA-DASLab's K-quant GGUFs
+    run_case(11, 10, 4000, 2048, 512);
+    run_case(23, 11, 4000, 2048, 512);
+    run_case(11, 23, 4000, 2048, 512);
+    run_case(23, 23, 4000, 2048, 512);
+    run_case(16, 21, 4000, 2048, 512);   // GSQ-RCO's IQ files
+    run_case(17, 17, 4000, 2048, 512);
+    run_case(19, 16, 4000, 2048, 512);
+    run_case(29, 22, 4000, 2048, 512);
+    run_case(21, 18, 4000, 2048, 512);
     std::printf("vk_fused_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

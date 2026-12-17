@@ -23,10 +23,13 @@ int main(int argc, char** argv) {
     const int only = argc > 4 ? std::atoi(argv[4]) : -1;
     const int grid_groups = argc > 5 ? std::atoi(argv[5]) : 0;
     const bool i8 = std::getenv("BENCH_I8") != nullptr;   // native_expert_i8 (the prompt's int8 tiles) in place of grouped
-    const int n_embd = 2560, n_ff = 640, cap_groups = 32, cap_entries = 1024;
+    // BENCH_EMBD / BENCH_FF: other shapes (Qwen4-35B-A3B: 2048 / 512)
+    const int n_embd = std::getenv("BENCH_EMBD") ? std::atoi(std::getenv("BENCH_EMBD")) : 2560;
+    const int n_ff = std::getenv("BENCH_FF") ? std::atoi(std::getenv("BENCH_FF")) : 640;
+    const int cap_groups = 96, cap_entries = 8192;
     const strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(gu_t, d_t, n_embd, n_ff);
     std::mt19937 rng(1);
-    const int max_groups = 24;
+    const int max_groups = 80;
     std::vector<unsigned char> hb((size_t) max_groups * L.bytes);
     for (auto& b : hb) b = (unsigned char) (rng() & 0x3F);
     // sets of blobs past the last-level cache (the XTX's 96 MB Infinity Cache): call r reads set r % nsets, so its
@@ -63,7 +66,8 @@ int main(int argc, char** argv) {
     event_create(&e1);
     std::printf("gate/up %d, down %d, %.2f MB a blob\n", gu_t, d_t, L.bytes / 1e6);
     struct Case { int ng, per; } cases[] = {{1, 1}, {4, 1}, {10, 1}, {16, 1}, {10, 2}, {24, 1},
-                                     {16, 8}, {16, 16}, {16, 32}, {16, 64}};   // the last four: prompt groups
+                                     {16, 8}, {16, 16}, {16, 32}, {16, 64}, {8, 128}, {80, 16}, {80, 32}, {80, 64},   // prompt groups
+                                     {80, 1}, {80, 2}, {80, 4}, {80, 8}};      // a short prompt's layer (Qwen4, 64-256 tokens)
     for (int ci = 0; ci < int(sizeof cases / sizeof cases[0]); ++ci) {
         if (only >= 0 && ci != only) continue;
         const Case& c = cases[ci];
@@ -98,7 +102,9 @@ int main(int argc, char** argv) {
         event_elapsed_ms(&ms, e0, e1);
         const double us = 1000.0 * ms / reps;
         const double bytes = double(c.ng) * double(L.bytes);
-        std::printf("  %2d groups x %d entries: %7.1f us  %6.0f GB/s\n", c.ng, c.per, us, bytes / (us * 1e3));
+        const double ops = 2.0 * double(c.ng) * double(c.per) * 3.0 * double(n_embd) * double(n_ff);   // gate, up, down
+        std::printf("  %2d groups x %d entries: %7.1f us  %6.0f GB/s  %5.2f TOPS\n", c.ng, c.per, us, bytes / (us * 1e3),
+                    ops / (us * 1e6));
     }
     return 0;
 }

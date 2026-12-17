@@ -1,0 +1,152 @@
+// router_generic.comp - kernels::router_top10 (src/kernels/cuda/router_top10.cu router_top10_kernel): the MoE router for a
+// shape other than Flash-Next's 512 / 10 (Qwen4-35B-A3B: 256 experts, top 8).  HIP runs its fast kernel
+// (router_top10_fast_kernel), whose comment records it bitwise this one.
+//
+// One workgroup a token, 256 invocations, n_expert <= 512 (two experts an invocation at most), k <= 32:
+//   p   = softmax(logits) over ALL experts: the max (an exact float tree), exp((double) l - (double) max) once an expert,
+//         their sum in DOUBLE on one invocation in ascending order, inv = (float) (1 / sum), p[e] = (float) (ex[e] * inv)
+//   ids = k passes of an argmax over the experts not yet taken, a tie to the lower index (a stable descending top-k)
+//   w   = p[ids] / max(sum(p[ids]) in double, 2^-14), each division in double
+// A rank whose argmax finds no expert (every p left NaN) writes nothing, as CUDA.  exp is exp_neg below (this front-end
+// has no double exp), within an ulp of a double, which the float rounding of p hides except near a rounding boundary.
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_spirv_intrinsics : require
+// float denormals kept (SPV_KHR_float_controls DenormPreserve, 32-bit): the reference keeps a subnormal p, and a top-k
+// of a very peaked row can pick one (vk_moe_test's "wide" case); RADV flushes fp32 denormals otherwise
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_tok;
+    int n_expert;   // 65 .. 512
+    int k;          // 1 .. 32
+    int pad0;
+    uint64_t logits, ids, weights;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+
+// a / b correctly rounded, as CUDA's and HIP's double `/`: SPIR-V lets a double division be 2.5 ulp off, and RADV's
+// was far enough off that a float rounding moved for most weights (vk_moe_test).  The reciprocal is refined to
+// double precision with two Newton steps, then the quotient gets one remainder correction (Markstein): correctly
+// rounded for the normal operands here (a sum of exponentials >= 1, a weight sum clamped to >= 2^-14).
+double div_rn(double a, double b) {
+    precise double y = 1.0 / b;
+    precise double e = fma(-b, y, 1.0);
+    y = fma(y, e, y);
+    e = fma(-b, y, 1.0);
+    y = fma(y, e, y);
+    precise double q = a * y;
+    precise double r = fma(-b, q, a);
+    return fma(r, y, q);
+}
+
+// exp(x) for x <= 0 without a division (exp_d in fp64_exp.glsl divides by n in its series and takes 1 / 2^k, and a
+// SPIR-V double division need not be correctly rounded - on RADV the router's weights moved by a float ulp): k = round(x /
+// ln 2) (|r| <= ln2/2, ln 2 split in two so r is exact to double), the Taylor series to 1/17! in Horner form on fma, and
+// 2^k built from its exponent bits.  Within an ulp or so of a double; below 2^-1022 the result is 0, which every use
+// here rounds to anyway (a float p of such an expert is 0).
+const double kInvFact[18] = double[18](1.0lf, 1.0lf, 0.5lf, 0.16666666666666666lf, 0.041666666666666664lf, 0.008333333333333333lf, 0.001388888888888889lf, 0.0001984126984126984lf, 2.48015873015873e-05lf, 2.7557319223985893e-06lf, 2.755731922398589e-07lf, 2.505210838544172e-08lf, 2.08767569878681e-09lf, 1.6059043836821613e-10lf, 1.1470745597729725e-11lf, 7.647163731819816e-13lf, 4.779477332387385e-14lf, 2.8114572543455206e-15lf);
+double exp_neg(double x) {
+    if (x < -708.0) return 0.0;
+    const double kd = floor(x * 1.4426950408889634 + 0.5);
+    precise double r = fma(-kd, 6.93147180369123816490e-01, x);
+    r = fma(-kd, 1.90821492927058770002e-10, r);
+    precise double p = kInvFact[17];
+    for (int n = 16; n >= 0; --n) p = fma(p, r, kInvFact[n]);
+    const int k = int(kd);   // -1022 .. 0 here
+    return p * packDouble2x32(uvec2(0u, uint(k + 1023) << 20));
+}
+
+#define NT 256
+#define MAXE 512
+shared double s_ex[MAXE];
+shared float s_p[MAXE];
+shared uint s_taken[MAXE];
+shared float s_v[NT];
+shared int s_i[NT];
+shared float s_inv;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint tok = gl_WorkGroupID.x;
+    if (int(tok) >= pc.n_tok) return;
+    const int ne = pc.n_expert, k = pc.k;
+    F32 l = F32(pc.logits + uint64_t(tok) * uint64_t(ne) * 4ul);
+    I32 ids = I32(pc.ids + uint64_t(tok) * uint64_t(k) * 4ul);
+    F32 w = F32(pc.weights + uint64_t(tok) * uint64_t(k) * 4ul);
+    const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+
+    // the max: fmaxf is exact and order-free
+    float mx = NEG_INF;
+    for (int e = int(tid); e < ne; e += NT) mx = max(mx, l.f[e]);
+    s_v[tid] = mx;
+    barrier();
+    for (uint s = NT / 2u; s > 0u; s >>= 1u) {
+        if (tid < s) s_v[tid] = max(s_v[tid], s_v[tid + s]);
+        barrier();
+    }
+    mx = s_v[0];
+    barrier();
+
+    for (int e = int(tid); e < ne; e += NT) {
+        s_ex[e] = exp_neg(double(l.f[e]) - double(mx));
+        s_taken[e] = 0u;
+    }
+    barrier();
+    if (tid == 0u) {   // ascending, on one invocation: the reference's order
+        double sum = 0.0;
+        for (int e = 0; e < ne; ++e) sum += s_ex[e];
+        // inv is a FLOAT in the reference, and its rounding is part of every p.  It goes through shared memory:
+        // computed in place, RADV folds double(float(q)) back to q (even with `precise`) and most p move by an ulp
+        // (vk_moe_test's router_top10 cases)
+        s_inv = float(div_rn(1.0, sum));
+    }
+    barrier();
+    const float inv = s_inv;
+    for (int e = int(tid); e < ne; e += NT) s_p[e] = float(s_ex[e] * double(inv));
+    barrier();
+
+    for (int i = 0; i < k; ++i) {
+        float bv = NEG_INF;
+        int bi = ne;   // a sentinel that loses to every real index
+        for (int e = int(tid); e < ne; e += NT) {
+            if (s_taken[e] != 0u) continue;
+            const float pe = s_p[e];
+            if (pe > bv) { bv = pe; bi = e; }
+        }
+        s_v[tid] = bv;
+        s_i[tid] = bi;
+        barrier();
+        for (uint s = NT / 2u; s > 0u; s >>= 1u) {
+            if (tid < s) {
+                const float ov = s_v[tid + s];
+                const int oi = s_i[tid + s];
+                const float v = s_v[tid];
+                const int ix = s_i[tid];
+                if (ov > v || (ov == v && oi < ix)) { s_v[tid] = ov; s_i[tid] = oi; }
+            }
+            barrier();
+        }
+        if (tid == 0u && s_i[0] < ne) {
+            ids.i[i] = s_i[0];
+            w.f[i] = s_v[0];
+            s_taken[s_i[0]] = 1u;
+        }
+        barrier();
+    }
+    memoryBarrierBuffer();
+    barrier();
+    if (tid == 0u) {   // renormalise with ggml's lower clamp, in order
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) s += double(w.f[i]);
+        const double sc = max(s, 6.103515625e-05);   // 2^-14
+        for (int i = 0; i < k; ++i) w.f[i] = float(div_rn(double(w.f[i]), sc));
+    }
+}

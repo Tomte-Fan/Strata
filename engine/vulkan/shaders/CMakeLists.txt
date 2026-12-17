@@ -106,6 +106,8 @@ set(STRATA_SHADER_SOURCES
   # the MoE block - the 512/10 router, the shared expert's elementwise kernels, the combine, the
   # f32->bf16 bulk image and the handoff doorbell
   router_top.comp
+  router_generic.comp
+  router_generic_fast.comp
   shexp.comp
   moe_combine.comp
   bf16_bulk.comp
@@ -122,6 +124,7 @@ set(STRATA_SHADER_SOURCES
   fused_group.comp
   # the prompt's batched projection (the GEMM seam)
   pf_gemm.comp
+  pf_gemm_big.comp
   # the hyper-connection's batched kernels (broadcast, norm, silu, mix, write)
   pf_gr.comp
   # native GGUF blocks -> BF16 for the prompt's quantized-weight GEMMs
@@ -162,12 +165,19 @@ set(STRATA_SHADER_SOURCES
   cm_probe.comp
   # the prompt's QSA attention in one pass per (query, KV head): an online softmax over the query's own cells
   qsa_prompt_attn.comp
+  # the same on the FLOAT16 matrix cores (HIP's prompt_attn_wmma design, FLOAT32-level by split parts)
+  qsa_prompt_attn_cm.comp
+  # the same with its operands in registers (int8 pools, 8 or fewer heads a KV head); _r16: RDNA3's B operand order
+  qsa_prompt_attn_r.comp
   # the prompt's expert products on cooperative matrices (iq_mmq.comp's int8 tiles on the matrix cores)
   iq_mmq_cm.comp
   # the IQ3_S / IQ3_XXS / IQ2_S gate/up products in FLOAT16 on the matrix cores (HIP's native_h11p_kernel design)
   iq_mmq_h11.comp
   # the prompt's FP16 GEMM on the matrix cores (pf_gemm.comp's mode 1; 128 x 128 tile, pf_gemm_cm256 128 x 256)
   pf_gemm_cm.comp
+  pf_gemm_red.comp
+  # the prompt's GDN recurrence in chunks of 16 tokens on the FLOAT16 matrix cores (HIP's gfx12 chunked scan; gdn_chunk_prep: its T / P)
+  gdn_chunk.comp
 )
 
 # iq_dots includes the generated codebook table and the shared dot transcription; a change to either must
@@ -223,7 +233,7 @@ foreach(src ${STRATA_SHADER_SOURCES})
   add_custom_command(
     OUTPUT ${spv} ${hdr}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
-    COMMAND ${GLSLC} "${CMAKE_CURRENT_SOURCE_DIR}/${src}" -O --target-env=vulkan1.2 -o "${spv}"
+    COMMAND ${GLSLC} ${STRATA_VK_GEO_DEFS} "${CMAKE_CURRENT_SOURCE_DIR}/${src}" -O --target-env=vulkan1.2 -o "${spv}"
     COMMAND ${CMAKE_COMMAND}
       -DSPV=${spv} -DHDR=${hdr} -DNAME=${base} -DSPIRVDIS=${SPIRV_DIS}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spv.cmake"
@@ -238,7 +248,7 @@ foreach(base ${STRATA_DOT4_VARIANTS})
   add_custom_command(
     OUTPUT ${spv} ${hdr}
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
-    COMMAND ${GLSLC} -DSTRATA_DOT4_HW=1 "${CMAKE_CURRENT_SOURCE_DIR}/${base}.comp" -O --target-env=vulkan1.2 -o "${spv}"
+    COMMAND ${GLSLC} ${STRATA_VK_GEO_DEFS} -DSTRATA_DOT4_HW=1 "${CMAKE_CURRENT_SOURCE_DIR}/${base}.comp" -O --target-env=vulkan1.2 -o "${spv}"
     COMMAND ${CMAKE_COMMAND}
       -DSPV=${spv} -DHDR=${hdr} -DNAME=${base}_dot4 -DSPIRVDIS=${SPIRV_DIS}
       -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spv.cmake"
@@ -252,8 +262,8 @@ endforeach()
 # (name_dot4): mmvq_lds is mmvq.comp with the activations staged in shared memory (-DMMVQ_LDS=1).
 # df2_gemm.comp's shapes (DF2_CFG, see the shader): the plain build is DF2_CFG 2 (Q4, 2 subgroups x 2 rows).
 set(STRATA_DEFINE_VARIANTS "mmvq_lds\;mmvq\;-DMMVQ_LDS=1" "mmvq_multi\;mmvq\;-DMMVQ_MULTI=8" "mmvq_m1\;mmvq\;-DMMVQ_MULTI=1" "mmvq_m2\;mmvq\;-DMMVQ_MULTI=2" "mmvq_m4\;mmvq\;-DMMVQ_MULTI=4" "mmvq_m3\;mmvq\;-DMMVQ_MULTI=3" "mmvq_m5\;mmvq\;-DMMVQ_MULTI=5" "mmvq_m6\;mmvq\;-DMMVQ_MULTI=6" "df2_gemm_q4r1\;df2_gemm\;-DDF2_CFG=1"
-    "df2_gemm_q8r1\;df2_gemm\;-DDF2_CFG=3" "df2_gemm_q8r2\;df2_gemm\;-DDF2_CFG=4" "df2_gemm_q8r4\;df2_gemm\;-DDF2_CFG=5" "iq_gu_ed\;iq_gu\;-DIQ_GU_ED=1" "iq_gu_gs\;iq_gu\;-DIQ_GU_GS=1" "iq_down_f42\;iq_down\;-DIQ_FMT=42" "rdna_gr_up\;rdna_gr\;-DRDNA_GR_UP=1" "sampler_split_merge\;sampler_split\;-DSAMPLER_MERGE=1" "df2_small_m0\;df2_small\;-DDF2_SMALL_MODE=0" "df2_small_m1\;df2_small\;-DDF2_SMALL_MODE=1" "df2_small_m2\;df2_small\;-DDF2_SMALL_MODE=2" "df2_small_m3\;df2_small\;-DDF2_SMALL_MODE=3" "df2_small_m4\;df2_small\;-DDF2_SMALL_MODE=4" "df2_small_m5\;df2_small\;-DDF2_SMALL_MODE=5" "df2_small_m6\;df2_small\;-DDF2_SMALL_MODE=6" "df2_small_m7\;df2_small\;-DDF2_SMALL_MODE=7"
-    "gr_q8_down_p1\;gr_q8\;-DGRQ8_CFG=1" "gr_q8_down_p2\;gr_q8\;-DGRQ8_CFG=2" "gr_q8_down_p4\;gr_q8\;-DGRQ8_CFG=4" "gr_q8_up_p1\;gr_q8\;-DGRQ8_CFG=17" "gr_q8_up_p2\;gr_q8\;-DGRQ8_CFG=18" "gr_q8_up_p4\;gr_q8\;-DGRQ8_CFG=20" "gr_q8_up_p8\;gr_q8\;-DGRQ8_CFG=24" "gr_q8_mid\;gr_q8\;-DGRQ8_CFG=40" "bf16_gemv_multi\;bf16_gemv\;-DBF16_MULTI=1" "kv_stream_reset\;kv_stream\;-DKV_MODE=0" "kv_stream_resolve\;kv_stream\;-DKV_MODE=1" "kv_stream_copy\;kv_stream\;-DKV_MODE=2" "wait_spin_atomic\;wait_spin\;-DWAIT_ATOMIC=1" "pf_gemm_cm256\;pf_gemm_cm\;-DCM_BN=256")
+    "df2_gemm_q8r1\;df2_gemm\;-DDF2_CFG=3" "df2_gemm_q8r2\;df2_gemm\;-DDF2_CFG=4" "df2_gemm_q8r4\;df2_gemm\;-DDF2_CFG=5" "iq_gu_ed\;iq_gu\;-DIQ_GU_ED=1" "iq_gu_gs\;iq_gu\;-DIQ_GU_GS=1" "iq_down_gs\;iq_down\;-DIQ_DOWN_GS=1" "gdn_chunk_prep\;gdn_chunk\;-DGDN_PREP=1" "qsa_prompt_attn_r16\;qsa_prompt_attn_r\;-DBL=16" "iq_down_f42\;iq_down\;-DIQ_FMT=42" "rdna_gr_up\;rdna_gr\;-DRDNA_GR_UP=1" "sampler_split_merge\;sampler_split\;-DSAMPLER_MERGE=1" "df2_small_m0\;df2_small\;-DDF2_SMALL_MODE=0" "df2_small_m1\;df2_small\;-DDF2_SMALL_MODE=1" "df2_small_m2\;df2_small\;-DDF2_SMALL_MODE=2" "df2_small_m3\;df2_small\;-DDF2_SMALL_MODE=3" "df2_small_m4\;df2_small\;-DDF2_SMALL_MODE=4" "df2_small_m5\;df2_small\;-DDF2_SMALL_MODE=5" "df2_small_m6\;df2_small\;-DDF2_SMALL_MODE=6" "df2_small_m7\;df2_small\;-DDF2_SMALL_MODE=7"
+    "gr_q8_down_p1\;gr_q8\;-DGRQ8_CFG=1" "gr_q8_down_p2\;gr_q8\;-DGRQ8_CFG=2" "gr_q8_down_p4\;gr_q8\;-DGRQ8_CFG=4" "gr_q8_up_p1\;gr_q8\;-DGRQ8_CFG=17" "gr_q8_up_p2\;gr_q8\;-DGRQ8_CFG=18" "gr_q8_up_p4\;gr_q8\;-DGRQ8_CFG=20" "gr_q8_up_p8\;gr_q8\;-DGRQ8_CFG=24" "gr_q8_mid\;gr_q8\;-DGRQ8_CFG=40" "bf16_gemv_multi\;bf16_gemv\;-DBF16_MULTI=1" "kv_stream_reset\;kv_stream\;-DKV_MODE=0" "kv_stream_resolve\;kv_stream\;-DKV_MODE=1" "kv_stream_copy\;kv_stream\;-DKV_MODE=2" "wait_spin_atomic\;wait_spin\;-DWAIT_ATOMIC=1" "pf_gemm_cm256\;pf_gemm_cm\;-DCM_BN=256" "iq_mmq_big\;iq_mmq\;-DMMQ_BIG=1" "pf_gemm_big_d2\;pf_gemm_big\;-DPGB_D2=1")
 foreach(entry ${STRATA_DEFINE_VARIANTS})
   list(GET entry 0 vname)
   list(GET entry 1 vsrc)
@@ -271,7 +281,7 @@ foreach(entry ${STRATA_DEFINE_VARIANTS})
     add_custom_command(
       OUTPUT ${spv} ${hdr}
       COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/generated"
-      COMMAND ${GLSLC} ${xdef} "${CMAKE_CURRENT_SOURCE_DIR}/${vsrc}.comp" -O --target-env=vulkan1.2 -o "${spv}"
+      COMMAND ${GLSLC} ${STRATA_VK_GEO_DEFS} ${xdef} "${CMAKE_CURRENT_SOURCE_DIR}/${vsrc}.comp" -O --target-env=vulkan1.2 -o "${spv}"
       COMMAND ${CMAKE_COMMAND}
         -DSPV=${spv} -DHDR=${hdr} -DNAME=${oname} -DSPIRVDIS=${SPIRV_DIS}
         -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spv.cmake"

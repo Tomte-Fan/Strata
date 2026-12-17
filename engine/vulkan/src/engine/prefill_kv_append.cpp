@@ -93,9 +93,12 @@ static_assert(sizeof(PcKvAppend) == 112, "pf_kv_append.comp's push block");
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage) {
+               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t ld_kv) {
     if (T <= 0) return;
     const char* what = "prefill/kv_append";
+    // ld_kv: K and V as two halves of one wider row, from HIP's concatenated K/V read (prefill.cpp kv_cat_done), which this
+    // backend's Gemm never takes; packed [T, 2, 256] rows only
+    if (ld_kv != 0 && ld_kv != 512) refuse(what, "a K/V row stride of " + std::to_string(ld_kv) + " (packed rows only here)");
     if (page_table == nullptr || page_size <= 0) refuse(what, "the page table is null or the page size is not positive");
     if (K == nullptr || V == nullptr) refuse(what, "K or V is null");
 

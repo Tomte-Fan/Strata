@@ -7,6 +7,9 @@
 //   mode 1: C = A x B with A, B int8 (16 x 16, row-major in a, b; 16 bytes a row) and int32 accumulation, stored
 //          row-major as int32 in out.
 //   mode 2: the same with A, B float16 (32 bytes a row) and float accumulation.
+//   mode 3 (B layout): B float16 loaded row-major from b, whose (k, n) holds k * 16 + n; lane l writes its element i to
+//          out[l * 16 + i] (i < L, its .length()), out[512] = L.
+//   mode 4 (A layout): the same for A, loaded from a, whose (m, k) holds m * 16 + k.
 #version 450
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -44,6 +47,18 @@ void main() {
         coopMatLoad(b, V4(pc.b_addr).v, 0, 1, gl_CooperativeMatrixLayoutRowMajor);
         c = coopMatMulAdd(a, b, c);
         coopMatStore(c, I32(pc.out_addr).i, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    } else if (pc.mode == 3) {   // the float16 B operand's element order: b holds (k * 16 + n) at row k, column n
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;
+        coopMatLoad(b, V4(pc.b_addr).v, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
+        const uint n = uint(b.length());
+        for (uint i = 0u; i < n && i < 16u; ++i) F32(pc.out_addr).f[gl_SubgroupInvocationID * 16u + i] = float(b[i]);
+        if (gl_SubgroupInvocationID == 0u) F32(pc.out_addr).f[512] = float(n);
+    } else if (pc.mode == 4) {   // the float16 A operand's element order: a holds (m * 16 + k) at row m, column k
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
+        coopMatLoad(a, V4(pc.a_addr).v, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
+        const uint n = uint(a.length());
+        for (uint i = 0u; i < n && i < 16u; ++i) F32(pc.out_addr).f[gl_SubgroupInvocationID * 16u + i] = float(a[i]);
+        if (gl_SubgroupInvocationID == 0u) F32(pc.out_addr).f[512] = float(n);
     } else {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> a;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> b;

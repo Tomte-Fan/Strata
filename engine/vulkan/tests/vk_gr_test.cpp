@@ -23,6 +23,7 @@
 #include <cstring>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -56,6 +57,10 @@ static int g_checks = 0;
             ++g_fail;                                                                           \
         }                                                                                       \
     } while (0)
+
+// the compiled model shape (Flash-Next 2560/4/320, q4_lite 2048/4/256): the fused kernels are built for it
+constexpr int64_t kGeoN = strata::core::kCompiledGeometry.n_embd, kGeoHc = strata::core::kCompiledGeometry.hc,
+                  kGeoLr = strata::core::kCompiledGeometry.hc_lr;
 
 namespace {
 
@@ -294,7 +299,7 @@ void test_gemv_multi() {
 
 // ---- 2. gr_read's native chain at the real geometry -------------------------------------------------------
 void test_read() {
-    const int64_t n_embd = 2560, hc = 4, hc_lr = 320, hc_dim = hc * n_embd;
+    const int64_t n_embd = kGeoN, hc = kGeoHc, hc_lr = kGeoLr, hc_dim = hc * n_embd;   // the compiled model shape
     const float eps = 1e-6f;
     const GrShapes gs{n_embd, hc, hc_lr};
 
@@ -342,7 +347,8 @@ void test_read() {
         CHECK(download(got_inject.data(), dinject, got_inject.size() * 4));
         const double rm = rel_diff(want_mixed, got_mixed), ri = rel_diff(want_inject, got_inject);
         ++g_checks;
-        std::printf("vk_gr_test: gr_read real dims 2560/4/320: mixed rel %.3e, inject rel %.3e\n", rm, ri);
+        std::printf("vk_gr_test: gr_read real dims %lld/%lld/%lld: mixed rel %.3e, inject rel %.3e\n",
+                    (long long) n_embd, (long long) hc, (long long) hc_lr, rm, ri);
         if (!(rm <= 1e-4 && ri <= 1e-4)) {
             std::printf("FAIL gr_read: over gr_parity's 1e-4 bound\n");
             ++g_fail;
@@ -574,7 +580,7 @@ void test_norm() {
 //      the shader's buffer_reference arithmetic is 32-bit, so a row offset inside a 1.5 GB arena must still land
 //      inside its own slice.  Every extent check the host does passes either way, so this is a device gate.
 void test_read_sliced_arena() {
-    const int64_t n_embd = 2560, hc = 4, hc_lr = 320, hc_dim = hc * n_embd;
+    const int64_t n_embd = kGeoN, hc = kGeoHc, hc_lr = kGeoLr, hc_dim = hc * n_embd;   // the compiled model shape
     const float eps = 1e-6f;
     const int warps = 8, down_blocks = int(hc_lr / warps);
     const size_t wn_n = size_t(hc_dim), wd_n = size_t(hc_lr * hc_dim), wu_n = size_t(hc_dim * hc_lr);
@@ -633,8 +639,8 @@ void test_read_sliced_arena() {
         bool finite = true;
         for (float v : got) finite = finite && std::isfinite(v);
         ++g_checks;
-        std::printf("vk_gr_test: fused read from a sliced arena (%zu B, 320 down rows): ran, mixed %s\n", arena,
-                    finite ? "finite" : "*** NOT FINITE ***");
+        std::printf("vk_gr_test: fused read from a sliced arena (%zu B, %lld down rows): ran, mixed %s\n", arena,
+                    (long long) hc_lr, finite ? "finite" : "*** NOT FINITE ***");
         if (!finite) ++g_fail;
         // the same call at 2b's geometry must agree when its weights are the same: compare against a
         // second call whose weights are the arena slices' own copies (bitwise, the same values)
@@ -648,7 +654,7 @@ void test_read_sliced_arena() {
 //      assumed contiguous rows reads another token's padding and disagrees with the per-token calls.
 void test_write_multi() {
     const int T = 3;
-    const int64_t n_embd = 2560, hc = 4, hc_dim = n_embd * hc;
+    const int64_t n_embd = kGeoN, hc = kGeoHc, hc_dim = n_embd * hc;   // the compiled model shape
     const int64_t r_stride = hc_dim + 96, b_stride = n_embd + 40, i_stride = hc + 5;
     std::vector<float> R = payload(size_t(T * r_stride), 41);
     std::vector<float> blk = payload(size_t(T * b_stride), 42);
@@ -692,7 +698,7 @@ void test_write_multi() {
 
     // ---- gr_write_multi: the contiguous contract the window calls (T tokens of [hc][n_embd] and [n_embd])
     {
-        const GrShapes gs{n_embd, hc, 320};
+        const GrShapes gs{n_embd, hc, kGeoLr};
         std::vector<float> Rc = payload(size_t(T * hc_dim), 44);
         std::vector<float> bc = payload(size_t(T * n_embd), 45);
         std::vector<float> ic = payload(size_t(T * hc), 46);
@@ -757,7 +763,7 @@ std::vector<uint8_t> q8_exact(std::vector<float>& w) {
 // extreme: inj_prev x 500 (the pending write's sigmoid at |x| ~ 125: 1 + exp(-x) overflows to infinity) and token 0's
 // R x 200 (its lo sums far into silu's tails) - the inputs on which a refined division forms inf * 0
 void test_read_multi(int T, bool with_xn, bool q8 = false, bool extreme = false) {
-    const int64_t n_embd = 2560, hc = 4, hc_lr = 320, hc_dim = hc * n_embd;
+    const int64_t n_embd = kGeoN, hc = kGeoHc, hc_lr = kGeoLr, hc_dim = hc * n_embd;   // the compiled model shape
     const float eps = 1e-6f;
     std::vector<float> w_norm = payload(size_t(hc_dim), 71);
     std::vector<float> dn = payload(size_t(hc_lr * hc_dim), 72), up = payload(size_t(hc_dim * hc_lr), 73),

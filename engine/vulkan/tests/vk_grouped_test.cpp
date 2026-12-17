@@ -3,7 +3,8 @@
 // iq_kernels.cu's canonical path.
 //
 // Every gate/up x down pair the flagship pack's experts carry is run at the pack's geometry (n_embd 2560,
-// n_ff 640: the formats counted from the pack's expert table), with 3 groups of 1..3 entries,
+// n_ff 640: the formats counted from the pack's expert table; the K-quant downs of Qwen4's UD-Q4_K_XL at 2048 / 512),
+// with 3 groups of 1..3 entries,
 // entries from past 0, scattered destinations, entries outside the used range (their outputs must stay
 // untouched), a strided call (grid_groups 1) and an empty call (*n_groups 0).  The scratch and the output start
 // as an exact NaN pattern, so "must not write" is checked, not assumed.
@@ -33,6 +34,7 @@
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/quant/dequant.hpp"
 
 using namespace strata::gpu;
 using namespace strata::gpu::vulkan;
@@ -72,6 +74,7 @@ constexpr uint32_t kNaNBits = 0x7FC00000u;
 struct Pair {
     int gu, d;
     const char* name;
+    int n_embd = kNEmbd, n_ff = kNff;   // a K-quant down row needs n_ff a multiple of 256: those pairs run at their model's sizes
 };
 
 // the pack's census: gate/up IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS, down IQ4_NL / Q2_0
@@ -81,6 +84,18 @@ const Pair kPairs[] = {
     {23, 20, "IQ4_XS/IQ4_NL"},
     // Unsloth's UD-Q4_K_XL of Qwen3.8-Flash-Next: Q4_K gate/up with Q5_1 or Q8_0 down, one layer Q5_K / Q8_0
     {12, 7, "Q4_K/Q5_1"},       {12, 8, "Q4_K/Q8_0"},     {13, 8, "Q5_K/Q8_0"},
+    // Unsloth's UD-Q4_K_XL of Qwen4-35B-A3B: Q4_K gate/up with Q5_K or Q6_K down, Q5_K gate/up with Q6_K down
+    // (n_embd 2048, n_ff 512)
+    {12, 13, "Q4_K/Q5_K", 2048, 512}, {12, 14, "Q4_K/Q6_K", 2048, 512}, {13, 14, "Q5_K/Q6_K", 2048, 512},
+    // ISTA-DASLab's K-quant GGUFs of Qwen4-35B-A3B (Q2_K, Q3_K, Q4_K, Q5_K, IQ4_XS, Q2_0), and Q2_K / Q3_K gate/up at
+    // n_embd 2560 (80 calls a row: row_dot_80_sub16's per-format bodies)
+    {10, 11, "Q2_K/Q3_K", 2048, 512}, {11, 10, "Q3_K/Q2_K", 2048, 512}, {11, 12, "Q3_K/Q4_K", 2048, 512},
+    {23, 10, "IQ4_XS/Q2_K", 2048, 512}, {10, 42, "Q2_K/Q2_0", 2048, 512}, {11, 13, "Q3_K/Q5_K", 2048, 512},
+    {10, 20, "Q2_K/IQ4_NL"}, {11, 42, "Q3_K/Q2_0"},
+    // ISTA-DASLab's GSQ-RCO IQ GGUFs of Qwen4-35B-A3B: IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_S gate/up, IQ1_S .. IQ3_S down
+    {16, 21, "IQ2_XXS/IQ3_S", 2048, 512}, {17, 17, "IQ2_XS/IQ2_XS", 2048, 512}, {19, 16, "IQ1_S/IQ2_XXS", 2048, 512},
+    {29, 22, "IQ1_M/IQ2_S", 2048, 512},   {21, 18, "IQ3_S/IQ3_XXS", 2048, 512}, {22, 19, "IQ2_S/IQ1_S", 2048, 512},
+    {16, 20, "IQ2_XXS/IQ4_NL"},           {29, 42, "IQ1_M/Q2_0"},
 };
 
 bool same_bits(float a, float b) {
@@ -125,21 +140,28 @@ int group_of(int e) {
 void fill_blob(std::vector<uint8_t>& blob, const strata::kernels::NativeExpertLayout& L, unsigned seed) {
     std::mt19937 rng(seed);
     for (auto& b : blob) b = (uint8_t) rng();
-    auto scales = [&](size_t base, size_t row_bytes, int nrows, int bb) {
+    auto scales = [&](size_t base, size_t row_bytes, int nrows, int t) {
+        const int bb = block_bytes(t);
         const size_t span = base + row_bytes * (size_t) nrows;
+        // d at block offset 0, Q6_K's at 208, Q2_K's at 80 (dmin at 82), Q3_K's at 108 (IQ3_S's 110-byte blocks keep 0)
+        const size_t d_at = t == 14 ? 208 : t == 10 ? 80 : t == 11 ? 108 : 0;
         for (size_t off = base; off + (size_t) bb <= span; off += (size_t) bb) {
             const float v = 0.002f + 0.0005f * float((off / (size_t) bb) % 7);
             const uint16_t h = f32_to_f16_bits(v);
-            std::memcpy(&blob[off], &h, 2);   // d at block offset 0 for every format here
-            if (bb == 144 || bb == 176 || bb == 24) {   // Q4_K / Q5_K dmin, Q5_1 m: the second half, finite too
+            if (t == 29) {   // IQ1_M: d is the top nibbles of the four scale u16s at 48
+                for (int i = 0; i < 4; ++i) blob[off + 49 + 2 * i] = (uint8_t) ((blob[off + 49 + 2 * i] & 0x0F) | (((h >> (4 * i)) & 0xF) << 4));
+                continue;
+            }
+            std::memcpy(&blob[off + d_at], &h, 2);
+            if (t == 12 || t == 13 || t == 7 || t == 10) {   // Q4_K / Q5_K / Q2_K dmin, Q5_1 m: the second half, finite too
                 const uint16_t m = f32_to_f16_bits(0.0005f + 0.0001f * float((off / (size_t) bb) % 5));
-                std::memcpy(&blob[off + 2], &m, 2);
+                std::memcpy(&blob[off + d_at + 2], &m, 2);
             }
         }
     };
-    scales(0, L.gu_row, (int) L.n_ff, block_bytes(L.gu_type));
-    scales(L.up_off, L.gu_row, (int) L.n_ff, block_bytes(L.gu_type));
-    scales(L.down_off, L.d_row, (int) L.n_embd, block_bytes(L.d_type));
+    scales(0, L.gu_row, (int) L.n_ff, L.gu_type);
+    scales(L.up_off, L.gu_row, (int) L.n_ff, L.gu_type);
+    scales(L.down_off, L.d_row, (int) L.n_embd, L.d_type);
 }
 
 // q8_1 activations, one row of n_embd/32 blocks per token: d @0, s @2, 32 int8 codes @4
@@ -165,7 +187,65 @@ void fill_nan(void* dev, size_t bytes) {
 
 }  // namespace
 
+// The host dots of ISTA-DASLab's IQ files' formats (transcribed from iq_kernels.cu) against an independent reference: the
+// quant layer's dequant_row (ggml's dequantize_row_*) times the q8_1 values, per 32-value call.  The shaders are checked
+// bitwise against the host dots below, so this ties them to the format.  IQ2_XXS / IQ2_XS truncate their integer sums
+// (sumi * ls / 8, (..) / 4) as CUDA does: allowed 1.25 d d8 apart; IQ1_S / IQ1_M are exact up to rounding.
+static int host_ref_check() {
+    int fails = 0, checks = 0;
+    std::mt19937 rng(7);
+    for (int t : {16, 17, 19, 29}) {
+        const int bb = iqhost::block_bytes(t);
+        const int step = (t == 16 || t == 17) ? 2 : 1;
+        double worst = 0.0;
+        for (int it = 0; it < 400; ++it) {
+            std::vector<uint8_t> w((size_t) bb), y(8 * 36);
+            for (auto& b : w) b = (uint8_t) rng();
+            const uint16_t dh = (uint16_t) (0x2C00 + rng() % 0x0800);   // 0.0625 .. 0.25
+            if (t == 29) {
+                for (int i = 0; i < 4; ++i) w[49 + 2 * i] = (uint8_t) ((w[49 + 2 * i] & 0x0F) | (((dh >> (4 * i)) & 0xF) << 4));
+            } else {
+                std::memcpy(w.data(), &dh, 2);
+            }
+            for (int j = 0; j < 8; ++j) {
+                const uint16_t d8 = (uint16_t) (0x2000 + rng() % 0x0800);
+                std::memcpy(&y[36 * j], &d8, 2);
+                for (int i = 0; i < 32; ++i) y[36 * j + 4 + i] = (uint8_t) (int8_t) ((int) (rng() % 255) - 127);
+            }
+            float wf[256];
+            if (!strata::quant::dequant_row((strata::quant::Type) t, w.data(), wf, 256)) {
+                std::printf("vk_grouped_test: dequant_row has no type %d\n", t);
+                return 1;
+            }
+            const float dw = iqhost::f16_to_f32(dh);
+            for (int j = 0; j < 8; ++j) {
+                const float d8 = iqhost::f16_to_f32((uint16_t) (y[36 * j] | (y[36 * j + 1] << 8)));
+                double ref = 0.0, mag = 0.0;
+                for (int i = 0; i < 32; ++i) {
+                    const double v = (double) wf[32 * j + i] * d8 * (int8_t) y[36 * j + 4 + i];
+                    ref += v;
+                    mag += std::fabs(v);
+                }
+                const float got = iqhost::dot(t, w.data(), y.data(), 0, step * j);
+                const double tol = ((t == 16 || t == 17) ? 1.25 * dw * d8 : 0.0) + 1e-5 * mag + 1e-30;
+                const double e = std::fabs((double) got - ref);
+                worst = std::max(worst, e / (mag + 1e-30));
+                ++checks;
+                if (e > tol) {
+                    if (fails < 8) std::printf("vk_grouped_test: host dot %d call %d: %.6g vs dequant %.6g (tol %.3g)\n", t, j, got, ref, tol);
+                    ++fails;
+                }
+            }
+        }
+        std::printf("vk_grouped_test: host %-7s dot vs dequant_row: worst %.3g of the terms' sum\n",
+                    t == 16 ? "IQ2_XXS" : t == 17 ? "IQ2_XS" : t == 19 ? "IQ1_S" : "IQ1_M", worst);
+    }
+    std::printf("vk_grouped_test: host reference %d checks, %d failures\n", checks, fails);
+    return fails;
+}
+
 int main() {
+    if (host_ref_check() != 0) return 1;
     int ndev = 0;
     if (device_count(&ndev) != kSuccess || ndev == 0) {
         std::printf("vk_grouped_test: SKIP (no AMD/RADV Vulkan device)\n");
@@ -175,7 +255,7 @@ int main() {
 
     // ---- 0. the host policy: the pack's pairs yes, everything this backend has no dot for no ------------------
     for (const Pair& p : kPairs) {
-        const bool ok = strata::kernels::native_expert_supported(p.gu, p.d, kNEmbd, kNff);
+        const bool ok = strata::kernels::native_expert_supported(p.gu, p.d, p.n_embd, p.n_ff);
         CHECK(ok);
         if (!ok) std::printf("FAIL native_expert_supported(%d, %d) is false\n", p.gu, p.d);
     }
@@ -184,11 +264,13 @@ int main() {
     CHECK(!strata::kernels::native_expert_supported(18, 6, kNEmbd, kNff));     // Q5_0 down: no dot here
     CHECK(!strata::kernels::native_expert_supported(18, 20, 2500, kNff));      // n_embd % 256
     CHECK(!strata::kernels::native_expert_supported(18, 20, kNEmbd, 600));     // n_ff % 32
+    CHECK(!strata::kernels::native_expert_supported(12, 14, kNEmbd, kNff));    // a Q6_K down row of 640: not whole blocks
 
     int total_swiglu_blocks = 0, total_swiglu_exact = 0, total_ds_bad = 0, total_qs_bad = 0;
 
     for (const Pair& pair : kPairs) {
-        strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(pair.gu, pair.d, kNEmbd, kNff);
+        const int ne = pair.n_embd, nf = pair.n_ff;
+        strata::kernels::NativeExpertLayout L = strata::kernels::native_expert_layout(pair.gu, pair.d, ne, nf);
         FmtC fg{}, fd{};
         fmt_of(pair.gu, &fg);
         fmt_of(pair.d, &fd);
@@ -201,7 +283,7 @@ int main() {
             std::memcpy(blobs_host.data() + (size_t) g * L.bytes, one.data(), L.bytes);
         }
         std::vector<uint8_t> xhost;
-        fill_xq(xhost, kCapEntries, kNEmbd, 7);
+        fill_xq(xhost, kCapEntries, ne, 7);
 
         // ---- device side -------------------------------------------------------------------------------------
         void* dblobs = nullptr;
@@ -234,13 +316,13 @@ int main() {
         CHECK_OK(memcpy_sync(dtok, kEntTok, sizeof kEntTok, kHostToDevice));
         CHECK_OK(memcpy_sync(ddst, kEntDst, sizeof kEntDst, kHostToDevice));
         CHECK_OK(memcpy_sync(dx, xhost.data(), xhost.size(), kHostToDevice));
-        const size_t f1 = (size_t) kCapEntries * kNff * sizeof(float), fa = (f1 + 255) & ~(size_t) 255;
+        const size_t f1 = (size_t) kCapEntries * nf * sizeof(float), fa = (f1 + 255) & ~(size_t) 255;
         void* dscratch = nullptr;
         void* dout = nullptr;
-        CHECK_OK(malloc_device_raw(&dscratch, strata::kernels::native_expert_scratch_bytes(kCapEntries, kNff)));
-        CHECK_OK(malloc_device_raw(&dout, (size_t) kCapEntries * kNEmbd * sizeof(float)));
-        fill_nan(dscratch, 3 * fa + (size_t) kCapEntries * (kNff / 32) * 36);
-        fill_nan(dout, (size_t) kCapEntries * kNEmbd * sizeof(float));
+        CHECK_OK(malloc_device_raw(&dscratch, strata::kernels::native_expert_scratch_bytes(kCapEntries, nf)));
+        CHECK_OK(malloc_device_raw(&dout, (size_t) kCapEntries * ne * sizeof(float)));
+        fill_nan(dscratch, 3 * fa + (size_t) kCapEntries * (nf / 32) * 36);
+        fill_nan(dout, (size_t) kCapEntries * ne * sizeof(float));
 
         auto run = [&](int grid_groups) {
             strata::kernels::native_expert_grouped(
@@ -250,9 +332,9 @@ int main() {
             return stream_synchronize(nullptr);
         };
 
-        std::vector<float> gate((size_t) kCapEntries * kNff), up((size_t) kCapEntries * kNff);
-        std::vector<float> out((size_t) kCapEntries * kNEmbd);
-        std::vector<uint8_t> hq((size_t) kCapEntries * (kNff / 32) * 36);
+        std::vector<float> gate((size_t) kCapEntries * nf), up((size_t) kCapEntries * nf);
+        std::vector<float> out((size_t) kCapEntries * ne);
+        std::vector<uint8_t> hq((size_t) kCapEntries * (nf / 32) * 36);
         auto read_back = [&] {
             CHECK_OK(memcpy_sync(gate.data(), (uint8_t*) dscratch + 0 * fa, f1, kDeviceToHost));
             CHECK_OK(memcpy_sync(up.data(), (uint8_t*) dscratch + 1 * fa, f1, kDeviceToHost));
@@ -267,20 +349,20 @@ int main() {
         int gu_bad = 0, untouched_bad = 0;
         for (int e = 0; e < kCapEntries; ++e) {
             const uint8_t* blob = blobs_host.data() + (size_t) group_of(e) * L.bytes;
-            const uint8_t* xr = xhost.data() + (size_t) kEntTok[e] * (kNEmbd / 32) * 36;
-            for (int r = 0; r < kNff; ++r) {
+            const uint8_t* xr = xhost.data() + (size_t) kEntTok[e] * (ne / 32) * 36;
+            for (int r = 0; r < nf; ++r) {
                 // an unused entry has no group: its blob pointer is before the buffer, never read
-                const float wg = group_of(e) < 0 ? 0.0f : row_dot(pair.gu, blob + (size_t) r * L.gu_row, xr, kNEmbd / fg.qk);
-                const float wu = group_of(e) < 0 ? 0.0f : row_dot(pair.gu, blob + L.up_off + (size_t) r * L.gu_row, xr, kNEmbd / fg.qk);
+                const float wg = group_of(e) < 0 ? 0.0f : row_dot(pair.gu, blob + (size_t) r * L.gu_row, xr, ne / fg.qk);
+                const float wu = group_of(e) < 0 ? 0.0f : row_dot(pair.gu, blob + L.up_off + (size_t) r * L.gu_row, xr, ne / fg.qk);
                 if (group_of(e) < 0) {   // unused entry: untouched
-                    if (!is_nan_bits(gate[(size_t) e * kNff + r]) || !is_nan_bits(up[(size_t) e * kNff + r])) {
+                    if (!is_nan_bits(gate[(size_t) e * nf + r]) || !is_nan_bits(up[(size_t) e * nf + r])) {
                         if (untouched_bad++ == 0) std::printf("FAIL %s: unused entry %d row %d was written\n", pair.name, e, r);
                     }
                     continue;
                 }
-                if (!same_bits(wg, gate[(size_t) e * kNff + r]) || !same_bits(wu, up[(size_t) e * kNff + r])) {
+                if (!same_bits(wg, gate[(size_t) e * nf + r]) || !same_bits(wu, up[(size_t) e * nf + r])) {
                     if (gu_bad++ == 0)
-                        std::printf("FAIL %s: entry %d row %d gate %g/%g up %g/%g\n", pair.name, e, r, gate[(size_t) e * kNff + r], wg, up[(size_t) e * kNff + r], wu);
+                        std::printf("FAIL %s: entry %d row %d gate %g/%g up %g/%g\n", pair.name, e, r, gate[(size_t) e * nf + r], wg, up[(size_t) e * nf + r], wu);
                 }
             }
         }
@@ -292,13 +374,13 @@ int main() {
         int blocks = 0, exact = 0, ds_bad = 0, qs_bad = 0, code_bad = 0, code_bad_1ulp = 0, code_bad_more = 0;
         int d_bad_n = 0, s_bad_n = 0, shown = 0, d_ulp_max = 0, s_ulp_max = 0, d_over1 = 0, s_over1 = 0, s_clamped = 0;
         for (int e = 0; e < kCapEntries; ++e)
-            for (int b = 0; b < kNff / 32; ++b) {
+            for (int b = 0; b < nf / 32; ++b) {
                 float h[32];
                 for (int i = 0; i < 32; ++i)
-                    h[i] = swiglu(gate[(size_t) e * kNff + b * 32 + i], up[(size_t) e * kNff + b * 32 + i]);
-                uint8_t* cpu = &hq_cpu[((size_t) e * (kNff / 32) + b) * 36];
+                    h[i] = swiglu(gate[(size_t) e * nf + b * 32 + i], up[(size_t) e * nf + b * 32 + i]);
+                uint8_t* cpu = &hq_cpu[((size_t) e * (nf / 32) + b) * 36];
                 q8_1_store_block(h, cpu);
-                const uint8_t* dev = &hq[((size_t) e * (kNff / 32) + b) * 36];
+                const uint8_t* dev = &hq[((size_t) e * (nf / 32) + b) * 36];
                 if (group_of(e) < 0) {   // untouched
                     if (!nan_word(dev))
                         if (untouched_bad++ == 0) std::printf("FAIL %s: unused entry %d hq block was written\n", pair.name, e);
@@ -345,7 +427,7 @@ int main() {
                     ++(dd <= 1 ? code_bad_1ulp : code_bad_more);
                     if (shown++ < 6)
                         std::printf("  %s e %d block %d lane %d: h %.9g (up %.9g gate %.9g) code %d/%d\n", pair.name, e,
-                                    b, i, h[i], up[(size_t) e * kNff + b * 32 + i], gate[(size_t) e * kNff + b * 32 + i],
+                                    b, i, h[i], up[(size_t) e * nf + b * 32 + i], gate[(size_t) e * nf + b * 32 + i],
                                     (int) (int8_t) dev[4 + i], (int) (int8_t) cpu[4 + i]);
                 }
             }
@@ -361,14 +443,14 @@ int main() {
         int d_bad = 0;
         for (int e = 0; e < kCapEntries; ++e) {
             const uint8_t* blob = blobs_host.data() + (size_t) group_of(e) * L.bytes;
-            const uint8_t* hr = hq.data() + (size_t) e * (kNff / 32) * 36;
-            for (int r = 0; r < kNEmbd; ++r) {
+            const uint8_t* hr = hq.data() + (size_t) e * (nf / 32) * 36;
+            for (int r = 0; r < ne; ++r) {
                 const int dst_row = kEntDst[e];
                 if (group_of(e) < 0) continue;   // before the read: an unused entry's blob is before the buffer
-                const float w = row_dot(pair.d, blob + L.down_off + (size_t) r * L.d_row, hr, kNff / fd.qk);
-                if (!same_bits(w, out[(size_t) dst_row * kNEmbd + r])) {
+                const float w = row_dot(pair.d, blob + L.down_off + (size_t) r * L.d_row, hr, nf / fd.qk);
+                if (!same_bits(w, out[(size_t) dst_row * ne + r])) {
                     if (d_bad++ == 0)
-                        std::printf("FAIL %s: entry %d row %d down %g/%g\n", pair.name, e, r, out[(size_t) dst_row * kNEmbd + r], w);
+                        std::printf("FAIL %s: entry %d row %d down %g/%g\n", pair.name, e, r, out[(size_t) dst_row * ne + r], w);
                 }
             }
         }
@@ -376,8 +458,8 @@ int main() {
             bool used = false;
             for (int e = 0; e < kCapEntries; ++e) used = used || (group_of(e) >= 0 && kEntDst[e] == dst_row);
             if (used) continue;
-            for (int r = 0; r < kNEmbd; ++r)
-                if (!is_nan_bits(out[(size_t) dst_row * kNEmbd + r]))
+            for (int r = 0; r < ne; ++r)
+                if (!is_nan_bits(out[(size_t) dst_row * ne + r]))
                     if (untouched_bad++ == 0) std::printf("FAIL %s: unused destination %d was written\n", pair.name, dst_row);
         }
         if (d_bad) {   // how far: rows and the largest distance in f32 ulps
@@ -386,10 +468,10 @@ int main() {
             for (int e = 0; e < kCapEntries; ++e) {
                 if (group_of(e) < 0) continue;
                 const uint8_t* blob = blobs_host.data() + (size_t) group_of(e) * L.bytes;
-                const uint8_t* hr = hq.data() + (size_t) e * (kNff / 32) * 36;
-                for (int r = 0; r < kNEmbd; ++r) {
-                    const float w = row_dot(pair.d, blob + L.down_off + (size_t) r * L.d_row, hr, kNff / fd.qk);
-                    const float v = out[(size_t) kEntDst[e] * kNEmbd + r];
+                const uint8_t* hr = hq.data() + (size_t) e * (nf / 32) * 36;
+                for (int r = 0; r < ne; ++r) {
+                    const float w = row_dot(pair.d, blob + L.down_off + (size_t) r * L.d_row, hr, nf / fd.qk);
+                    const float v = out[(size_t) kEntDst[e] * ne + r];
                     int32_t a, b;
                     std::memcpy(&a, &w, 4);
                     std::memcpy(&b, &v, 4);
@@ -397,7 +479,7 @@ int main() {
                 }
             }
             std::printf("     %s down: %d of %d rows differ, at most %ld ulp\n", pair.name, rows,
-                        kNEmbd * (kCapEntries - 2), worst);
+                        ne * (kCapEntries - 2), worst);
         }
         CHECK(d_bad == 0);
         CHECK(untouched_bad == 0);
@@ -415,8 +497,8 @@ int main() {
         // ---- 4. the same call with grid_groups 1 (the y-stride loop): bitwise the same output ----------------
         std::vector<float> gate0 = gate, up0 = up, out0 = out;
         std::vector<uint8_t> hq0 = hq;
-        fill_nan(dscratch, 3 * fa + (size_t) kCapEntries * (kNff / 32) * 36);
-        fill_nan(dout, (size_t) kCapEntries * kNEmbd * sizeof(float));
+        fill_nan(dscratch, 3 * fa + (size_t) kCapEntries * (nf / 32) * 36);
+        fill_nan(dout, (size_t) kCapEntries * ne * sizeof(float));
         CHECK_OK(run(1));
         read_back();
         CHECK(std::memcmp(gate0.data(), gate.data(), f1) == 0);
@@ -428,8 +510,8 @@ int main() {
         // ---- 5. an empty call (*n_groups 0): nothing written, no crash ---------------------------------------
         const int32_t ng0 = 0;
         CHECK_OK(memcpy_sync(dng, &ng0, 4, kHostToDevice));
-        fill_nan(dscratch, 3 * fa + (size_t) kCapEntries * (kNff / 32) * 36);
-        fill_nan(dout, (size_t) kCapEntries * kNEmbd * sizeof(float));
+        fill_nan(dscratch, 3 * fa + (size_t) kCapEntries * (nf / 32) * 36);
+        fill_nan(dout, (size_t) kCapEntries * ne * sizeof(float));
         CHECK_OK(run(0));
         read_back();
         bool any = false;

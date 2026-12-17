@@ -1,0 +1,176 @@
+// router_generic_fast.comp - router_generic.comp's router, BIT-IDENTICAL, without its serial parts (HIP's
+// router_top10_fast_kernel, src/kernels/cuda/router_top10.cu).  router_generic.comp took 28 us a call in a Qwen4-35B-A3B
+// decode on an RX 9070 XT (STRATA_VK_PROFILE=2: 10% of the GPU's time, more than the expert rows): an ascending sum of
+// 256 doubles on one invocation, eight selection passes of eight block barriers each, and the renormalisation from
+// global memory.  Here:
+//   * the sum's only use is inv = (float) (1 / sum).  Every term is positive and the largest is exactly 1 (exp(0)), so
+//     the serial sum and a tree sum both lie within 2^-43 (relative) of the exact sum.  1 / x (correctly rounded,
+//     div_rn) and the float cast are monotone: when [tree (1 - 2^-40), tree (1 + 2^-40)] maps to ONE float, that float
+//     is the serial sum's.  Otherwise (rare, or a sum that is not finite) invocation 0 runs the serial sum as before;
+//   * the selection runs on subgroup 0 alone with the probabilities in registers (16 a lane): the largest p with the
+//     lowest index on a tie is unique, so the butterfly finds the expert the block reduction found;
+//   * the renormalisation sums the k weights in rank order from registers and divides them in parallel.
+// Same expressions, same operands: router_top10_variant (vk_moe_test) compares it with router_generic.comp bit for bit.
+// The module pins 32 (the lane layout of the selection).  pc.pad0 = 1 forces the serial sum (the test's third variant).
+#version 450
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_spirv_intrinsics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+// float denormals kept, as router_generic.comp (a top-k of a very peaked row can pick a subnormal p)
+spirv_execution_mode(extensions = ["SPV_KHR_float_controls"], capabilities = [4464], 4459, 32);
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_tok;
+    int n_expert;   // 65 .. 512
+    int k;          // 1 .. 32
+    int force_serial;
+    uint64_t logits, ids, weights;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+// a / b correctly rounded, as CUDA's and HIP's double `/`: SPIR-V lets a double division be 2.5 ulp off, and RADV's
+// was far enough off that a float rounding moved for most weights (vk_moe_test).  The reciprocal is refined to
+// double precision with two Newton steps, then the quotient gets one remainder correction (Markstein): correctly
+// rounded for the normal operands here (a sum of exponentials >= 1, a weight sum clamped to >= 2^-14).
+double div_rn(double a, double b) {
+    precise double y = 1.0 / b;
+    precise double e = fma(-b, y, 1.0);
+    y = fma(y, e, y);
+    e = fma(-b, y, 1.0);
+    y = fma(y, e, y);
+    precise double q = a * y;
+    precise double r = fma(-b, q, a);
+    return fma(r, y, q);
+}
+
+// exp(x) for x <= 0 without a division (exp_d in fp64_exp.glsl divides by n in its series and takes 1 / 2^k, and a
+// SPIR-V double division need not be correctly rounded - on RADV the router's weights moved by a float ulp): k = round(x /
+// ln 2) (|r| <= ln2/2, ln 2 split in two so r is exact to double), the Taylor series to 1/17! in Horner form on fma, and
+// 2^k built from its exponent bits.  Within an ulp or so of a double; below 2^-1022 the result is 0, which every use
+// here rounds to anyway (a float p of such an expert is 0).
+const double kInvFact[18] = double[18](1.0lf, 1.0lf, 0.5lf, 0.16666666666666666lf, 0.041666666666666664lf, 0.008333333333333333lf, 0.001388888888888889lf, 0.0001984126984126984lf, 2.48015873015873e-05lf, 2.7557319223985893e-06lf, 2.755731922398589e-07lf, 2.505210838544172e-08lf, 2.08767569878681e-09lf, 1.6059043836821613e-10lf, 1.1470745597729725e-11lf, 7.647163731819816e-13lf, 4.779477332387385e-14lf, 2.8114572543455206e-15lf);
+double exp_neg(double x) {
+    if (x < -708.0) return 0.0;
+    const double kd = floor(x * 1.4426950408889634 + 0.5);
+    precise double r = fma(-kd, 6.93147180369123816490e-01, x);
+    r = fma(-kd, 1.90821492927058770002e-10, r);
+    precise double p = kInvFact[17];
+    for (int n = 16; n >= 0; --n) p = fma(p, r, kInvFact[n]);
+    const int k = int(kd);   // -1022 .. 0 here
+    return p * packDouble2x32(uvec2(0u, uint(k + 1023) << 20));
+}
+
+#define NT 256
+#define MAXE 512
+#define PER 16   // probabilities a lane of subgroup 0 (32 lanes x 16 = 512)
+shared double s_ex[MAXE];
+shared float s_red[NT / 32];
+shared double s_dred[NT / 32];
+shared float s_inv;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID, sg = gl_SubgroupID, nsg = gl_NumSubgroups;
+    const uint tok = gl_WorkGroupID.x;
+    if (int(tok) >= pc.n_tok) return;
+    const int ne = pc.n_expert, k = pc.k;
+    F32 l = F32(pc.logits + uint64_t(tok) * uint64_t(ne) * 4ul);
+    I32 ids = I32(pc.ids + uint64_t(tok) * uint64_t(k) * 4ul);
+    F32 w = F32(pc.weights + uint64_t(tok) * uint64_t(k) * 4ul);
+    const float NEG_INF = -uintBitsToFloat(0x7F800000u);
+
+    // the max (exact, order-free)
+    float mx = NEG_INF;
+    for (int e = int(tid); e < ne; e += NT) mx = max(mx, l.f[e]);
+    mx = subgroupMax(mx);
+    if (lane == 0u) s_red[sg] = mx;
+    barrier();
+    mx = s_red[0];
+    for (uint i = 1u; i < nsg; ++i) mx = max(mx, s_red[i]);
+
+    // the exponentials (router_generic.comp's expression) and a tree sum of them for the bracket
+    double part = 0.0;
+    for (int e = int(tid); e < ne; e += NT) {
+        const double x = exp_neg(double(l.f[e]) - double(mx));
+        s_ex[e] = x;
+        part += x;
+    }
+    part = subgroupAdd(part);
+    if (lane == 0u) s_dred[sg] = part;
+    barrier();
+    if (tid == 0u) {
+        double tot = 0.0;
+        for (uint i = 0u; i < nsg; ++i) tot += s_dred[i];
+        const double lo = tot * (1.0 - 9.094947017729282e-13), hi = tot * (1.0 + 9.094947017729282e-13);   // 2^-40
+        bool done = false;
+        if (pc.force_serial == 0 && tot >= 1.0 && hi < 1e300) {
+            const float f_lo = float(div_rn(1.0, hi)), f_hi = float(div_rn(1.0, lo));
+            if (floatBitsToUint(f_lo) == floatBitsToUint(f_hi)) {
+                s_inv = f_lo;   // through shared memory, as router_generic.comp: RADV folds double(float(q)) back to q
+                done = true;
+            }
+        }
+        if (!done) {   // the serial sum, exactly as router_generic.comp
+            double sum = 0.0;
+            for (int e = 0; e < ne; ++e) sum += s_ex[e];
+            s_inv = float(div_rn(1.0, sum));
+        }
+    }
+    barrier();
+    if (sg != 0u) return;
+    const float inv = s_inv;
+
+    // subgroup 0: lane holds experts lane + 32 j
+    float pv[PER];
+    uint live = 0u;
+    [[unroll]] for (int j = 0; j < PER; ++j) {
+        const int e = int(lane) + 32 * j;
+        pv[j] = NEG_INF;
+        if (e < ne) { pv[j] = float(s_ex[e] * double(inv)); live |= 1u << uint(j); }
+    }
+    float my_w = 0.0;
+    int my_id = 0, nsel = 0;
+    for (int i = 0; i < k; ++i) {
+        float bv = NEG_INF;
+        int bi = ne;   // a sentinel that loses to every real index
+        [[unroll]] for (int j = 0; j < PER; ++j)
+            if (((live >> uint(j)) & 1u) != 0u && pv[j] > bv) { bv = pv[j]; bi = int(lane) + 32 * j; }
+        for (uint off = 16u; off > 0u; off >>= 1u) {
+            const float ov = subgroupShuffleXor(bv, off);
+            const int oi = subgroupShuffleXor(bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (bi >= ne) break;   // as router_generic.comp: no rank i or later is written
+        if (uint(bi & 31) == lane) live &= ~(1u << uint(bi >> 5));
+        if (int(lane) == i) { my_w = bv; my_id = bi; }
+        nsel = i + 1;
+    }
+    if (nsel == k) {
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) s += double(subgroupShuffle(my_w, uint(i)));
+        const double sc = max(s, 6.103515625e-05);   // 2^-14
+        if (int(lane) < k) {
+            ids.i[lane] = my_id;
+            w.f[lane] = float(div_rn(double(my_w), sc));
+        }
+    } else {   // router_generic.comp's tail exactly: unwritten ranks keep what the buffer held and are renormalised too
+        if (int(lane) < nsel) { ids.i[lane] = my_id; w.f[lane] = my_w; }
+        memoryBarrierBuffer();
+        subgroupBarrier();
+        if (lane == 0u) {
+            double s = 0.0;
+            for (int i = 0; i < k; ++i) s += double(w.f[i]);
+            const double sc = max(s, 6.103515625e-05);
+            for (int i = 0; i < k; ++i) w.f[i] = float(div_rn(double(w.f[i]), sc));
+        }
+    }
+}

@@ -180,6 +180,9 @@ bool ple_batch_enabled() {
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#if defined(STRATA_GPU_VULKAN)
+#include <string_view>   // vk_q4_floor
+#endif
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -607,10 +610,16 @@ inline bool staged_fo_on() {
 // A layer on which the CPU share took experts (rows_cpu > 0) in a build without MMQ keeps the staged fused entry and the int8 kernels for the GPU's own experts: their rows, bounds and scratch come
 // from `order` / `off`, the CPU's rows are the last block of Dm and the GPU never writes them (share_own_rule.hpp).  A build with MMQ keeps the old rule (MMQ's groups take the layer).
 // STRATA_PF_SHARE_OWN=0 is the old rule everywhere, =1 the new one in a build with MMQ too (research).
+#if defined(STRATA_GPU_VULKAN)
+bool g_vk_share_disarmed = false;   // disarm_default_cpu_share ran: vk_q4_floor's staged walk has no share
+bool g_vk_share_own = false;   // the Vulkan Qwen4 floor rule armed the share (vk_q4_floor): its layers keep the int8 kernels
+#endif
 inline bool share_keeps_own_kernels(int64_t rows_cpu) {
     static const char* const env = std::getenv("STRATA_PF_SHARE_OWN");
 #if defined(STRATA_PF_OWN_ONLY)
     constexpr bool own_only = true;
+#elif defined(STRATA_GPU_VULKAN)
+    const bool own_only = g_vk_share_own;   // (STRATA_PF_SHARE_OWN=0 still keeps the old rule)
 #else
     constexpr bool own_only = false;
 #endif
@@ -806,9 +815,46 @@ inline bool plain_discrete_floor_now() {
 }
 inline double cpu_share_explicit();
 inline bool fused_ring();
+#if defined(STRATA_GPU_VULKAN)
+// The Vulkan engine's Qwen4-35B-A3B build (q4_lite) on a card whose prompt experts run on the fused kernels (fused_ring(): RX 7000 / 9000):
+// the floor from which a prompt chunk streams every expert the card does not hold, from the card's own counts (set_card_expert_share), in
+// place of the fixed 1,024.  The streamed walk costs about its copy, F = X x blob / link ms (X experts not held, before the ring's loan);
+// the floor is where 150 ms + 0.28 ms a token reaches F, on a 64-token step, at least 16 and at most 1,024 - constants that put the
+// crossing where the RX 9070 XT measured it (the staged walk with the CPU share, armed with this floor as its limit by arm_cpu_share,
+// against the streamed one: 511 tokens 331-349 against 359-360 ms, 639 373-387 against 365).  A card that holds every expert streams
+// nothing: its floor is 16.  Measured 2026-12-17, UD-Q4_K_XL, prompt ms, today's floor -> this rule (with split-k products, prefill_gemm.cpp):
+//   RX 9070 XT (16 GB, 4,062 of 10,240 experts not held, 26.7 GB/s, 2.09 MB experts: floor 576, the share below it at a fixed 0.9 -
+//   arm_cpu_share - with a Ryzen 7 7800X3D), HIP 0.1.81 beside: 16 tokens 195 -> 103 (HIP 125-144), 64 296 -> 182 (170),
+//     128 388 -> 199-201 (201-222), 256 405 -> 219-223 (236-237), 384 436 -> 279-280 (277-279), 640 -> 357-365 (363-365),
+//     961 560-568 -> 368-370 (442), 1,500 and up unchanged (already streamed);
+//   RX 7900 XTX (24 GB, every expert held: floor 16): 32 tokens 163 -> 119-121, 64 206 -> 133, 128 241-243 -> 149-150,
+//     256 217 -> 168, 512 262 -> 206, 961 328 -> 272 (HIP 0.1.81: 207 at 16 tokens, 266 at 64, 277 at 128, 450 at 961).
+// Not on other builds or cards (not measured); STRATA_VK_PF_FLOOR=0 keeps 1,024, STRATA_PREFILL_STREAM_MIN sets a floor by hand.  The share
+// set by hand keeps this floor (=0: 128, where the staged walk alone stops winning).
+// The share's fixed 0.9 against its measured balance (`auto`, which hands the CPU 0.65-0.89 here), same card, ms: 16 tokens 148-165 ->
+// 106-108, 64 234-249 -> 213, 128 252-276 -> 246-262, 256 278-293 -> 251-266, 384 327-344 -> 324-337 (from ~128 tokens both reach the
+// share's cap: only experts of up to 8 tokens go to the CPU).  STRATA_PREFILL_CPU_SHARE=auto takes the measured balance.
+inline int64_t vk_q4_floor() {
+    static const bool off = [] { const char* e = std::getenv("STRATA_VK_PF_FLOOR"); return e != nullptr && e[0] == '0' && e[1] == '\0'; }();
+    if (off || std::string_view(strata::core::kGeometryName) != "q4_lite" || !switch_point_known()) return 0;
+    const int64_t res = g_sp_resident.load(std::memory_order_acquire), tot = g_sp_total.load(std::memory_order_acquire);
+    if (tot <= 0 || !fused_ring()) return 0;
+    const int64_t x = std::max<int64_t>(0, tot - res);
+    if (x == 0) return 16;
+    if (cpu_share_explicit() == 0.0 || (cpu_share_explicit() == -2.0 && g_vk_share_disarmed)) return 128;   // the share off by hand (or disarmed): the staged walk alone wins below ~100 tokens (9070 XT: 64 296 -> 355 ms streamed, 128 388 -> 352)
+    if (!(g_sp_blob_mb > 0.0 && g_sp_link_gbps > 0.0)) return 0;
+    const double f_ms = (double) x * g_sp_blob_mb / g_sp_link_gbps;
+    const double t = (f_ms - 150.0) / 0.28;
+    if (t <= 32.0) return 16;
+    return std::min<int64_t>(kStreamAllMinDefault, (int64_t) std::llround(t / 64.0) * 64);
+}
+#endif
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
+#if defined(STRATA_GPU_VULKAN)
+    if (const int64_t v = vk_q4_floor(); v > 0) return v;
+#endif
     if (strata::core::rdna23_active() && cpu_share_explicit() == -2.0 && fused_ring())
         return default_stream_floor();
 #if defined(STRATA_PF_OWN_ONLY)
@@ -902,6 +948,21 @@ inline int cpu_share_nt() {
     int n = (!explicit_nt && g_share_nt_arch > 0 && g_share_default && cpu_share_explicit() == -2.0) ? g_share_nt_arch : env_n;
     if (!explicit_nt && rdna23 && n <= strata::kernels::cpu::MAXT) n = 384;
     return n <= strata::kernels::cpu::MAXT ? (int) strata::kernels::cpu::MAXT : std::min(n, max_nt);
+}
+#if defined(STRATA_GPU_VULKAN)
+bool g_vk_share_nt_t = false;   // the Vulkan Qwen4 floor rule armed the share (vk_q4_floor): its expert width follows the chunk
+#endif
+// The CPU share's expert width for a chunk of T tokens: cpu_share_nt(), but on the Vulkan Qwen4 build's default-armed share
+// (arm_cpu_share, vk_q4_floor) 8 below 320 tokens, 10 below 448 and 12 above: RX 9070 XT, UD-Q4_K_XL, ms, widths 8 / 10 / 12
+// (3 runs each, interleaved): 128 tokens 180-187 / 186-188 / 196-197, 256 218-223 / 222-224 / 234-237, 384 280-283 / 257-274 /
+// 275-280, 512 329-330 / 314 / 306-310.  STRATA_PREFILL_CPU_SHARE_NT sets one width by hand.
+inline int cpu_share_nt_for(int64_t T) {
+#if defined(STRATA_GPU_VULKAN)
+    static const bool explicit_nt = std::getenv("STRATA_PREFILL_CPU_SHARE_NT") != nullptr;
+    if (g_vk_share_nt_t && !explicit_nt && g_share_default && cpu_share_explicit() == -2.0) return T < 320 ? 8 : T < 448 ? 10 : 12;
+#endif
+    (void) T;
+    return cpu_share_nt();
 }
 constexpr int64_t kShareRowsMax = 16384;   // the CPU share's rows a layer may take (wide groups): 16384 x 2560 floats = 160 MiB of pinned rows
 inline int64_t share_rows_max() {
@@ -1206,7 +1267,8 @@ inline bool pf_dm16() {
 // STRATA_PF_R16 (CUDA opt-in =1, default 0): keep the 4-stream hyper-connection residual R in scaled FP16 (R * 0.25f)
 // across layers 1..L-1, halving all 78 HC read+write DRAM hops (clean-room MIT).
 [[maybe_unused]] inline bool pf_r16() {
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && \
+    !defined(STRATA_GPU_VULKAN)   // Vulkan: the R16 kernels are CUDA's
 #ifdef STRATA_RTX30_CUDA
     static const int env = [] { const char* e = std::getenv("STRATA_PF_R16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
     if (env >= 0) return env == 1;
@@ -4836,7 +4898,25 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
     // 673 -> 714, 1,650 927 -> 1,335, 2,500 1,166 -> 1,990; RX 9070 XT 506 -> 542, 679 -> 1,091, 851 -> 1,593.
     // STRATA_PREFILL_CPU_SHARE=auto turns it on there.  (fused_ring() caches its answer: asked only once the pack's
     // layout is loaded.)
-    if (applies && by_default && cpu_share_explicit() == -2.0 && !strata::kernels::cpu::expert_layout().fmt.empty() &&
+    const int64_t vk_floor = vk_q4_floor();
+    if (vk_floor > 0) {   // the Qwen4 build's floor (vk_q4_floor): the share takes the chunks below it, keeping the int8 kernels
+        static bool said = false;
+        if (!said) {
+            said = true;
+            std::fprintf(stderr, "prefill: prompt chunks of %lld tokens or more stream every expert the card does not hold (%lld of %lld "
+                                 "not held); a shorter chunk stages its routed ones%s. STRATA_VK_PF_FLOOR=0 keeps 1,024.\n", (long long) vk_floor,
+                         (long long) std::max<int64_t>(0, g_sp_total.load() - g_sp_resident.load()), (long long) g_sp_total.load(),
+                         applies && by_default && cpu_share_explicit() == -2.0 ? ", with the CPU share" : "");
+        }
+        if (applies && by_default && cpu_share_explicit() == -2.0) {
+            g_share_limit_arch = vk_floor;
+            if (g_share_fixed < 0.0) g_share_fixed = 0.9;   // (Prefill::fix_cpu_share's learned share replaces it)
+            // experts of up to 12 tokens to the CPU, by the chunk's length (cpu_share_nt_for; 8 by default): the buffers' width
+            g_share_nt_arch = 12;
+            g_vk_share_nt_t = true;
+        }
+        if (applies && cpu_share_explicit() != 0.0) g_vk_share_own = true;
+    } else if (applies && by_default && cpu_share_explicit() == -2.0 && !strata::kernels::cpu::expert_layout().fmt.empty() &&
         fused_ring()) {
         by_default = false;
         static bool said = false;
@@ -4951,9 +5031,15 @@ bool Prefill::arm_cpu_share_split(bool applies, double floor_ms, int pool_worker
 
 void Prefill::disarm_default_cpu_share() {
     if (!g_share_default) return;
+#if defined(STRATA_GPU_VULKAN)
+    g_vk_share_disarmed = true;
+#endif
     g_share_default = false;
     g_share_limit_arch = 0;
     g_share_nt_arch = 0;
+#if defined(STRATA_GPU_VULKAN)
+    g_vk_share_nt_t = false;
+#endif
     if (cpu_share_explicit() == -2.0) g_stream_min_share = 0;
 }
 
@@ -8405,11 +8491,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // a blob the CPU reads from RAM: page-locked, or any other that is not assembled into a
 #if defined(STRATA_HAVE_Q4S)
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages, or Q4S zero-copy body)
-                                if (c <= cpu_share_nt() && (q4s_l ? (m.src->q4s_header(l, e) != nullptr)
+                                if (c <= cpu_share_nt_for(T) && (q4s_l ? (m.src->q4s_header(l, e) != nullptr)
                                                                   : (m.src->pinned(l, e) || !m.src->transient(l, e))))
 #else
                                 // short-lived buffer (the arena's unpinned part, the mapped experts.bin's pages)
-                                if (c <= cpu_share_nt() && (m.src->pinned(l, e) || !m.src->transient(l, e)))
+                                if (c <= cpu_share_nt_for(T) && (m.src->pinned(l, e) || !m.src->transient(l, e)))
 #endif
                                     cand.emplace_back(c, e);
                             }
