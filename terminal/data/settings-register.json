@@ -54639,7 +54639,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 16076,
+     "line": 16111,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -69765,7 +69765,7 @@
    "doc_mentions": [
     "docs/DETAILS.md:1381",
     "docs/DETAILS.md:1398",
-    "docs/AMD_VULKAN.md:175"
+    "docs/AMD_VULKAN.md:212"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -69801,7 +69801,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1381",
-    "docs/AMD_VULKAN.md:175"
+    "docs/AMD_VULKAN.md:212"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -69893,7 +69893,7 @@
     "docs/DETAILS.md:1824",
     "docs/DETERMINISTIC.md:16",
     "docs/AMD_HIP.md:315",
-    "docs/AMD_VULKAN.md:176",
+    "docs/AMD_VULKAN.md:213",
     "docs/OLDER_GPUS.md:260",
     "docs/OLDER_GPUS.md:268",
     "docs/OLDER_GPUS.md:383",
@@ -71376,7 +71376,7 @@
     "docs/DETAILS.md:361",
     "docs/DETAILS.md:1260",
     "docs/AMD_HIP_PERFORMANCE.md:21",
-    "docs/AMD_VULKAN.md:177",
+    "docs/AMD_VULKAN.md:214",
     "docs/bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md:29",
     "docs/bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md:35",
     "docs/bench-results/2026-10-08-community-2x-rtx3080-20gb-ud-q4-k-xl-512k-pool/README.md:89",
@@ -71425,9 +71425,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1375",
-    "docs/AMD_VULKAN.md:193",
-    "docs/AMD_VULKAN.md:200",
-    "docs/AMD_VULKAN.md:210"
+    "docs/AMD_VULKAN.md:230",
+    "docs/AMD_VULKAN.md:237",
+    "docs/AMD_VULKAN.md:247"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -94406,7 +94406,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 13548,
+     "line": 13583,
      "value": "1"
     }
    ],
@@ -94579,7 +94579,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETERMINISTIC.md:17",
-    "docs/AMD_VULKAN.md:214"
+    "docs/AMD_VULKAN.md:251"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -103959,7 +103959,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_VULKAN.md:179"
+    "docs/AMD_VULKAN.md:216"
    ],
    "first_commit": "68df9c413e",
    "first_date": "2026-12-23",
@@ -104027,7 +104027,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_VULKAN.md:184"
+    "docs/AMD_VULKAN.md:221"
    ],
    "first_commit": "f03f2e1749",
    "first_date": "2026-12-23",
@@ -104062,7 +104062,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_VULKAN.md:194"
+    "docs/AMD_VULKAN.md:231"
    ],
    "first_commit": "68df9c413e",
    "first_date": "2026-12-23",
