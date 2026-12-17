@@ -742,7 +742,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (283)
+## Switches that go back to earlier behaviour (284)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -1029,6 +1029,7 @@ version made it the default.
 | `STRATA_UMA_RESERVE_GIB` | on / off | NVIDIA and AMD | v0.2.16 | [release-notes-0.2.2.md](release-notes-0.2.2.md), [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_VK_FILL_SDMA` | on / off | NVIDIA and AMD | - | [AMD_VULKAN.md](AMD_VULKAN.md) |
 | `STRATA_VK_INLINE_LAUNCH` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_VK_PF_FLOOR` | on / off | NVIDIA and AMD | - | [AMD_VULKAN.md](AMD_VULKAN.md) |
 | `STRATA_WDDM_SHARED_RESERVE_MIB` | number | NVIDIA and AMD | v0.2.17 | - |
 | `STRATA_WIN_L0_DIRECT_COPY` | on / off | Intel Arc | v0.2.30 | [INTEL.md](INTEL.md) |
 | `STRATA_XN_F16` | on / off | NVIDIA and AMD | v0.2.16 | [DETAILS.md](DETAILS.md) |
