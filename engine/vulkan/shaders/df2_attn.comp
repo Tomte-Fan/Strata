@@ -1,10 +1,13 @@
 // df2_attn.comp - the DFlash2 drafter's windowed non-causal attention, partials per 128-key chunk (kernels/cuda/dflash2.cu
 // attn_part_kernel, the portable kernel; HIP's gfx11 build runs a WMMA one).  df2_small.comp mode 7 merges the partials.
 //
-// grid (8 K/V heads, kDf2MaxChunks), 128 threads.  The 32 queries (4 heads x 8 rows) of a K/V head share each 32-key tile:
+// grid (query heads / 4, kDf2MaxChunks), 128 threads: one workgroup a group of four query heads, its K/V head the group / (groups / K/V
+// heads) (kernels/cuda/dflash2.cu's qgroup and groups_per_kv: Flash-Next 32 / 8 heads, one group a K/V head; Qwen4-35B-A3B 16 / 2, two).
+// The 32 queries (4 heads x 8 rows) of a group share each 32-key tile:
 // S = Q K^T in 4 x 4 register tiles (64 threads), the online softmax per query (4 lanes a query), O += P V in 4 x 8 register tiles
-// (128 threads).  Row i at position s + i sees context position j when s + i - j < window, and every block key; with ring tags a
-// slot that does not hold the row it should is masked.  The partial of query a: [m, l, o[128]] at part[((chunk * 8 + kvh) * 32 + a) * 130].
+// (128 threads).  Row i at position s + i sees context position j when s + i - j < window, and every block key (causal: the block keys
+// up to its own row, df2_block_key_visible); with ring tags a slot that does not hold the row it should is masked.  The partial of query a:
+// [m, l, o[128]] at part[((chunk * groups + group) * 32 + a) * 130].
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_buffer_reference : require
@@ -13,8 +16,9 @@
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform Pc {
-    int ring_slots, window, has_tag, pad0;
+    int ring_slots, window, has_tag, causal;
     uint64_t q, kring, vring, kblk, vblk, anchor_pos, part, tag, epoch;
+    int kv_heads, groups_per_kv;
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
@@ -24,7 +28,7 @@ layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64
 
 #include "q8_1_quant.glsl"   // iq_expf: __expf
 
-const int HD = 128, KV = 8, GQA = 4, ROWS = 8, CHUNK = 128;
+const int HD = 128, ROWS = 8, CHUNK = 128;
 const int AS4 = 33;   // vec4 row stride of the Q / K / V tiles (132 floats)
 const int PS = 36;    // stride of the transposed probabilities P[key][query]
 const float NEG_INF = -1.0 / 0.0;
@@ -40,12 +44,13 @@ int g_s, g_lo, g_nctx, g_nkeys, g_kvh;
 
 vec4 fetch_one(int k, int d4, uint64_t ring, uint64_t blk) {
     if (k < g_nctx) return V4(ring).v[((g_kvh * pc.ring_slots + (g_lo + k) % pc.ring_slots) * HD) / 4 + d4];
-    if (k < g_nkeys) return V4(blk).v[(((k - g_nctx) * KV + g_kvh) * HD) / 4 + d4];
+    if (k < g_nkeys) return V4(blk).v[(((k - g_nctx) * pc.kv_heads + g_kvh) * HD) / 4 + d4];
     return vec4(0.0);
 }
 
 void main() {
-    const int kvh = int(gl_WorkGroupID.x), chunk = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationIndex);
+    const int qgroup = int(gl_WorkGroupID.x), groups = int(gl_NumWorkGroups.x), chunk = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationIndex);
+    const int kvh = qgroup / pc.groups_per_kv;
     const int s = I32(pc.anchor_pos).i[0];
     const int window = pc.window;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
@@ -55,7 +60,7 @@ void main() {
     g_s = s; g_lo = lo; g_nctx = nctx; g_nkeys = nkeys; g_kvh = kvh;
     const int64_t ep = pc.has_tag != 0 ? (int64_t(I32(pc.epoch).i[0]) << 32) : 0l;
     F32 part = F32(pc.part);
-    const int pbase = ((chunk * KV + kvh) * 32) * 130;
+    const int pbase = ((chunk * groups + qgroup) * 32) * 130;
     if (k_begin >= nkeys) {   // workgroup-uniform
         for (int i = tid; i < 32 * 130; i += 128) part.f[pbase + i] = (i % 130 == 0) ? NEG_INF : 0.0;
         return;
@@ -64,7 +69,7 @@ void main() {
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        Qs[a * AS4 + d4] = V4(pc.q).v[((row * 32 + kvh * GQA + g) * HD) / 4 + d4] * scale;
+        Qs[a * AS4 + d4] = V4(pc.q).v[((row * groups * 4 + qgroup * 4 + g) * HD) / 4 + d4] * scale;
     }
     if (tid < 32) { m_s[tid] = NEG_INF; l_s[tid] = 0.0; }
     float O[4][8];
@@ -107,6 +112,7 @@ void main() {
                     const int qi = qg * 4 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
                     bool ok = k < nkeys;
                     if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t] != 0u;
+                    else if (ok && pc.causal != 0) ok = k - nctx <= row;   // df2_block_key_visible
                     Sc[qi * 33 + t] = ok ? acc[i][j] : NEG_INF;
                 }
         }
