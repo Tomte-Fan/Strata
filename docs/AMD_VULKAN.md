@@ -118,6 +118,26 @@ Vulkan's UD-Q4_K_XL:
 Each Vulkan figure is the drafter at its fastest window of those measured (DFlash2 4, 6 and 8; MTP 2, 3 and 4), with
 `--draft-conf 0.35`.
 
+To use it from Strata, build a second copy for Qwen4 and add it the same way:
+
+```sh
+cmake -S engine/vulkan -B engine/vulkan/build-q4 -G Ninja -DSTRATA_GEOMETRY=q4_lite
+ninja -C engine/vulkan/build-q4 strata
+strata components add-build engine/vulkan/build-q4 --backend vulkan
+```
+
+`add-build` asks the build which model it was made for (`strata --geometry`) and keeps it as the engine for
+Qwen4-35B-A3B. The engine for the other models stays as it is. `strata launch` then offers Qwen4 as the GGUF builds
+(UD-Q4_K_XL first), not Strata's own Compact, Balanced and Ultra files, which this engine cannot read. From the command
+line: `strata launch --family qwen4-35b-a3b --model UD-Q4_K_XL`.
+Drafting Auto uses DFlash2 on this engine, with window 4 on RX 9000 cards and 8 on RX 7000 and RX 6000 cards (the
+fastest windows in the table above). Setup downloads the drafter (0.79 GB) with the model. With several requests at
+once, Auto uses the MTP. With the HIP engine nothing changes: Auto is the MTP there.
+
+Checked on 2026-12-17 on the RX 9070 XT: `strata launch --family qwen4-35b-a3b --model UD-Q4_K_XL` installed the
+model and the drafter and served it with DFlash2. The same chat request (300 new tokens, twice) decoded at 138.8-142.9
+tok/s through the server, and at 114.6-120.2 tok/s with `--drafting mtp`.
+
 How it gets there, so the numbers can be checked:
 
 - **Matrix cores.** On RX 7000 and 9000 cards the prompt's products run on the cards' matrix cores through
@@ -261,7 +281,8 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
   has no per-request drafters. So Auto uses the MTP with `--parallel`, and `--drafting dflash2 --parallel N` does too
   (Strata says so). For one conversation at a time leave `--parallel` out: Auto then uses DFlash2, about 12% faster
   than the MTP on the RX 7900 XTX (table above). Speed with several requests was not measured.
-- Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL). Other models were not tested.
+- Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL) and Qwen4-35B-A3B (Unsloth's
+  UD-Q4_K_XL and UD-IQ4_XS, ISTA-DASLab's GSQ-RCO-Q3_K_XL and GSQ-RCO-IQ2_S). Other models were not tested.
 - KV formats: FP16 and int8 everywhere; q4_0 and the mixed K8V4 run the older attention kernels in the prompt.
 - RX 6900 XT prompts are 7% slower than with the HIP engine (no matrix cores; the plain kernels and the CPU-sorted
   path).
