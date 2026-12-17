@@ -101,6 +101,23 @@ a tile of 128 threads, so two workgroups share a compute unit. Both also apply t
 prompts there went from 2,711-2,730 to 1,959-1,971 ms at 961 tokens and from 8,476-9,245 to 4,332-4,341 ms at 3,965
 tokens (the same build with `STRATA_VK_PFGEMM_BIG=0 STRATA_VK_MMQ_BIG=0`, 2026-12-17; not yet measured against HIP).
 
+DFlash2 runs for Qwen4-35B-A3B too: the RadixArk drafter (`RadixArk/Qwen4-35B-A3B-Dflash2`, the pack Strata's setup makes from it)
+with `--draft-tap block-input`. Decode of 256 tokens after a short chat prompt and after a 961-token prompt, 2026-12-17, two
+rounds (tok/s). The HIP column is 0.1.83 with 0.2.33's arguments and its Compact `.strata` build, so its files differ from
+Vulkan's UD-Q4_K_XL:
+
+| tok/s | Vulkan DFlash2 | Vulkan MTP | HIP DFlash2 |
+|---|---|---|---|
+| RX 9070 XT, chat | 129.3-131.5 (`--spec 4`) | 114.5-115.3 (`--spec 3`) | 128.5 (`--spec 6`) |
+| RX 9070 XT, 961 tokens | 147.9-148.1 (`--spec 4`) | 131.1 (`--spec 4`) | 117.1 |
+| RX 7900 XTX, chat | 154.8-155.2 (`--spec 8`) | 146.1-146.6 (`--spec 4`) | 120.7-136.0 (`--spec 5`) |
+| RX 7900 XTX, 961 tokens | 164.2-164.5 (`--spec 8`) | 152.2-152.5 (`--spec 4`) | 116.0-118.6 |
+| RX 6900 XT, chat | 101.2-102.2 (`--spec 8`) | 91.3-91.6 (`--spec 3`) | 78.1-79.3 (`--spec 6`) |
+| RX 6900 XT, 961 tokens | 105.8-105.9 (`--spec 8`) | 101.8-101.9 (`--spec 4`) | 88.2-90.1 |
+
+Each Vulkan figure is the drafter at its fastest window of those measured (DFlash2 4, 6 and 8; MTP 2, 3 and 4), with
+`--draft-conf 0.35`.
+
 How it gets there, so the numbers can be checked:
 
 - **Matrix cores.** On RX 7000 and 9000 cards the prompt's products run on the cards' matrix cores through
