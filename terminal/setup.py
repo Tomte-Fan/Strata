@@ -13001,6 +13001,39 @@ def qwen4_hip_card_for_package(gpu) -> dict | None:
         return None
 
 
+def qwen4_vulkan_dflash2(data: Path, model: str, backend: str | None, gpu: dict | None) -> None:
+    """The AMD Vulkan engine (engine/vulkan): Auto is DFlash2 for Qwen4 there (drafting.qwen4_vulkan_auto), so a fresh download fetches its drafter too (0.79 GB, packed here), as P14 fetches
+    the DFlash2 drafter Auto uses for Flash-Next; a start never downloads one (#7918).  The MTP layer stays: several requests at once start it.  On every other engine nothing happens.
+    A drafter that cannot be had is said and the model starts with the MTP: never a stop."""
+    try:
+        from strata_control import drafting, drafting_fetch
+        be, archs = drafting.hardware_for(backend)
+        if not drafting.qwen4_vulkan_auto(be, archs):
+            return
+        name = qwen4_family.model_key(model)
+        if drafting.qwen4_pack_ready(data, drafting.installed_qwen4_engine_exe(name, be)):
+            ok("DFlash2 drafter: ready (Auto drafts with it on this engine)")
+            return
+        say(f"  Auto drafts with DFlash2 on this engine: downloading its drafter ({drafting.QWEN4_DOWNLOAD_GB:.2f} GB, once), from {drafting.QWEN4_REPO}.")
+        longest = [0]
+
+        def show(step, done, total):
+            if total > 1:
+                line = f"  {step} {done / 1e9:.2f} of {total / 1e9:.2f} GB"
+                print("\r" + line.ljust(longest[0]), end="", flush=True)
+                longest[0] = max(longest[0], len(line))
+        out = drafting_fetch.ensure_for(data, model_name=name, backend=be, archs=archs, progress=show,
+                                        vram_mib=float((gpu or {}).get("vram_gb") or 0) * 1024 or None)
+        say()
+        if out is None:
+            warn("the DFlash2 drafter could not be fetched (no answer from the network): the model drafts with the MTP layer. `strata drafting fetch` gets it later")
+            return
+        ok("DFlash2 drafter: ready (Auto drafts with it on this engine)")
+    except Exception as e:                             # noqa: BLE001 - offline, refused, a failed check: the MTP layer is the fallback, never a stop
+        say()
+        warn(f"the DFlash2 drafter could not be fetched ({e}): the model drafts with the MTP layer. `strata drafting fetch` gets it later")
+
+
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
@@ -13158,6 +13191,8 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         else:
             mtp_rt = qwen4_gguf_mtp_rt(rt_home, model)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (on: the engine drafts with it on this card)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
+    if mtp_mode == "auto" and not defer_mtp and not qwen4_explicit_mtp(a, mtp_mode):
+        qwen4_vulkan_dflash2(data, model, backend, gpu)
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
     ok("pictures: " + (f"on ({mmproj.name})" if mmproj is not None else "off"))
