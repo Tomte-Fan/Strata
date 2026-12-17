@@ -12,7 +12,8 @@
 //                        shapes (K 320 / 2560 / 6144 / 10240, partial token and column tiles, beta 1, ldy > N),
 //                        and native() over Q8_0 blocks with ldx > K and a scratch that splits N into chunks at
 //                        4-byte (not 16-byte) aligned column offsets of Y.  Same reference, same bound.
-//   VK_GEMM_BENCH=1        times the prompt's FP16 products at T 3999 (whichever kernel the switch picks).
+//   VK_GEMM_BENCH=1        times the prompt's FP16 products at T 3999 (whichever kernel the switch picks); VK_GEMM_BENCH_T=<t>
+//                          at another length.
 //   the policy answers   bf16_converts_x() false, bf16_hcd_exact() false with nothing launched, set_dequant_side()
 //                        false with its message, and init() (its own scratch) producing the same product as
 //                        init_external().
@@ -80,6 +81,19 @@ bool download(void* dst, const void* src, size_t bytes) {
 }
 
 // one case: mode 0 BF16 / 1 FP16, the shape, the strides, beta
+// VK_GEMM_HASH=1: each product's result as an FNV-1a hash of its bits (two runs' lines compare two kernels' bits)
+void print_bits_hash(const std::vector<float>& v) {
+    const char* e = std::getenv("VK_GEMM_HASH");
+    if (e == nullptr || e[0] != '1') return;
+    uint64_t h = 1469598103934665603ull;
+    for (float f : v) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        for (int b = 0; b < 4; ++b) h = (h ^ ((u >> (8 * b)) & 0xFFu)) * 1099511628211ull;
+    }
+    std::printf("vk_gemm_test: bits %zu values %016llx\n", v.size(), (unsigned long long) h);
+}
+
 struct Case {
     const char* name;
     int mode;
@@ -124,6 +138,10 @@ int main() {
         {"f16 T999 N48 K320", 1, 999, 48, 320, 0, 0, 0.0f},
         {"f16 T150 N130 K10240", 1, 150, 130, 10240, 0, 0, 0.0f},
         {"f16 T256 N256 K64 beta 1", 1, 256, 256, 64, 0, 0, 1.0f},
+        // split k in the Qwen4 build (few tiles, a long k: pf_gemm_cm's slices + pf_gemm_red), and the two above
+        {"f16 split T383 N256 K8192 beta 1 ldy 260", 1, 383, 256, 8192, 260, 0, 1.0f},
+        {"bf16 split T15 N256 K2048", 0, 15, 256, 2048, 0, 0, 0.0f},
+        {"f16 split T1 N256 K8192", 1, 1, 256, 8192, 0, 0, 0.0f},
     };
     {
         const char* e = std::getenv("STRATA_VK_GEMM_CM");
@@ -183,6 +201,7 @@ int main() {
             CHECK_OK(stream_synchronize(stream));
             std::vector<float> got(size_t(c.T * ldy), 0.0f);
             CHECK(download(got.data(), dy, got.size() * 4));
+            print_bits_hash(got);
             // per element, relative to the sum of |term| (the metric gemm.cu's parity tests use)
             double worst = 0.0, mag_sum = 0.0;
             long bad = 0;
@@ -259,6 +278,7 @@ int main() {
             CHECK_OK(stream_synchronize(stream));
             std::vector<float> got(size_t(T * N), 0.0f);
             CHECK(download(got.data(), dy, got.size() * 4));
+            print_bits_hash(got);
             double worst = 0.0;
             long bad = 0;
             for (int64_t t = 0; t < T; ++t)
@@ -286,8 +306,12 @@ int main() {
         struct Shape { const char* name; int64_t N, K; };
         const Shape shapes[] = {{"attn_qkv N10240 K2560", 10240, 2560}, {"attn_gate N6144 K2560", 6144, 2560},
                                 {"ssm_out N2560 K6144", 2560, 6144}, {"attn_k N512 K2560", 512, 2560},
-                                {"N2560 K10240", 2560, 10240}};
-        const int64_t T = 3999;
+                                {"N2560 K10240", 2560, 10240}, {"q4 qkv N8192 K2048", 8192, 2048},
+                                {"q4 z N4096 K2048", 4096, 2048}, {"q4 out N2048 K4096", 2048, 4096},
+                                {"q4 hc N8192 K256", 8192, 256}, {"q4 hc down N256 K8192", 256, 8192},
+                                {"q4 router N256 K2048", 256, 2048}, {"q4 ab N32 K2048", 32, 2048}};
+        const char* bt = std::getenv("VK_GEMM_BENCH_T");   // another prompt length (the short prompts' skinny products)
+        const int64_t T = bt != nullptr ? std::atoll(bt) : 3999;
         for (const Shape& sh : shapes) {
             std::vector<uint16_t> x(size_t(T * sh.K)), w(size_t(sh.N * sh.K));
             for (auto& v : x) v = f16_from_f32(unit() * 2.0f - 1.0f);
@@ -311,8 +335,8 @@ int main() {
                 stream_synchronize(stream);
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / reps;
-                std::printf("vk_gemm_bench: T%lld %-24s %8.3f ms  %6.2f TFLOP/s\n", (long long) T, sh.name, ms,
-                            2.0 * double(T) * double(sh.N) * double(sh.K) / (ms * 1e9));
+                std::printf("vk_gemm_bench: T%lld %-24s %8.3f ms  %6.2f TFLOP/s  %5.0f GB/s of W\n", (long long) T, sh.name, ms,
+                            2.0 * double(T) * double(sh.N) * double(sh.K) / (ms * 1e9), 2.0 * double(sh.N) * double(sh.K) / (ms * 1e6));
             }
             for (void* p : {dx, dw, dy}) if (p) free_device(p);
         }
@@ -341,6 +365,7 @@ int main() {
             CHECK_OK(stream_synchronize(stream));
             std::vector<float> got(size_t(T * N), 0.0f);
             CHECK(download(got.data(), dy, got.size() * 4));
+            print_bits_hash(got);
             bool finite = true;
             for (float v : got) finite = finite && std::isfinite(v);
             ++g_checks;

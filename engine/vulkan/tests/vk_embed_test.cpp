@@ -19,6 +19,7 @@
 // order, so there is no tolerance to apply.
 //
 // SKIPs with 77 where there is no AMD/RADV device, like the other device tests.
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -71,6 +72,7 @@ constexpr int32_t kTokens[] = {15, 0, 7, 3, 11};
 // (iq_host_dots.hpp's block_bytes is per 32/64-value block, so this one has its own name)
 int blk256_bytes(int ty) {
     switch (ty) {
+        case 13: return sizeof(block_q5_K);
         case 14: return sizeof(block_q6_K);
         case 18: return sizeof(block_iq3_xxs);
         case 20: return 8 * (int) sizeof(block_iq4_nl);   // 8 x 32 values
@@ -107,6 +109,33 @@ void dq_host(int ty, const uint8_t* row, float* out) {
                         o[64] = (f16(x->d) * (float) sc[4]) * (float) (((ql[0] >> 4) | (((qh >> 4) & 3) << 4)) - 32);
                         o[96] = (f16(x->d) * (float) sc[6]) * (float) (((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32);
                     }
+                }
+                break;
+            }
+            case 13: {   // dq_q5_k: d * q - m as one fma (nvcc and hipcc contract it)
+                const auto* x = reinterpret_cast<const block_q5_K*>(blk);
+                const float dall = f16at(blk), dmin = f16at(blk + 2);
+                auto sm = [&](int j, int& d, int& m) {
+                    const uint8_t* q = x->scales;
+                    if (j < 4) { d = q[j] & 63; m = q[j + 4] & 63; }
+                    else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
+                };
+                for (int tt = 0; tt < 64; ++tt) {
+                    const int il = tt / 16, ir = tt % 16, is = 2 * il;
+                    float* y = yb + 64 * il + 2 * ir;
+                    const uint8_t* ql = x->qs + 32 * il + 2 * ir;
+                    const uint8_t* qh = x->qh + 2 * ir;
+                    int sc = 0, m = 0;
+                    sm(is + 0, sc, m);
+                    const float d1 = dall * (float) sc, m1 = dmin * (float) m;
+                    sm(is + 1, sc, m);
+                    const float d2 = dall * (float) sc, m2 = dmin * (float) m;
+                    uint8_t hm = (uint8_t) (1 << (2 * il));
+                    y[0] = std::fma(d1, (float) ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)), -m1);
+                    y[1] = std::fma(d1, (float) ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)), -m1);
+                    hm <<= 1;
+                    y[32] = std::fma(d2, (float) ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)), -m2);
+                    y[33] = std::fma(d2, (float) ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)), -m2);
                 }
                 break;
             }
@@ -228,6 +257,7 @@ void fill_row(int ty, uint8_t* row, std::mt19937& rng) {
             std::memcpy(at, &h, 2);
         };
         if (ty == 14) put_scale(blk + 208);
+        else if (ty == 13) { put_scale(blk); put_scale(blk + 2); }   // d and dmin
         else if (ty == 20) { for (int k = 0; k < 8; ++k) put_scale(blk + (size_t) 18 * k); }
         else if (ty == 30) {
             for (int i = 0; i < 256; ++i) {
@@ -346,12 +376,14 @@ int main() {
 
     // ---- 0. policy: exactly the types the shader dequantizes -----------------------------------------------
     // Q8_0 (8) is the Unsloth UD-Q4_K_XL pack's token_embd (its 32-value blocks: not in the 256-block loop below)
-    for (int ty : {8, 14, 18, 20, 21, 22, 23, 30, 42}) CHECK(strata::kernels::embed_type_supported(ty));
-    for (int ty : {2, 3, 6, 7, 11, 12, 13, 16, 17, 29, 40, 144, 145, 146, 147, 148, 149})
+    // Q5_K (13) is the token_embd of Unsloth's Qwen4-35B-A3B UD-IQ4_XS
+    for (int ty : {8, 13, 14, 18, 20, 21, 22, 23, 30, 42}) CHECK(strata::kernels::embed_type_supported(ty));
+    for (int ty : {2, 3, 6, 7, 11, 12, 16, 17, 29, 40, 144, 145, 146, 147, 148, 149})
         CHECK(!strata::kernels::embed_type_supported(ty));
-    for (int ty : {14, 18, 20, 21, 22, 23, 30, 42})
+    for (int ty : {13, 14, 18, 20, 21, 22, 23, 30, 42})
         CHECK(strata::kernels::iq_row_bytes(ty, kNEmbd) == (size_t) blk256_bytes(ty) * kBlocksPerRow);
 
+    run_type(13, "Q5_K");
     run_type(14, "Q6_K");
     run_type(18, "IQ3XXS");
     run_type(20, "IQ4NL");

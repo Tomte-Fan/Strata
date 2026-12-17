@@ -1,14 +1,17 @@
 // src/engine/qsa_prompt_attn.cpp - the prompt's attention on Vulkan: kernels::qsa_prompt_attn_batch through
 // shaders/qsa_prompt_attn.comp (one pass per query and KV head, an online softmax over the query's own cells; see there).
 //
-// It takes the pack's geometry - head_dim 256, 12 query heads a KV head - with fp16 or int8 pools.  For anything else
+// It takes the compiled geometry's shape - head_dim 256, its query heads a KV head (12 on Flash-Next, 8 on q4_lite; the
+// shader is compiled for that number) - with fp16 or int8 pools.  For anything else
 // (q4_0 or K8V4 pools, E4M3 bytes, another geometry) and with STRATA_VK_PROMPT_ATTN=0 it answers false and launches
 // nothing; the caller (prefill.cpp) then loops qsa_decode_attn_batch as before.  qsa_prompt_attn_batch_gated (the
 // output gate in the epilogue) stays false: the caller runs gate_attn after it (about 5 ms of a 4K prompt).
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/kernels/coopmat.hpp"
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -23,6 +26,11 @@ using strata::gpu::kSuccess;
 using strata::gpu::Stream;
 using namespace strata::gpu::vulkan;
 
+// the query heads a KV head qsa_prompt_attn.comp is compiled for (GEO_HPK, shaders/CMakeLists.txt)
+constexpr int64_t kHeadsPerKv = strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv;
+static_assert(kHeadsPerKv % 4 == 0, "qsa_prompt_attn.comp: 4 groups of heads");
+static_assert(kHeadsPerKv <= 16, "qsa_prompt_attn_cm.comp: one 16-row tile of heads");
+
 struct PcPrompt {   // qsa_prompt_attn.comp's push block
     int32_t n_head_kv, page_size, cap, kv_mode, n_head;
     float scale;
@@ -31,18 +39,70 @@ struct PcPrompt {   // qsa_prompt_attn.comp's push block
 };
 static_assert(sizeof(PcPrompt) == 104, "qsa_prompt_attn.comp's push block");
 
+Pipeline find(const char* name, const char* fallback) {
+    for (int i = 0; i < shader_count(); ++i) {
+        if (std::strcmp(shader_info(i).name, name) != 0) continue;
+        std::string err;
+        Pipeline p = pipeline_module(i, err);
+        if (!p) std::fprintf(stderr, "vulkan %s: %s; %s\n", name, err.c_str(), fallback);
+        return p;
+    }
+    return nullptr;
+}
+
 Pipeline pipe() {
     static bool tried = false;
     static Pipeline p = nullptr;
     if (tried) return p;
     tried = true;
-    for (int i = 0; i < shader_count(); ++i) {
-        if (std::strcmp(shader_info(i).name, "qsa_prompt_attn") != 0) continue;
-        std::string err;
-        p = pipeline_module(i, err);
-        if (!p) std::fprintf(stderr, "vulkan qsa_prompt_attn: %s; the prompt keeps the decode attention\n", err.c_str());
-        break;
-    }
+    p = find("qsa_prompt_attn", "the prompt keeps the decode attention");
+    return p;
+}
+
+// qsa_prompt_attn_cm.comp: the same attention on the FLOAT16 matrix cores (both products; FLOAT32-level by high and low
+// FLOAT16 parts, as HIP's default prompt_attn_wmma).  Where the device has FLOAT16 cooperative matrices, by default for
+// 8 or fewer query heads a KV head (the packed tile: Qwen4-35B-A3B, 8; UD-Q4_K_XL, a 3,965-token prompt on an RX 7900 XTX:
+// attention 126-127 -> 110-111 ms, the prompt 4,098-4,118 -> 4,214 tok/s); Flash-Next's 12 measured no faster (2,330-2,352 tok/s on and 2,332-2,334 off,
+// same card and prompt), so there it stays off and the prompt keeps the bits of qsa_prompt_attn.comp.  STRATA_VK_PA_CM=0
+// keeps qsa_prompt_attn.comp everywhere, =1 takes the matrix cores for any head count.  Read at each call (a test switches it).
+Pipeline pipe_cm() {
+    const char* e = std::getenv("STRATA_VK_PA_CM");
+    if (e && e[0] == '0') return nullptr;
+    if (!(e && e[0] == '1') && kHeadsPerKv > 8) return nullptr;
+    static bool tried = false;
+    static Pipeline p = nullptr;
+    if (tried) return p;
+    tried = true;
+    if (!device_has_coopmat(false, true) || !coopmat_layout().ok || coopmat_layout().elems != 8) return nullptr;   // 8 a lane
+    p = find("qsa_prompt_attn_cm", "the prompt attention stays on the vector units");
+    return p;
+}
+// qsa_prompt_attn_r.comp: the matrix-core attention with its operands in registers (K's codes straight into the B
+// operands, the probabilities into the A operand, V through a 9 KB transposed int8 tile: 15 KB of shared memory against
+// qsa_prompt_attn_cm's 57 KB, so 8 subgroups a SIMD instead of 4), for int8 pools and 8 or fewer query heads a KV head,
+// where the device's FLOAT16 A / B operand orders and accumulator order are one of the two it is built for
+// (qsa_prompt_attn_r: RDNA4's; qsa_prompt_attn_r16: RDNA3's).  The same values scheme as qsa_prompt_attn_cm (the bits
+// differ in the summation order).  Qwen4-35B-A3B UD-Q4_K_XL, vk-qsa's VK_QSA_BENCH (3,965 queries): RX 9070 XT 21.1 ->
+// 9.8 ms a call, RX 7900 XTX 11.1 -> 6.9 ms; a 3,965-token prompt's attention 183 -> 74 ms on the 9070 XT.  By default
+// where it applies; STRATA_VK_PA_R=0 keeps qsa_prompt_attn_cm (and STRATA_VK_PA_CM=0 the vector kernel, as before).
+Pipeline pipe_r() {
+    static const bool want = [] { const char* e = std::getenv("STRATA_VK_PA_R"); return !(e && e[0] == '0'); }();
+    const char* cm = std::getenv("STRATA_VK_PA_CM");   // =0: the vector kernel everywhere (read at each call, as pipe_cm)
+    if (!want || kHeadsPerKv > 8 || (cm && cm[0] == '0')) return nullptr;
+    static bool tried = false;
+    static Pipeline p = nullptr;
+    if (tried) return p;
+    tried = true;
+    if (!device_has_coopmat(false, true) || !coopmat_layout().ok || coopmat_layout().elems != 8) return nullptr;
+    const int bl = coopmat_b_layout();
+    if ((bl != 8 && bl != 16) || coopmat_a_layout() != bl) return nullptr;
+    const CoopmatLayout& L = coopmat_layout();   // the accumulator: rows 8 (l >> 4) + i with BL 8, 2 i + (l >> 4) with 16
+    for (uint32_t l = 0; l < 32; ++l)
+        for (uint32_t i = 0; i < 8; ++i) {
+            const uint32_t rc = L.rc[l * 8 + i];
+            if ((rc & 15u) != (l & 15u) || (rc >> 4) != (bl == 8 ? 8u * (l >> 4) + i : 2u * i + (l >> 4))) return nullptr;
+        }
+    p = find(bl == 8 ? "qsa_prompt_attn_r" : "qsa_prompt_attn_r16", "the prompt attention keeps qsa_prompt_attn_cm");
     return p;
 }
 
@@ -54,14 +114,27 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;   // nothing to attend over counts as handled
     static const bool on = [] { const char* e = std::getenv("STRATA_VK_PROMPT_ATTN"); return !(e && e[0] == '0'); }();
-    if (!on || s.head_dim != 256 || s.n_head_kv <= 0 || s.n_head != 12 * s.n_head_kv || cap <= 0 || cap > 0x7FFFFFFF ||
+    if (!on || s.head_dim != 256 || s.n_head_kv <= 0 || s.n_head != kHeadsPerKv * s.n_head_kv || cap <= 0 || cap > 0x7FFFFFFF ||
         n_q > 65535 || qsa_pools_fp8(pools) || pools.k_q4 != nullptr || pools.v_q4 != nullptr || pools.page_table == nullptr)
         return false;
     const bool i8 = pools.k_q != nullptr;
     if (i8 ? (pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr)
            : (pools.k_pool == nullptr || pools.v_pool == nullptr))
         return false;
-    Pipeline p = pipe();
+    Pipeline p = i8 ? pipe_r() : nullptr;
+    bool reg = p != nullptr;
+    if (reg) {   // its K rows read 8 / 16 bytes at a time, its V rows 16
+        uint64_t ka = 0, va = 0;
+        if (!addr_of(pools.k_q, &ka) || !addr_of(pools.v_q, &va) || (ka % 16) != 0 || (va % 16) != 0) p = nullptr, reg = false;
+    }
+    if (p == nullptr) p = pipe_cm();
+    if (p != nullptr && !reg) {   // its rows are read 16 bytes at a time, int8 and fp16 alike
+        uint64_t ka = 0, va = 0;
+        if (!addr_of(i8 ? (const void*) pools.k_q : pools.k_pool, &ka) || !addr_of(i8 ? (const void*) pools.v_q : pools.v_pool, &va) ||
+            (ka % 16) != 0 || (va % 16) != 0)
+            p = nullptr;
+    }
+    if (p == nullptr) p = pipe();
     if (p == nullptr) return false;
     PcPrompt pc{int32_t(s.n_head_kv), int32_t(s.page_size), int32_t(cap), i8 ? 1 : 0, int32_t(s.n_head),
                 1.0f / std::sqrt(256.0f), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -75,7 +148,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     Grid g;
     g.x = uint32_t(n_q);
     g.y = uint32_t(s.n_head_kv);
-    if (dispatch((Stream) stream, p, &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1}) != kSuccess) {
+    const bool cm = p != pipe();
+    const uint32_t nt = reg ? 128 : 256;
+    const void* cmap[1] = {cm ? coopmat_layout().dev : nullptr};   // the accumulator's element map (binding 1)
+    if (dispatch((Stream) stream, p, &pc, sizeof pc, cm ? cmap : nullptr, cm ? 1 : 0, g, Grid{nt, 1, 1}) != kSuccess) {
         std::fprintf(stderr, "vulkan qsa_prompt_attn: dispatch failed\n");
         std::exit(1);
     }
@@ -83,7 +159,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 }
 
 bool qsa_prompt_attn_batch_gated(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t,
-                                 const QsaShapes&, const float*, uint16_t*, int64_t, int64_t, void*) {
+                                 const QsaShapes&, const float*, uint16_t*, int64_t, int64_t, void*, bool*) {
     return false;
 }
 

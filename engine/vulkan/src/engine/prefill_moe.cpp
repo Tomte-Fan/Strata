@@ -11,6 +11,7 @@
 // kernels::router_top10, which this backend has not ported, so that case refuses by name instead of guessing.
 #include "strata/prefill/kernels.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/kernels/router_top10.hpp"
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
@@ -32,6 +33,7 @@ using namespace strata::gpu::vulkan;
 
 constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;      // 2560
 constexpr int FFC = (int) strata::core::kCompiledGeometry.n_ff;      // 640
+constexpr int KU = (int) strata::core::kCompiledGeometry.n_expert_used;   // 10 (pf_moe.comp's GEO_KU)
 
 Pipeline module_pipe(const char* name) {
     static std::map<std::string, Pipeline> cache;
@@ -97,12 +99,16 @@ Grid blocks_for(int64_t n, int64_t per_block = 256) {   // ceil(n / per_block), 
 }  // namespace
 
 // kernels.cu: the native router, one warp a token
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t ld) {
     if (T <= 0) return;
     const char* what = "prefill/route";
-    if (n_expert != 512 && n_expert != 256)
-        refuse(what, "the CUDA falls back to kernels::router_top10 for n_expert " + std::to_string(n_expert) +
-                         ", which this backend has not ported (512 and 256 are)");
+    // ld: a logits row stride wider than n_expert, from HIP's R9700 concatenated router read (prefill.cpp rsh_cat_done),
+    // which this backend's Gemm never takes; pf_moe.comp reads packed rows
+    if (ld != 0 && ld != n_expert) refuse(what, "a logits row stride of " + std::to_string(ld) + " (packed rows only here)");
+    if (n_expert != 512 && n_expert != 256) {   // kernels.cu: the generic router for any other count
+        strata::kernels::router_top10(logits, (int) T, (int) n_expert, KU, ids, weights, stream);
+        return;
+    }
     PcMoe pc{};
     pc.mode = 0;
     pc.n_expert = int32_t(n_expert);
@@ -141,7 +147,8 @@ void swiglu_split_f16(const float* gu, uint16_t* h16, int64_t rows, int n_ff, bo
     run(pc, blocks_for((rows * int64_t(n_ff) + 1) / 2), what, stream);
 }
 
-void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream) {
+void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream, bool* out_bf16) {
+    if (out_bf16 != nullptr) *out_bf16 = false;   // FP16 out: the BF16 image is HIP's R9700 form
     if (n <= 0) return;
     const char* what = "prefill/swiglu_pair";
     PcMoe pc{};

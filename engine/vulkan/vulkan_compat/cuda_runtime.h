@@ -118,6 +118,11 @@ inline cudaError_t cudaSetDevice(int d) { return strata::gpu::set_device(d); }
 inline cudaError_t cudaGetDeviceCount(int* n) { return strata::gpu::device_count(n); }
 inline cudaError_t cudaDeviceSynchronize() { return strata::gpu::device_synchronize(); }
 inline cudaError_t cudaMemGetInfo(size_t* f, size_t* t) { return strata::gpu::mem_get_info(f, t); }
+// The per-thread stack limit (STRATA_CUDA_STACK_BYTES, generate.cpp): a CUDA device setting with no Vulkan counterpart (a
+// shader's stack is the compiler's).  Get answers 0 and Set refuses, so the caller prints its "failed" line and goes on.
+enum cudaLimit { cudaLimitStackSize = 0 };
+inline cudaError_t cudaDeviceGetLimit(size_t* v, cudaLimit) { if (v) *v = 0; return cudaSuccess; }
+inline cudaError_t cudaDeviceSetLimit(cudaLimit, size_t) { return strata::gpu::compat_detail::bad(); }
 inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp* p, int d) { return strata::gpu::get_device_properties(p, d); }
 inline cudaError_t cudaRuntimeGetVersion(int* v) { return strata::gpu::runtime_version(v); }
 inline cudaError_t cudaDriverGetVersion(int* v) { return strata::gpu::runtime_version(v); }

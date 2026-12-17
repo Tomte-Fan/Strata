@@ -3,9 +3,9 @@
 // (prefill::gdn_recurrence with its output norm, and the state-only form) over shaders/pf_gdn.comp.
 //
 // kernels/prefill/kernels.cu's default path for a chunk larger than 64 tokens is the tiled conv, the history
-// kernel and gdn_l2_kernel; this port runs the SERIAL conv (one thread a channel walking the chunk), which the
-// CUDA's own comment records as the same expression per element - hence the same bits - and then the same history
-// and L2 launches.
+// kernel and gdn_l2_kernel; this port runs the same tiles of 64 tokens (each starts from the three tokens before
+// it), the same expression per element as the serial walk and so the same bits, then the same history and L2
+// launches.
 //
 // The recurrence is `gdn_rec_cols_kernel` + `gdn_out_norm_kernel`, the pair every other CUDA variant in that
 // dispatch documents itself bit-identical to (the pipelined loads, the key-head form): one block a (head, quarter
@@ -28,6 +28,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <string_view>
 
 namespace strata::prefill {
 namespace {
@@ -92,6 +93,43 @@ void run(PcGdn pc, Grid g, const char* what, void* stream) {
     }
 }
 
+// gdn_chunk.comp's push block
+struct PcChunk {
+    int32_t T, HV, HK, C, ld16;
+    float eps;
+    int32_t pad0, pad1;
+    uint64_t state, h, gate, beta, z, gamma, tp, y16;
+};
+static_assert(sizeof(PcChunk) == 96, "gdn_chunk.comp's push block");
+
+// STRATA_GDN_CHUNKED (HIP's switch): 1 runs the recurrence with its output norm in chunks of 16 tokens on the FLOAT16 matrix
+// cores (gdn_chunk.comp, HIP's gfx12 chunked scan) for a prompt chunk of 64 tokens or more, 0 keeps the serial scan.
+// Unset: on in the Qwen4-35B-A3B build (q4_lite) where the device has float16 matrices, measured there with the other
+// prompt kernels of 2026-12-16, UD-Q4_K_XL, tok/s serial -> chunked: RX 7900 XTX 961 / 3,965 / 15,863 tokens 2,793-2,796 ->
+// 2,893-2,945, 4,916-4,929 -> 5,199-5,250, 4,798 -> 5,100-5,118; RX 9070 XT 3,965 / 15,863 tokens 3,245-3,277 -> 3,372-3,385,
+// 3,464-3,470 -> 3,647 (with STRATA_PREFILL_TIMING).  Off elsewhere (Flash-Next: not measured); the bits differ from the
+// serial scan's (state and output within 4.3e-4 relative, vk_prefill_gdn_test).
+}  // namespace
+int g_gdn_chunked_force = -1;   // vk_prefill_gdn_test: 0 / 1 in place of the variable
+namespace {
+bool chunked_on(int64_t T) {
+    static const int env_v = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED"); return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e); }();
+    static const bool by_default = std::string_view(strata::core::kGeometryName) == "q4_lite" && device_has_coopmat(false, true);
+    const int env = g_gdn_chunked_force >= 0 ? g_gdn_chunked_force : env_v;
+    if ((env < 0 ? !by_default : env == 0) || T < 64) return false;
+    static const bool ok = [] {
+        for (int i = 0; i < shader_count(); ++i)
+            if (std::strcmp(shader_info(i).name, "gdn_chunk") == 0) {
+                std::string err;
+                if (pipeline_module(i, err) != nullptr) return true;
+                std::fprintf(stderr, "vulkan prefill gdn: gdn_chunk: %s; the serial scan stays\n", err.c_str());
+                return false;
+            }
+        return false;
+    }();
+    return ok;
+}
+
 }  // namespace
 
 // kernels.cu: the gates
@@ -130,7 +168,9 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     pc.d = addr(h, "gdn_conv");
     Grid g1;
     g1.x = uint32_t((C + 127) / 128);
-    run(pc, g1, "prefill/gdn_conv", stream);
+    Grid gt = g1;
+    gt.y = uint32_t((T + 63) / 64);   // 64-token tiles
+    run(pc, gt, "prefill/gdn_conv", stream);
 
     // 2. the history after the chunk (the conv above read the old one)
     pc.mode = 2;
@@ -167,6 +207,37 @@ static void recurrence_impl(float* state, const float* h, const float* gate, con
     pc.ld16 = ld16;
     pc.eps = eps;
 
+    if (with_out && chunked_on(T)) {   // the chunked scan: T / P into y (free: the serial scan's FP32 output), then the scan
+        PcChunk cc{};
+        cc.T = int32_t(T);
+        cc.HV = HV;
+        cc.HK = HK;
+        cc.C = C;
+        cc.ld16 = int32_t(ld16);
+        cc.eps = eps;
+        cc.state = addr(state, "gdn_chunk");
+        cc.h = addr(h, "gdn_chunk");
+        cc.gate = addr(gate, "gdn_chunk");
+        cc.beta = addr(beta, "gdn_chunk");
+        cc.z = addr(z, "gdn_chunk");
+        cc.gamma = addr(gamma, "gdn_chunk");
+        cc.tp = addr(y, "gdn_chunk");
+        cc.y16 = addr(y16, "gdn_chunk");
+        Grid gp;
+        gp.x = uint32_t(HK);
+        gp.y = uint32_t((T + 15) / 16);
+        Error e = dispatch((Stream) stream, module_pipe("gdn_chunk_prep"), &cc, sizeof cc, nullptr, 0, gp, Grid{128, 1, 1});
+        if (e == kSuccess) {
+            Grid gs;
+            gs.x = uint32_t(HV);
+            e = dispatch((Stream) stream, module_pipe("gdn_chunk"), &cc, sizeof cc, nullptr, 0, gs, Grid{256, 1, 1});
+        }
+        if (e != kSuccess) {
+            std::fprintf(stderr, "prefill/gdn_chunk: dispatch failed (%d)\n", int(e));
+            std::exit(1);
+        }
+        return;
+    }
     // 1. the recurrence: block (head, quarter), 4 row groups x 32 columns
     pc.mode = 4;
     pc.a = addr(state, "gdn_recurrence");
