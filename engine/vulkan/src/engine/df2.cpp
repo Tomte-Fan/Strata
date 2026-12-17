@@ -90,10 +90,11 @@ struct PcTopk {
 static_assert(sizeof(PcTopk) == 72, "df2_topk.comp's push block");
 
 struct PcAttn {
-    int32_t ring_slots, window, has_tag, pad0;
+    int32_t ring_slots, window, has_tag, causal;
     uint64_t q, kring, vring, kblk, vblk, anchor_pos, part, tag, epoch;
+    int32_t kv_heads, groups_per_kv;
 };
-static_assert(sizeof(PcAttn) == 88, "df2_attn.comp's push block");
+static_assert(sizeof(PcAttn) == 96, "df2_attn.comp's push block");
 
 // modes 0..7 run their own build of df2_small.comp (df2_small_m<mode>: the other modes folded away); the rest the shared one
 void small(PcSmall& pc, Grid g, const char* what, void* stream) {
@@ -265,14 +266,22 @@ void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void*
     small(pc, grid((uint32_t) (I / 32 + 7) / 8, (uint32_t) rows), "swiglu_quant", stream);
 }
 
+// One workgroup a group of four query heads (dflash2.cu's qgroup), its K/V head the group / groups_per_kv: Flash-Next 32 / 8 heads, Qwen4-35B-A3B
+// 16 / 2.  `causal` masks the block keys after a row's own (df2_block_key_visible; the Qwen4 default, dflash2_attention_mode.hpp).
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   bool causal) {
-    if (causal) throw std::invalid_argument("df2_attention: the Vulkan kernel has no causal mode (STRATA_DF2_ATTN_MODE=causal)");
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag,
+                   const int32_t* epoch, bool causal) {
+    const int groups = q_heads / 4;
+    if (q_heads < 4 || q_heads % 4 != 0 || kv_heads < 1 || groups % kv_heads != 0)
+        throw std::invalid_argument("df2_attention: each K/V head must serve whole groups of four query heads (" + std::to_string(q_heads) + " / " +
+                                    std::to_string(kv_heads) + ")");
     PcAttn pa{};
     pa.ring_slots = ring_slots;
     pa.window = window;
     pa.has_tag = tag != nullptr;
+    pa.causal = causal ? 1 : 0;
+    pa.kv_heads = kv_heads;
+    pa.groups_per_kv = groups / kv_heads;
     pa.q = addr(q, "attention");
     pa.kring = addr(kring, "attention");
     pa.vring = addr(vring, "attention");
@@ -284,23 +293,20 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         pa.tag = addr(tag, "attention");
         pa.epoch = addr(epoch, "attention");
     }
-    launch("df2_attn", &pa, sizeof pa, grid((uint32_t) kDf2Kv, (uint32_t) kDf2MaxChunks), 128, "attn_part", stream);
+    launch("df2_attn", &pa, sizeof pa, grid((uint32_t) groups, (uint32_t) kDf2MaxChunks), 128, "attn_part", stream);
     PcSmall pc{};
     pc.mode = 7;
+    pc.i0 = groups;
     pc.p[0] = pa.part;
     pc.p[1] = addr(xq, "attention");
     pc.p[2] = addr(xd, "attention");
-    small(pc, grid((uint32_t) kDf2Kv * 32 / 2), "attn_merge", stream);
+    small(pc, grid((uint32_t) groups * 32 / 2), "attn_merge", stream);
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag,
-                   const int32_t* epoch, bool causal) {
-    if (q_heads != kDf2Kv * kDf2Gqa || kv_heads != kDf2Kv)
-        throw std::invalid_argument("df2_attention: the Vulkan kernel runs the Flash-Next geometry (" + std::to_string(kDf2Kv * kDf2Gqa) +
-                                    " query and " + std::to_string(kDf2Kv) + " K/V heads), not " + std::to_string(q_heads) + " / " +
-                                    std::to_string(kv_heads));
-    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream, tag, epoch, causal);
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                   bool causal) {
+    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kDf2Kv * kDf2Gqa, kDf2Kv, part, xq, xd, stream, tag, epoch, causal);
 }
 
 // The BF16 K/V ring is CUDA's (sm_80+ tensor cores); here the ring stays FP32, as before it existed.
