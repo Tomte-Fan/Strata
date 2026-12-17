@@ -8,6 +8,7 @@
 //
 // SKIPs with 77 where there is no AMD/RADV Vulkan device.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -23,6 +25,7 @@
 using namespace strata::gpu;
 using namespace strata::gpu::vulkan;
 using namespace strata::prefill;
+namespace strata::prefill { extern int g_gdn_chunked_force; }   // prefill_gdn.cpp: the chunked scan on (1) or off (0)
 
 static int g_fail = 0;
 static int g_checks = 0;
@@ -46,7 +49,9 @@ static int g_checks = 0;
 
 namespace {
 
-constexpr int C = 10240, HK = 16, HV = 48, S = 128;   // the geometry's 16 k heads, so 32 q/k heads
+// the compiled model shape (Flash-Next 10240 / 16 / 48, q4_lite 8192 / 16 / 32): the kernels are built for it
+constexpr int C = (int) strata::core::kCompiledGeometry.ssm_conv_channels, HK = (int) strata::core::kCompiledGeometry.ssm_k_heads,
+              HV = (int) strata::core::kCompiledGeometry.ssm_v_heads, S = (int) strata::core::kCompiledGeometry.ssm_state_size;
 
 uint32_t g_seed = 41;
 uint32_t rnd() {
@@ -82,6 +87,82 @@ void xor_sum_tree(float* a) {
         for (int l = 0; l < 32; ++l) next[l] = a[l] + a[l ^ o];
         std::memcpy(a, next, sizeof next);
     }
+}
+
+bool chunked_scan_check(Stream stream) {
+    using strata::prefill::gdn_recurrence;
+    if (!device_has_coopmat(false, true)) return false;
+    for (const int64_t T : {int64_t(77), int64_t(1000), int64_t(4000)}) {
+        const float eps = 1e-6f;
+        const int64_t ld16 = int64_t(HV) * S;
+        const int64_t n_state = int64_t(S) * HV * S;
+        std::vector<float> state(static_cast<size_t>(n_state)), hgt(static_cast<size_t>(T * C)), gate(size_t(T * HV)), beta(size_t(T * HV));
+        std::vector<float> z(static_cast<size_t>(T * HV * S)), gamma(static_cast<size_t>(S));
+        for (auto& v : state) v = (unit() * 2.0f - 1.0f) * 0.1f;
+        for (auto& v : hgt) v = unit() * 2.0f - 1.0f;
+        for (int64_t t = 0; t < T; ++t)   // the q / k heads' rows have unit length, as the conv's L2 leaves them
+            for (int head = 0; head < 2 * HK; ++head) {
+                double ss = 0.0;
+                for (int d = 0; d < S; ++d) ss += double(hgt[size_t(t * C + head * S + d)]) * hgt[size_t(t * C + head * S + d)];
+                for (int d = 0; d < S; ++d) hgt[size_t(t * C + head * S + d)] = float(hgt[size_t(t * C + head * S + d)] / std::sqrt(ss));
+            }
+        for (auto& v : gate) v = -unit() * 1.5f;
+        for (auto& v : beta) v = unit();
+        for (auto& v : z) v = unit() * 6.0f - 3.0f;
+        for (auto& v : gamma) v = unit() * 2.0f - 1.0f;
+        void* ds = dev_alloc(state.size() * 4);
+        void* dhg = dev_alloc(hgt.size() * 4);
+        void* dga = dev_alloc(gate.size() * 4);
+        void* dbe = dev_alloc(beta.size() * 4);
+        void* dz = dev_alloc(z.size() * 4);
+        void* dgm = dev_alloc(gamma.size() * 4);
+        void* dy = dev_alloc(size_t(T * HV * S) * 4);
+        void* dy16 = dev_alloc(size_t(T * ld16) * 2);
+        CHECK(ds && dhg && dga && dbe && dz && dgm && dy && dy16);
+        if (!(ds && dhg && dga && dbe && dz && dgm && dy && dy16)) return true;
+        CHECK(upload(dhg, hgt.data(), hgt.size() * 4));
+        CHECK(upload(dga, gate.data(), gate.size() * 4));
+        CHECK(upload(dbe, beta.data(), beta.size() * 4));
+        CHECK(upload(dz, z.data(), z.size() * 4));
+        CHECK(upload(dgm, gamma.data(), gamma.size() * 4));
+        std::vector<float> st_out[2];
+        std::vector<uint16_t> y_out[2];
+        double ms[2] = {0, 0};
+        for (int k = 0; k < 2; ++k) {
+            strata::prefill::g_gdn_chunked_force = k;
+            for (int rep = 0; rep < 4; ++rep) {   // the last three timed
+                CHECK(upload(ds, state.data(), state.size() * 4));
+                CHECK_OK(stream_synchronize(stream));
+                const auto t0 = std::chrono::steady_clock::now();
+                gdn_recurrence(static_cast<float*>(ds), static_cast<const float*>(dhg), static_cast<const float*>(dga),
+                               static_cast<const float*>(dbe), static_cast<const float*>(dz), static_cast<const float*>(dgm),
+                               eps, static_cast<float*>(dy), static_cast<uint16_t*>(dy16), T, stream, ld16);
+                CHECK_OK(stream_synchronize(stream));
+                if (rep > 0) ms[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 3.0;
+            }
+            st_out[k].resize(state.size());
+            y_out[k].resize(size_t(T * ld16));
+            CHECK(download(st_out[k].data(), ds, state.size() * 4));
+            CHECK(download(y_out[k].data(), dy16, size_t(T * ld16) * 2));
+        }
+        strata::prefill::g_gdn_chunked_force = -1;
+        std::vector<float> ya[2];
+        for (int k = 0; k < 2; ++k) {
+            ya[k].resize(y_out[k].size());
+            for (size_t i = 0; i < y_out[k].size(); ++i) ya[k][i] = strata::kernels::f32_from_f16(y_out[k][i]);
+        }
+        const double r_st = rel_l1(st_out[0], st_out[1]), r_y = rel_l1(ya[0], ya[1]);
+        bool finite = true;
+        for (float v : ya[1]) finite = finite && std::isfinite(v);
+        for (float v : st_out[1]) finite = finite && std::isfinite(v);
+        ++g_checks;
+        const bool ok = finite && r_st < 2e-3 && r_y < 5e-3;
+        std::printf("vk_prefill_gdn_test: chunked scan T %lld: state rel %.3e, y16 rel %.3e against the serial scan%s; "
+                    "serial %.3f ms, chunked %.3f ms\n", (long long) T, r_st, r_y, ok ? "" : " *** OFF ***", ms[0], ms[1]);
+        if (!ok) ++g_fail;
+        for (void* p : {ds, dhg, dga, dbe, dz, dgm, dy, dy16}) if (p) CHECK_OK(free_device(p));
+    }
+    return true;
 }
 
 }  // namespace
@@ -384,6 +465,10 @@ int main() {
         }
         for (void* p : {ds, dhg, dga, dbe, dz, dgm, dy, dy16}) if (p) CHECK_OK(free_device(p));
     }
+
+    // ---- the chunked scan (gdn_chunk.comp, STRATA_GDN_CHUNKED=1) against the serial one: FLOAT16 operands, so a tolerance;
+    // realistic inputs (unit q / k rows, gates <= 0), a partial last chunk, and the time of each
+    if (!chunked_scan_check(stream)) std::printf("vk_prefill_gdn_test: the chunked scan: SKIP (no FLOAT16 matrices)\n");
 
     CHECK_OK(stream_destroy(stream));
     std::printf("vk_prefill_gdn_test: %d checks, %d failures\n", g_checks, g_fail);

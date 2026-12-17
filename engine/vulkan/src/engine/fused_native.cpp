@@ -6,9 +6,9 @@
 // the routing stays on the GPU: fused_group.comp groups the rows (offsets, tiles, slot and src), and each launch of
 // experts_native runs iq_mmq_h11.comp over the tiles of its experts - gate/up with SwiGLU and H's q8_1 rounding in the
 // epilogue (mode 2), then down into the rows of Dm the combine reads (mode 3).  The products are the FLOAT16 ones of
-// the host-grouped walk (iq_mmq_h11 modes 0 and 1: the same bits a row, vk-fused): gate/up IQ3_XXS, IQ3_S, IQ2_S or
-// IQ4_XS with an IQ4_NL or Q2_0 down, on a device with FLOAT16 cooperative matrices.  STRATA_VK_FUSED=0 keeps the
-// host-grouped walk.
+// the host-grouped walk (iq_mmq_h11 modes 0 and 1: the same bits a row, vk-fused): gate/up IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS,
+// IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q2_K, Q3_K, Q4_K or Q5_K with any of those or IQ4_NL, Q2_0 or Q6_K down (native_supported),
+// on a device with FLOAT16 cooperative matrices.  STRATA_VK_FUSED=0 keeps the host-grouped walk.
 //
 // The formats of the activations (`xa`, quantize_act_native) and of H (`ha`) are the q8_1 rows the walk uses,
 // act_bytes their size; the grouping table's layout is fused_group.comp's.
@@ -138,8 +138,15 @@ bool native_supported(int gu_type, int d_type) {
     static const bool on = [] { const char* e = std::getenv("STRATA_VK_FUSED"); return !(e && e[0] == '0'); }();
     if (!on) return false;
     if (const char* e = std::getenv("STRATA_VK_MMQ_H11"); e && e[0] == '0') return false;
-    if (gu_type != 18 && gu_type != 21 && gu_type != 22 && gu_type != 23) return false;
-    if (d_type != 20 && d_type != 42) return false;
+    auto gu_ok = [](int t) {
+        return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 23 || t == 29 || t == 10 || t == 11 ||
+               t == 12 || t == 13;
+    };
+    auto d_ok = [](int t) {
+        return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 ||
+               t == 10 || t == 11 || t == 12 || t == 13 || t == 14;
+    };
+    if (!gu_ok(gu_type) || !d_ok(d_type)) return false;
     return h11_pipe() != nullptr;
 }
 

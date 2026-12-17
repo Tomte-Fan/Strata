@@ -82,6 +82,25 @@ message(STATUS "Strata Vulkan backend: loader ${Vulkan_LIBRARIES}, headers ${Vul
 
 option(STRATA_ENGINE_STUBS "Back the not-yet-ported engine seams with named aborts.  ON until they are ported." ON)
 
+# ---- the shape a shader fixes at compile time ------------------------------------------------------------
+# A few shaders fix the hidden size, the hyper-connection low rank and the expert width at compile time, as their HIP
+# twins do (rdna_gr.cu derives the same numbers from kCompiledGeometry).  On a shape other than Flash-Next the
+# numbers are read from the selected geometry header once, here, and glslc gets them as -DGEO_*; on Flash-Next
+# nothing is added, so the commands and the SPIR-V are the ones the build had before shapes were selectable.
+set(STRATA_VK_GEO_DEFS "")
+if(_strata_geo_header)
+  try_run(_vk_geo_run _vk_geo_compile
+          SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cmake/geo_probe.cpp"
+          CMAKE_FLAGS "-DINCLUDE_DIRECTORIES=${CMAKE_BINARY_DIR}/strata_geometry;${STRATA_ROOT}/include"
+          CXX_STANDARD 20
+          COMPILE_OUTPUT_VARIABLE _vk_geo_cout
+          RUN_OUTPUT_VARIABLE STRATA_VK_GEO_DEFS)
+  if(NOT _vk_geo_compile OR NOT _vk_geo_run EQUAL 0)
+    message(FATAL_ERROR "the geometry probe for the shaders did not build or run:\n${_vk_geo_cout}")
+  endif()
+  message(STATUS "Strata Vulkan shaders: geometry ${_strata_geo_label} (${STRATA_VK_GEO_DEFS})")
+endif()
+
 # ---- SPIR-V from GLSL at build time; the generated headers carry the bytes into the runtime ------------
 add_subdirectory(shaders)
 
@@ -123,9 +142,9 @@ set(STRATA_VULKAN_HOST_SOURCES
   ${S}/core/native_head.cpp ${S}/core/native_dense.cpp ${S}/core/verify.cpp ${S}/core/mtp.cpp ${S}/core/dflash2.cpp
   ${S}/core/conversation_snapshot.cpp ${S}/core/conversation_state.cpp ${S}/core/conversation_memory.cpp
   ${S}/core/peer_experts.cpp ${S}/core/arch_defaults.cpp ${S}/core/nv_defaults.cpp ${S}/core/vmm.cpp ${S}/core/conversation_file.cpp
+  ${S}/core/shared_kv_pool.cpp
   ${S}/kernels/ngram.cpp ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp ${S}/platform/io_priority.cpp
-  ${S}/prefill/prefill.cpp
-  ${S}/spec/suffix_drafter.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp ${S}/spec/pack_bpe_codec.cpp
+  ${S}/prefill/prefill.cpp  ${S}/spec/suffix_drafter.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp ${S}/spec/pack_bpe_codec.cpp
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
   ${S}/kernels/cpu/hadamard.cpp ${S}/kernels/cpu/tq_cpu.cpp)
 
@@ -146,6 +165,9 @@ else()
   list(APPEND STRATA_VULKAN_HOST_SOURCES ${S}/kernels/cpu/portable.cpp)   # the unsupported() fallbacks
 endif()
 
+if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: generate.cpp names the loop adapter's entry points; Vulkan has no loop adapter (Metal's choice)
+  list(APPEND STRATA_VULKAN_HOST_SOURCES ${S}/kernels/loop_adapter_stub.cpp)
+endif()
 add_library(strata_vulkan_host STATIC ${STRATA_VULKAN_HOST_SOURCES})
 set_source_files_properties(${S}/core/device.cu ${S}/core/pinned.cu PROPERTIES LANGUAGE CXX)
 

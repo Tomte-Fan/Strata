@@ -39,6 +39,7 @@
 #include <cstdlib>
 #include <map>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace strata::kernels {
@@ -65,6 +66,13 @@ bool fmt_of(int t, FmtC* f) {
         // the K-quant and legacy formats of Unsloth's UD packs (iq_kernels.cu Fmt<12>, <13>, <8>, <7>: qk, QI/VDR, VDR)
         case 12: *f = {256, 16, 2}; return true;  // Q4_K
         case 13: *f = {256, 16, 2}; return true;  // Q5_K
+        case 10: *f = {256, 8, 1}; return true;   // Q2_K (Fmt<10>; ISTA-DASLab's K-quant GGUFs)
+        case 11: *f = {256, 8, 1}; return true;   // Q3_K (Fmt<11>)
+        case 16: *f = {256, 8, 2}; return true;   // IQ2_XXS (Fmt<16>; ISTA-DASLab's GSQ-RCO IQ GGUFs)
+        case 17: *f = {256, 8, 2}; return true;   // IQ2_XS (Fmt<17>)
+        case 19: *f = {256, 8, 1}; return true;   // IQ1_S (Fmt<19>)
+        case 29: *f = {256, 8, 1}; return true;   // IQ1_M (Fmt<29>)
+        case 14: *f = {256, 32, 1}; return true;  // Q6_K (Fmt<14>: QI6_K / VDR_Q6_K, VDR_Q6_K; the down rows of Qwen4's UD-Q4_K_XL)
         case 8: *f = {32, 4, 2}; return true;     // Q8_0
         case 7: *f = {32, 2, 2}; return true;     // Q5_1
         default: return false;
@@ -142,12 +150,14 @@ struct PcMmq {
 };
 static_assert(sizeof(PcMmq) == 64, "iq_mmq.comp's push block");
 
-// iq_mmq.comp's formats (IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, Q2_0, Q4_K, Q5_K, Q8_0, Q5_1) on both projections, whole 256-value blocks where the format has
+// iq_mmq.comp's formats (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0, Q5_1) on both projections, whole 256-value blocks where the format has
 // them, no Hadamard / nibble / NVFP4 layout.  STRATA_VK_MMQ=0: the prompt's groups stay on the grouped kernels.
 bool mmq_fmt(int t, int64_t k) {
     if (t == 20) return k % 32 == 0;
     if (t == 42) return k % 64 == 0;
-    if (t == 18 || t == 21 || t == 22 || t == 23 || t == 12 || t == 13) return k % 256 == 0;
+    if (t == 18 || t == 21 || t == 22 || t == 23 || t == 12 || t == 13 || t == 14 || t == 10 || t == 11 || t == 16 || t == 17 ||
+        t == 19 || t == 29)
+        return k % 256 == 0;
     if (t == 8 || t == 7) return k % 32 == 0;
     return false;
 }
@@ -155,6 +165,18 @@ bool mmq_takes(const NativeExpertLayout& L) {
     static const bool on = [] { const char* e = std::getenv("STRATA_VK_MMQ"); return !(e && e[0] == '0'); }();
     return on && mmq_fmt(L.gu_type, L.n_embd) && mmq_fmt(L.d_type, L.n_ff) && !L.gu_nib && L.tail_off == 0 &&
            L.had_block == 0;
+}
+
+// iq_mmq_big: on RDNA2 (gfx103x) where an expert has 16 entries or more.  Qwen4-35B-A3B UD-Q4_K_XL, RX 6900 XT, prompt ms by
+// the smallest expert size that takes it (1 / 16 / 32 / 64, two runs): 64 tokens 312-318 / 309-312 / 309-310 / 311-313;
+// 128 408-410 / 411-416 / 424-428 / 428; 256 497-498 / 498-499 / 512-515 / 541; 512 667-668 / 663-668 / 666-673 / 693-695.
+// STRATA_VK_MMQ_BIG=0 never, =1 always (on a card without the int8 matrices).
+static bool mmq_big_on(int64_t most) {
+    static const int sw = [] { const char* e = std::getenv("STRATA_VK_MMQ_BIG"); return e && *e ? std::atoi(e) : -1; }();
+    static const bool rdna2 = std::string_view(strata::gpu::device_gfx(0)).substr(0, 6) == "gfx103";
+    if (sw == 0) return false;
+    if (sw == 1) return true;
+    return rdna2 && most >= 16;
 }
 
 // iq_mmq_cm.comp (iq_mmq's tiles on cooperative matrices, int8 x int8 -> int32): where the device has the int8
@@ -182,18 +204,29 @@ Pipeline mmq_cm_pipe() {
 
 // iq_mmq_h11.comp: the IQ3_S gate/up products in FLOAT16 on the matrix cores with 128-entry tiles and the codebook as
 // FLOAT16 in shared memory (HIP's native_h11p_kernel design): the int8 tiles are bound by their decode.  Measured on the
-// 16,000-token prompt: +11% on an RX 7900 XTX, +12% on an RX 9070 XT; +1-2% at 4,000.  Gate/up in IQ3_XXS, IQ3_S or IQ2_S
-// with n_ff a multiple of 128 only (the down products' input can exceed FLOAT16's range).  Where iq_mmq_cm runs and the
-// device has float16 matrices; STRATA_VK_MMQ_H11=0 keeps the int8 tiles.  Read at each call.
-// `down`: the down products (IQ4_NL or Q2_0, n_embd a multiple of 128, H staged scaled per entry, see the shader);
-// STRATA_VK_MMQ_H11_DOWN=0 keeps them on the int8 tiles.
+// 16,000-token prompt: +11% on an RX 7900 XTX, +12% on an RX 9070 XT; +1-2% at 4,000.  Gate/up in any h11_fmt but IQ4_NL, Q2_0
+// and Q6_K, with n_ff a multiple of 128.  Where iq_mmq_cm runs and the device has float16 matrices; STRATA_VK_MMQ_H11=0 keeps
+// the int8 tiles.  Read at each call.
+// `down`: the down products in any h11_fmt, n_embd a multiple of 128 (H staged scaled per entry: the down products' input can
+// exceed FLOAT16's range, see the shader); STRATA_VK_MMQ_H11_DOWN=0 keeps them on the int8 tiles.
+bool grid_fmt(int t) {   // the formats whose dots read a codebook (iq_stage_grid stages it)
+    return t == 16 || t == 17 || t == 18 || t == 19 || t == 21 || t == 22 || t == 29;
+}
+bool h11_fmt(int t) {   // iq_mmq_h11.comp's weight decodes (the same set for gate/up and down)
+    switch (t) {
+        case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29:   // IQ1_S .. IQ4_XS
+        case 42: case 10: case 11: case 12: case 13: case 14: return true;                 // Q2_0, Q2_K .. Q6_K
+        default: return false;
+    }
+}
 Pipeline mmq_h11_pipe(const NativeExpertLayout& L, bool down = false) {
     if (down) {
-        if ((L.d_type != 20 && L.d_type != 42) || (L.n_embd % 128) != 0 || ((L.n_ff / 32) % 2) != 0) return nullptr;
+        if (!h11_fmt(L.d_type) || (L.n_embd % 128) != 0 || ((L.n_ff / 32) % 2) != 0) return nullptr;
         const char* d = std::getenv("STRATA_VK_MMQ_H11_DOWN");
         if (d && d[0] == '0') return nullptr;
-    } else if ((L.gu_type != 18 && L.gu_type != 21 && L.gu_type != 22 && L.gu_type != 23) || (L.n_ff % 128) != 0 || ((L.n_embd / 32) % 2) != 0) {
-        return nullptr;
+    } else if (L.gu_type == 20 || L.gu_type == 42 || L.gu_type == 14 || !h11_fmt(L.gu_type) || (L.n_ff % 128) != 0 ||
+               ((L.n_embd / 32) % 2) != 0) {
+        return nullptr;   // IQ4_NL, Q2_0 and Q6_K gate/up: no file has them (not measured)
     }
     const char* e = std::getenv("STRATA_VK_MMQ_H11");
     if (e && e[0] == '0') return nullptr;
@@ -234,10 +267,22 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
 // full-warp sum): a gate/up row of exactly 80 calls takes 16 lanes (16 rows a block), a down row of exactly 40 calls 8
 // lanes (32 rows a block) and one of 20 calls (Q2_0 at n_ff 640) 16 lanes.  STRATA_VK_EXP_SUB=0 keeps one warp a row.
 static bool exp_sub_on() { static const bool v = [] { const char* e = std::getenv("STRATA_VK_EXP_SUB"); return !(e && e[0] == '0'); }(); return v; }
-static int sub_rows_gu(const NativeExpertLayout& L, const FmtC& gu) { return exp_sub_on() && (L.n_embd / gu.qk) * gu.ipb == 80 ? 16 : 8; }
+// Qwen4-35B-A3B's rows (2048 x 512): gate/up 64 or 128 calls on 16 lanes, down 16 or 32 calls on 8 lanes and 64 on 16
+// (iq_rows_impl.glsl's IQ_SUB_ROW: the 32-lane sums' bits); STRATA_VK_EXP_SUB_Q4=0 keeps them one warp a row.
+static bool exp_sub_q4_on() { static const bool v = [] { const char* e = std::getenv("STRATA_VK_EXP_SUB_Q4"); return !(e && e[0] == '0'); }(); return v; }
+static int sub_rows_gu(const NativeExpertLayout& L, const FmtC& gu) {
+    const int64_t calls = (L.n_embd / gu.qk) * gu.ipb;
+    if (!exp_sub_on()) return 8;
+    if (calls == 80) return 16;
+    return exp_sub_q4_on() && (calls == 64 || calls == 128) ? 16 : 8;
+}
 static int sub_rows_dn(const NativeExpertLayout& L, const FmtC& dn) {
     const int64_t calls = (L.n_ff / dn.qk) * dn.ipb;   // 40: 8 lanes a row (32 rows a block); 20: 16 lanes (16 rows)
-    return !exp_sub_on() ? 8 : calls == 40 ? 32 : calls == 20 ? 16 : 8;
+    if (!exp_sub_on()) return 8;
+    if (calls == 40) return 32;
+    if (calls == 20) return 16;
+    if (!exp_sub_q4_on()) return 8;
+    return calls == 16 || calls == 32 ? 32 : calls == 64 ? 16 : 8;
 }
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
@@ -337,9 +382,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         // the codebook word an LDS read instead of a vector load (the same integers, so the same bits).
         // vk-bench-experts, 16 groups x 1 entry / 16 x 64: RX 9070 XT 107 -> 82 / 1316 -> 1039 us (HIP 87 / 1001),
         // RX 7900 XTX 74 -> 62 / 1066 -> 848, RX 6900 XT 105 -> 97 / 1401 -> 1128 (2026-12-07).  STRATA_VK_GU_GS=0: the
-        // plain kernel; =1 also stages the IQ3_XXS / IQ2_S codebooks (no sign masks: measured no gain).
+        // plain kernel; =1 stages every codebook format.  Not the default for the others: IQ2_XXS at Qwen4's 2048 x 512,
+        // 16 groups x 1 entry, is 58.9 -> 46.3 us on an RX 9070 XT (36.2 -> 37.1 on an RX 7900 XTX), but the decode's
+        // launches (8 groups x 1 entry) are latency-bound and the Qwen4 IQ2_S file's decode did not move (76.7 / 76.8
+        // tok/s); IQ3_XXS, IQ2_S, IQ2_XS, IQ1_S and IQ1_M measured no faster on either card (2026-12-16).
         static const int gs = [] { const char* e = std::getenv("STRATA_VK_GU_GS"); return e ? std::atoi(e) : -1; }();
-        const bool gs_on = gs != 0 && (L.gu_type == 21 || (gs == 1 && (L.gu_type == 18 || L.gu_type == 22)));
+        const bool gs_on = gs != 0 && (L.gu_type == 21 || (gs == 1 && grid_fmt(L.gu_type)));
         const char* gu_mod = ed ? "iq_gu_ed" : gs_on ? "iq_gu_gs" : "iq_gu";
         launched("native_expert_grouped/gu",
                  indirect_on ? dispatch_indirect((Stream) stream, module_pipe(gu_mod), &pc, sizeof pc, binds, 4, args, Grid{256, 1, 1})
@@ -366,7 +414,13 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         g.x = gx_dn;
         g.y = uint32_t(gy);
         static const bool spec = [] { const char* e = std::getenv("STRATA_VK_EXP_SPEC"); return e && e[0] == '1'; }();
-        const char* dn_mod = spec && L.d_type == 42 ? "iq_down_f42" : "iq_down";
+        // iq_down_gs (STRATA_VK_DOWN_GS=1): the down format's codebook in shared memory, as iq_gu_gs.  Off by default:
+        // 2048 x 512, 16 groups x 1 entry on an RX 9070 XT, IQ2_S 74.3 -> 55.3 us and IQ3_S 51.1 -> 46.8 (RX 7900 XTX 44.5
+        // -> 46.4, 36.2 -> 36.4; the other codebook formats no faster), but in the Qwen4 IQ2_S file's decode the expert
+        // kernels' GPU time moved 3% and the decode rate not at all (2026-12-16).
+        static const bool dgs = [] { const char* e = std::getenv("STRATA_VK_DOWN_GS"); return e && e[0] == '1'; }();
+        const bool dgs_on = dgs && grid_fmt(L.d_type);
+        const char* dn_mod = spec && L.d_type == 42 ? "iq_down_f42" : dgs_on ? "iq_down_gs" : "iq_down";
         launched("native_expert_grouped/down",
                  indirect_on ? dispatch_indirect((Stream) stream, module_pipe(dn_mod), &pc, sizeof pc, binds, 4, args + 12, Grid{256, 1, 1})
                              : dispatch((Stream) stream, module_pipe(dn_mod), &pc, sizeof pc, binds, 4, g, Grid{256, 1, 1}));
@@ -386,6 +440,11 @@ void native_expert_i8_quantize(const float* x, int64_t n_rows, int64_t n_cols, v
 }
 
 // put_record's note of the most entries an expert of the record has, by the record's device address
+// and its entry tiles of 64 (iq_mmq_big's grid: the list of (expert, entry tile) pairs)
+std::map<const void*, int32_t>& rec_tiles64() {
+    static std::map<const void*, int32_t> m;
+    return m;
+}
 std::map<const void*, int32_t>& rec_most_entries() {
     static std::map<const void*, int32_t> m;
     return m;
@@ -416,14 +475,16 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
     if (bytes == prefill::i8grp::kRecBytes) {   // the most entries one expert has: iq_mmq's grid (native_expert_i8)
         int32_t ng = 0;
         std::memcpy(&ng, rec + prefill::i8grp::kRecN, 4);
-        int32_t most = 0;
+        int32_t most = 0, tiles64 = 0;
         for (int32_t i = 0; i < ng && i < (int32_t) prefill::i8grp::kGroupMax; ++i) {
             int32_t a = 0, b = 0;
             std::memcpy(&a, rec + prefill::i8grp::kRecStart + 4 * (size_t) i, 4);
             std::memcpy(&b, rec + prefill::i8grp::kRecStart + 4 * (size_t) (i + 1), 4);
             most = std::max(most, b - a);
+            tiles64 += (b - a + 63) / 64;
         }
         rec_most_entries()[dst] = most;
+        rec_tiles64()[dst] = tiles64;
     }
     return gpu::memcpy_async(dst, rec, bytes, gpu::kHostToDevice, (Stream) stream) == kSuccess;
 }
@@ -467,8 +528,16 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     }
     // the module and its tile: iq_mmq_cm 128 rows x 64 entries (binding 5: the accumulator's element map), iq_mmq 64 x 32
     const Pipeline cm = mmq_cm_pipe();
-    const Pipeline mp = cm ? cm : module_pipe("iq_mmq");
-    const int64_t tr = cm ? 128 : 64, te = cm ? 64 : 32;
+    const bool big = !cm && cap_groups <= 256 && mmq_big_on(most);   // iq_mmq_big: 64 rows x 64 entries, 128 threads
+    // iq_mmq_big's grid y: the (expert, entry tile) pairs - the record's count, else at most cap_entries / 64 + cap_groups
+    int64_t tiles64 = cap_entries / 64 + cap_groups;
+    {
+        auto it = rec_tiles64().find((const void*) grp_ptr);
+        if (it != rec_tiles64().end() && it->second > 0 && it->second < tiles64) tiles64 = it->second;
+    }
+    const Pipeline mp = cm ? cm : module_pipe(big ? "iq_mmq_big" : "iq_mmq");
+    const uint32_t lsz = big ? 128u : 256u;
+    const int64_t tr = cm ? 128 : 64, te = cm || big ? 64 : 32;
     const uint32_t nb = cm ? 5u : 4u;
     const void* cmap = cm ? coopmat_layout().dev : nullptr;
     const uint32_t ytiles = uint32_t((most + te - 1) / te);
@@ -478,14 +547,14 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         const void* binds[5] = {grp_ptr, grp_start, ent_tok, n_groups, cmap};
         Grid g;
         g.x = uint32_t((2 * L.n_ff + tr - 1) / tr);
-        g.y = ytiles;
-        g.z = uint32_t(cap_groups);
-        if (const Pipeline h = cm ? mmq_h11_pipe(L) : nullptr) {   // 128 rows x 128 entries in FLOAT16 (STRATA_VK_MMQ_CM=0 turns it off too)
+        g.y = big ? uint32_t(tiles64) : ytiles;
+        g.z = big ? 1u : uint32_t(cap_groups);
+        if (Pipeline h = cm ? mmq_h11_pipe(L) : nullptr) {   // 128 rows x 128 entries in FLOAT16 (STRATA_VK_MMQ_CM=0 turns it off too)
             g.x = uint32_t(2 * L.n_ff / 128);
             g.y = uint32_t((most + 127) / 128);
             launched("native_expert_i8/gu", dispatch((Stream) stream, h, &pc, sizeof pc, binds, 4, g, Grid{256, 1, 1}));
         } else {
-            launched("native_expert_i8/gu", dispatch((Stream) stream, mp, &pc, sizeof pc, binds, nb, g, Grid{256, 1, 1}));
+            launched("native_expert_i8/gu", dispatch((Stream) stream, mp, &pc, sizeof pc, binds, nb, g, Grid{lsz, 1, 1}));
         }
     }
     {
@@ -502,14 +571,14 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         const void* binds[5] = {grp_ptr, grp_start, ent_dst, n_groups, cmap};
         Grid g;
         g.x = uint32_t((L.n_embd + tr - 1) / tr);
-        g.y = ytiles;
-        g.z = uint32_t(cap_groups);
-        if (const Pipeline h = cm ? mmq_h11_pipe(L, true) : nullptr) {   // 128 rows x 128 entries in FLOAT16
+        g.y = big ? uint32_t(tiles64) : ytiles;
+        g.z = big ? 1u : uint32_t(cap_groups);
+        if (Pipeline h = cm ? mmq_h11_pipe(L, true) : nullptr) {   // 128 rows x 128 entries in FLOAT16
             g.x = uint32_t(L.n_embd / 128);
             g.y = uint32_t((most + 127) / 128);
             launched("native_expert_i8/down", dispatch((Stream) stream, h, &pc, sizeof pc, binds, 4, g, Grid{256, 1, 1}));
         } else {
-            launched("native_expert_i8/down", dispatch((Stream) stream, mp, &pc, sizeof pc, binds, nb, g, Grid{256, 1, 1}));
+            launched("native_expert_i8/down", dispatch((Stream) stream, mp, &pc, sizeof pc, binds, nb, g, Grid{lsz, 1, 1}));
         }
     }
 }

@@ -1,0 +1,334 @@
+// gdn_chunk.comp - the prompt's GDN recurrence in chunks of 16 tokens on the FLOAT16 matrix cores: HIP's gfx12 chunked
+// scan (src/prefill/gdn_wmma12.inc: gdn_w12_prep_kernel and gdn_w12_scan_kernel, the FP32 h input), the WY form of the
+// gated delta rule.  Per chunk of 16 tokens with g the inclusive cumsum of the gates, A[t][c] = beta_t exp(g_t - g_c) k_t.k_c
+// (c < t), P[t][c] = exp(g_t - g_c) q_t.k_c (c <= t) and T = (I + A)^-1:
+//   x = K S0, y_t = beta_t (v_t - exp(g_t) x_t), D = T y, o_t = exp(g_t) q_t S0 + (P D)_t,
+//   S = exp(g_last) S0 + K^T (exp(g_last - g_t) D_t).
+// FLOAT16 operands (k, q, the state as an operand, y, D, T, P), FLOAT32 accumulators and state: the numerics of HIP's
+// kernel (its results differ from the serial scan's at FLOAT16 level).  KHR cooperative matrices give no element's
+// position, so every elementwise step goes through shared memory (HIP reads its accumulators' lanes in place).
+//
+// GDN_PREP (gdn_chunk_prep): one workgroup a (k head, chunk); wave w < HV / HK takes v head qh + w HK and writes T and P as
+// FLOAT16 (T at 0, P at 256 halves) to tp[(chunk HV + vh) 512 ..].  Otherwise (gdn_chunk): one workgroup a v head, 8 waves,
+// wave w owns the state's value columns 16 w .. 16 w + 15 (all 128 key rows, 8 accumulators); it writes the normalized,
+// gated output as FLOAT16 (gdn_out_norm_kernel's expression) to y16.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef STRATA_DOT4_HW   // the build's _dot4 twin (no dp4a here)
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+#ifdef GDN_PREP
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+#else
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+#endif
+
+layout(push_constant) uniform Pc {
+    int T;
+    int HV;
+    int HK;
+    int C;        // h's row: the conv channels
+    int ld16;     // y16's row stride in elements
+    float eps;
+    int pad0, pad1;
+    uint64_t state, h, gate, beta, z, gamma, tp, y16;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+
+#define S 128u
+#define CK 16u
+#define KPV 17u   // sk / sq row pitch in uvec4: 128 halves + 8 (bank spread)
+
+#define CMA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CMB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CMF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define CMH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared uvec4 sk[CK * KPV], sq[CK * KPV];   // the chunk's k and q rows as FLOAT16 [token][128 + 8]
+
+// eight halves as a uvec4 (two vec4s)
+uvec4 h8(vec4 a, vec4 b) {
+    return uvec4(packFloat2x16(f16vec2(a.xy)), packFloat2x16(f16vec2(a.zw)), packFloat2x16(f16vec2(b.xy)),
+                 packFloat2x16(f16vec2(b.zw)));
+}
+void sub_sync() {
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+}
+
+#ifdef GDN_PREP
+shared uvec4 scr[4u * 128u];   // per wave: kk then qk, FLOAT32 16 x 16 row-major (64 uvec4 each)
+shared float sa[4u * 256u];    // per wave: A
+shared float sgw[4u * 16u], sbw[4u * 16u];
+
+float scr_f(uint w, uint i) { return uintBitsToFloat(scr[w * 128u + (i >> 2u)][i & 3u]); }
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex, qh = gl_WorkGroupID.x, ch = gl_WorkGroupID.y;
+    const uint T = uint(pc.T), HV = uint(pc.HV), HK = uint(pc.HK), C = uint(pc.C);
+    const uint t0 = ch * CK;
+    {   // stage k and q (past the end: zero rows); thread: token tid >> 3, dims 16 (tid & 7) ..
+        const uint st = tid >> 3u, sr = (tid & 7u) * 16u;
+        uvec4 k0 = uvec4(0u), k1 = uvec4(0u), q0 = uvec4(0u), q1 = uvec4(0u);
+        if (t0 + st < T) {
+            V4 H = V4(pc.h);
+            const uint kb = ((t0 + st) * C + HK * S + qh * S + sr) >> 2u, qb = ((t0 + st) * C + qh * S + sr) >> 2u;
+            k0 = h8(H.v[kb], H.v[kb + 1u]);
+            k1 = h8(H.v[kb + 2u], H.v[kb + 3u]);
+            q0 = h8(H.v[qb], H.v[qb + 1u]);
+            q1 = h8(H.v[qb + 2u], H.v[qb + 3u]);
+        }
+        sk[st * KPV + sr / 8u] = k0;
+        sk[st * KPV + sr / 8u + 1u] = k1;
+        sq[st * KPV + sr / 8u] = q0;
+        sq[st * KPV + sr / 8u + 1u] = q1;
+    }
+    barrier();
+    const uint w = gl_SubgroupID, l = gl_SubgroupInvocationID;
+    const uint VPK = HV / HK;
+    if (w >= VPK) return;
+    const uint vh = qh + w * HK;
+    {   // kk = K K^T and qk = Q K^T (B = K^T: K's rows read column-major)
+        CMF kk = CMF(0.0), qk = CMF(0.0);
+        [[unroll]] for (uint j = 0u; j < S / 16u; ++j) {
+            CMA ka, qa;
+            CMB kb;
+            coopMatLoad(ka, sk, 2u * j, KPV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(qa, sq, 2u * j, KPV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(kb, sk, 2u * j, KPV, gl_CooperativeMatrixLayoutColumnMajor);
+            kk = coopMatMulAdd(ka, kb, kk);
+            qk = coopMatMulAdd(qa, kb, qk);
+        }
+        coopMatStore(kk, scr, w * 128u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(qk, scr, w * 128u + 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    {   // the gates' inclusive cumsum over the chunk (Kogge-Stone, as HIP's __shfl_up), beta; past the end 0
+        const bool ok = t0 + (l & 15u) < T && l < 16u;
+        F32 G = F32(pc.gate), Bt = F32(pc.beta);
+        float g = ok ? G.f[(t0 + l) * HV + vh] : 0.0;
+        [[unroll]] for (uint o = 1u; o < 16u; o <<= 1u) {
+            const float u = subgroupShuffleUp(g, o);
+            if ((l & 15u) >= o) g += u;
+        }
+        if (l < 16u) {
+            sgw[w * 16u + l] = g;
+            sbw[w * 16u + l] = ok ? Bt.f[(t0 + l) * HV + vh] : 0.0;
+        }
+    }
+    sub_sync();
+    U32 O = U32(pc.tp);
+    const uint ob = (ch * HV + vh) * 256u;   // tp in uints (512 halves)
+    const uint c = l & 15u, hi = l >> 4u;
+    [[unroll]] for (uint v = 0u; v < 8u; ++v) {   // lane: column c, rows 8 hi + v
+        const uint t = 8u * hi + v;
+        const float eg = exp(sgw[w * 16u + t] - sgw[w * 16u + c]);
+        sa[w * 256u + t * 16u + c] = c < t ? sbw[w * 16u + t] * eg * scr_f(w, t * 16u + c) : 0.0;
+        const float p = c <= t ? eg * scr_f(w, 64u * 4u + t * 16u + c) : 0.0;
+        const float pn = subgroupShuffleXor(p, 1u);
+        if ((c & 1u) == 0u) O.u[ob + 128u + (t * 16u + c) / 2u] = packFloat2x16(f16vec2(p, pn));
+    }
+    sub_sync();
+    {   // column c of T = (I + A)^-1 by forward substitution (lanes 16 .. 31 repeat lanes 0 .. 15)
+        float tc[16];
+        [[unroll]] for (uint t = 0u; t < 16u; ++t) {
+            float v = t == c ? 1.0 : 0.0;
+            [[unroll]] for (uint k = 0u; k < 16u; ++k)
+                if (k < t) v = fma(-sa[w * 256u + t * 16u + k], tc[k], v);
+            tc[t] = v;
+            const float vn = subgroupShuffleXor(v, 1u);
+            if (l < 16u && (c & 1u) == 0u) O.u[ob + (t * 16u + c) / 2u] = packFloat2x16(f16vec2(v, vn));
+        }
+    }
+}
+
+#else   // the scan
+
+shared uvec4 stp[64];            // T (32 uvec4) then P, FLOAT16 16 x 16 row-major
+shared float sv[CK * S];         // the chunk's v rows, FLOAT32
+shared uvec4 scr[8u * 256u];     // per wave 4 KB: the state tiles as FLOAT16 operands, then the elementwise steps' tiles
+shared float sg[CK], sb[CK], se[CK], sde[CK], sn[CK * 8u], sgam[S];
+
+// the per-wave tiles (uvec4 offsets in the wave's 256): X / O FP32 at 0, QS / O_init FP32 at 64, Y16 / D16 at 128, D FP32
+// at 160, DD16 at 224
+#define TX 0u
+#define TQ 64u
+#define TY 128u
+#define TD 160u
+#define TDD 224u
+
+vec2 f2(uint base, uint fi) {   // two FLOAT32 of a row-major tile at float index fi (even)
+    const uvec4 q = scr[base + (fi >> 2u)];
+    return (fi & 2u) == 0u ? uintBitsToFloat(q.xy) : uintBitsToFloat(q.zw);
+}
+void f2_put(uint base, uint fi, vec2 v) {
+    if ((fi & 2u) == 0u) scr[base + (fi >> 2u)].xy = floatBitsToUint(v);
+    else scr[base + (fi >> 2u)].zw = floatBitsToUint(v);
+}
+void h2_put(uint base, uint hi_, vec2 v) {   // two FLOAT16 at half index hi_ (even)
+    scr[base + (hi_ >> 3u)][(hi_ >> 1u) & 3u] = packFloat2x16(f16vec2(v));
+}
+float sigm(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex, vh = gl_WorkGroupID.x;
+    const uint T = uint(pc.T), HV = uint(pc.HV), HK = uint(pc.HK), C = uint(pc.C);
+    const uint qh = vh % HK, w = gl_SubgroupID, l = gl_SubgroupInvocationID;
+    const uint rs = HV * S;
+    const uint wb = w * 256u;   // the wave's scratch
+    F32 St = F32(pc.state), G = F32(pc.gate), Bt = F32(pc.beta), Z = F32(pc.z);
+    V4 H = V4(pc.h);
+    U32 TP = U32(pc.tp), Y = U32(pc.y16);
+
+    CMF s[8];
+    [[unroll]] for (uint j = 0u; j < 8u; ++j)
+        coopMatLoad(s[j], St.f, 16u * j * rs + vh * S + 16u * w, rs, gl_CooperativeMatrixLayoutRowMajor);
+    if (tid < S) sgam[tid] = F32(pc.gamma).f[tid];
+    const float out_scale = inversesqrt(float(S));
+
+    // the next chunk in registers: thread token st, dims sr .. sr + 7 of k, q, v; one uint of T / P; lanes < 16 the gate / beta
+    const uint st = tid >> 4u, sr = (tid & 15u) * 8u;
+    vec4 nk0, nk1, nq0, nq1, nv0, nv1;
+    uint ntp;
+    float ng = 0.0, nb = 0.0;
+#define LOAD_CHUNK(T0) {                                                                       \
+        const uint tt = min((T0) + st, T - 1u);                                                \
+        const uint kb = (tt * C + HK * S + qh * S + sr) >> 2u, qb = (tt * C + qh * S + sr) >> 2u; \
+        const uint vb = (tt * C + 2u * HK * S + vh * S + sr) >> 2u;                            \
+        nk0 = H.v[kb]; nk1 = H.v[kb + 1u]; nq0 = H.v[qb]; nq1 = H.v[qb + 1u];                  \
+        nv0 = H.v[vb]; nv1 = H.v[vb + 1u];                                                     \
+        ntp = TP.u[((T0) / CK * HV + vh) * 256u + tid];                                        \
+        if (tid < CK) {                                                                        \
+            const uint tl = min((T0) + tid, T - 1u);                                           \
+            ng = G.f[tl * HV + vh];                                                            \
+            nb = Bt.f[tl * HV + vh];                                                           \
+        }                                                                                      \
+    }
+    LOAD_CHUNK(0u)
+
+    // the elementwise lanes: rows r0 + 4 k (k < 4), columns c2, c2 + 1 of the wave's 16
+    const uint c2 = (l & 7u) * 2u, r0 = l >> 3u;
+    for (uint t0 = 0u; t0 < T; t0 += CK) {
+        {   // stage the chunk
+            sk[st * KPV + sr / 8u] = h8(nk0, nk1);
+            sq[st * KPV + sr / 8u] = h8(nq0, nq1);
+            sv[st * S + sr] = nv0.x; sv[st * S + sr + 1u] = nv0.y; sv[st * S + sr + 2u] = nv0.z; sv[st * S + sr + 3u] = nv0.w;
+            sv[st * S + sr + 4u] = nv1.x; sv[st * S + sr + 5u] = nv1.y; sv[st * S + sr + 6u] = nv1.z; sv[st * S + sr + 7u] = nv1.w;
+            stp[tid >> 2u][tid & 3u] = ntp;
+            if (tid < CK) {   // past the end: gate 0, beta 0
+                const bool ok = t0 + tid < T;
+                float g = ok ? ng : 0.0;
+                [[unroll]] for (uint o = 1u; o < 16u; o <<= 1u) {
+                    const float u = subgroupShuffleUp(g, o);
+                    if (tid >= o) g += u;
+                }
+                const float gl = subgroupShuffle(g, 15u);
+                sg[tid] = g;
+                se[tid] = exp(g);
+                sde[tid] = exp(gl - g);
+                sb[tid] = ok ? nb : 0.0;
+            }
+        }
+        if (t0 + CK < T) LOAD_CHUNK(t0 + CK)
+        barrier();   // (1) the chunk staged
+        // the state tiles as FLOAT16 B operands (rows: key 16 j ..; columns: the wave's 16)
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            CMH h = CMH(s[j]);
+            coopMatStore(h, scr, wb + 32u * j, 2u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        sub_sync();
+        CMF x = CMF(0.0), qs = CMF(0.0);
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            CMA ka, qa;
+            CMB b;
+            coopMatLoad(ka, sk, 2u * j, KPV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(qa, sq, 2u * j, KPV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(b, scr, wb + 32u * j, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            x = coopMatMulAdd(ka, b, x);
+            qs = coopMatMulAdd(qa, b, qs);
+        }
+        sub_sync();   // the state tiles read
+        coopMatStore(x, scr, wb + TX, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(qs, scr, wb + TQ, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        sub_sync();
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {   // y = beta (v - exp(g) x) as FLOAT16; O_init = exp(g) qs
+            const uint t = r0 + 4u * k, fi = t * 16u + c2, col = 16u * w + c2;
+            const vec2 xv = f2(wb + TX, fi), qv = f2(wb + TQ, fi);
+            const vec2 vv = vec2(sv[t * S + col], sv[t * S + col + 1u]);
+            h2_put(wb + TY, fi, sb[t] * (vv - se[t] * xv));
+            f2_put(wb + TQ, fi, se[t] * qv);
+        }
+        sub_sync();
+        {   // D = T y
+            CMA ta;
+            CMB yb;
+            coopMatLoad(ta, stp, 0u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(yb, scr, wb + TY, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            CMF d = coopMatMulAdd(ta, yb, CMF(0.0));
+            coopMatStore(d, scr, wb + TD, 4u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        sub_sync();
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {   // D as FLOAT16, and exp(g_last - g) D as FLOAT16
+            const uint t = r0 + 4u * k, fi = t * 16u + c2;
+            const vec2 dv = f2(wb + TD, fi);
+            h2_put(wb + TY, fi, dv);
+            h2_put(wb + TDD, fi, sde[t] * dv);
+        }
+        sub_sync();
+        {   // O = P D + O_init; S = exp(g_last) S + K^T DD
+            CMA pa;
+            CMB db, ddb;
+            CMF o;
+            coopMatLoad(pa, stp, 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(db, scr, wb + TY, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(o, scr, wb + TQ, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            o = coopMatMulAdd(pa, db, o);
+            coopMatStore(o, scr, wb + TX, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(ddb, scr, wb + TDD, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            const float eg = se[CK - 1u];
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                CMA kt;
+                coopMatLoad(kt, sk, 2u * j, KPV, gl_CooperativeMatrixLayoutColumnMajor);   // K^T rows 16 j ..
+                s[j] = coopMatMulAdd(kt, ddb, s[j] * eg);
+            }
+        }
+        sub_sync();
+        vec2 ov[4];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {   // the output's sum of squares per token over the wave's columns
+            const uint t = r0 + 4u * k;
+            ov[k] = f2(wb + TX, t * 16u + c2) * out_scale;
+            float p = ov[k].x * ov[k].x + ov[k].y * ov[k].y;
+            p += subgroupShuffleXor(p, 1u);
+            p += subgroupShuffleXor(p, 2u);
+            p += subgroupShuffleXor(p, 4u);
+            if ((l & 7u) == 0u) sn[t * 8u + w] = p;
+        }
+        barrier();   // (2) the sums; every wave is done with this chunk's sk / sq / sv / stp
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint t = r0 + 4u * k;
+            if (t0 + t < T) {
+                float ss = 0.0;
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) ss += sn[t * 8u + i];
+                const float rn = inversesqrt(ss * (1.0 / float(S)) + pc.eps);
+                const uint col = 16u * w + c2;
+                const uint zi = (t0 + t) * HV * S + vh * S + col;
+                const vec2 yv = vec2(ov[k].x * rn * sgam[col] * sigm(Z.f[zi]), ov[k].y * rn * sgam[col + 1u] * sigm(Z.f[zi + 1u]));
+                Y.u[((t0 + t) * uint(pc.ld16) + vh * S + col) >> 1u] = packFloat2x16(f16vec2(yv));
+            }
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; ++j)
+        coopMatStore(s[j], St.f, 16u * j * rs + vh * S + 16u * w, rs, gl_CooperativeMatrixLayoutRowMajor);
+}
+#endif

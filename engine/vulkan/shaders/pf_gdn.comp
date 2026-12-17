@@ -57,35 +57,45 @@ shared float red[4 * CB];  // mode 4: the row-group partials
 shared float wsum[4];      // mode 5: the four warps' partial sums of squares
 
 // mode 4: the recurrence's state is [S][HV][S] floats - row major over the state rows, so a thread's 32 rows are
-// r * (HV * S) apart.
+// r * (HV * S) apart.  gdn_rec_cols_pipe_kernel (the CUDA's default with STRATA_GDN_PIPELINE unset): the next token's
+// inputs (its q/k rows, v, gate, beta) are loaded into registers while this token computes, so no step waits on a
+// global load.  The arithmetic and its order are gdn_rec_cols_kernel's: the same bits.
 void recurrence() {
     const uint tid = gl_LocalInvocationIndex;          // rg * CB + c
     const uint c = tid & (CB - 1u), rg = tid / CB;
     const uint head = gl_WorkGroupID.x / NCB, cb = gl_WorkGroupID.x % NCB;
     const uint col = cb * CB + c;
     const uint qh = head % uint(pc.HK);
-    const uint64_t rs = uint64_t(pc.HV) * uint64_t(S);
-    const uint64_t base = (uint64_t(rg) * uint64_t(RPG) * uint64_t(pc.HV) + uint64_t(head)) * uint64_t(S) +
-                          uint64_t(col);
+    const uint rs = uint(pc.HV) * uint(S);
+    const uint base = (rg * uint(RPG) * uint(pc.HV) + head) * uint(S) + col;
     F32 State = F32(pc.a), H = F32(pc.b), Gate = F32(pc.c), Beta = F32(pc.d), Y = F32(pc.e);
     float s[RPG];
-    for (int r = 0; r < RPG; ++r) s[r] = State.f[uint(base + uint64_t(r) * rs)];
-    for (int64_t t = 0; t < pc.T; ++t) {
-        const uint64_t ht = uint64_t(t) * uint64_t(pc.C);
+    for (int r = 0; r < RPG; ++r) s[r] = State.f[base + uint(r) * rs];
+    const uint T = uint(pc.T), C = uint(pc.C), HV = uint(pc.HV), HKS = uint(pc.HK) * uint(S);
+    const uint qo = qh * uint(S) + tid, ko = HKS + qh * uint(S) + tid, vo = 2u * HKS + head * uint(S) + col;
+    float nq = 0.0f, nk = 0.0f, nv = 0.0f, ng = 0.0f, nb = 0.0f;   // 128 threads: one q/k element each
+    if (T > 0u) {
+        nq = H.f[qo]; nk = H.f[ko]; nv = H.f[vo];
+        ng = Gate.f[head]; nb = Beta.f[head];
+    }
+    for (uint t = 0u; t < T; ++t) {
+        const float cq = nq, ck = nk, cv = nv, cg = ng, cbt = nb;
         barrier();
-        // 128 threads: one column each (the CUDA's `if (tid < S)` is every thread here)
-        sq[tid] = H.f[uint(ht + uint64_t(qh) * uint64_t(S) + uint64_t(tid))];
-        sk[tid] = H.f[uint(ht + uint64_t(pc.HK) * uint64_t(S) + uint64_t(qh) * uint64_t(S) + uint64_t(tid))];
+        sq[tid] = cq;
+        sk[tid] = ck;
         barrier();
-        const float g = iq_expf(Gate.f[uint(uint64_t(t) * uint64_t(pc.HV) + uint64_t(head))]);
+        if (t + 1u < T) {
+            const uint ht = (t + 1u) * C;
+            nq = H.f[ht + qo]; nk = H.f[ht + ko]; nv = H.f[ht + vo];
+            ng = Gate.f[(t + 1u) * HV + head]; nb = Beta.f[(t + 1u) * HV + head];
+        }
+        const float g = iq_expf(cg);
         float kv = 0.0f;
         for (int r = 0; r < RPG; ++r) kv = fma(s[r], sk[rg * RPG + uint(r)], kv);
         red[rg * CB + c] = kv;
         barrier();
         const float kv_col = red[c] + red[CB + c] + red[2u * CB + c] + red[3u * CB + c];
-        const float v = H.f[uint(ht + uint64_t(2 * pc.HK) * uint64_t(S) + uint64_t(head) * uint64_t(S) +
-                                 uint64_t(col))];
-        const float delta = (v - g * kv_col) * Beta.f[uint(uint64_t(t) * uint64_t(pc.HV) + uint64_t(head))];
+        const float delta = (cv - g * kv_col) * cbt;
         float o = 0.0f;
         for (int r = 0; r < RPG; ++r) {
             s[r] = fma(g, s[r], sk[rg * RPG + uint(r)] * delta);
@@ -95,10 +105,10 @@ void recurrence() {
         red[rg * CB + c] = o;
         barrier();
         if (rg == 0u)
-            Y.f[uint(uint64_t(t) * uint64_t(pc.HV) * uint64_t(S) + uint64_t(head) * uint64_t(S) + uint64_t(col))] =
+            Y.f[t * HV * uint(S) + head * uint(S) + col] =
                 (red[c] + red[CB + c] + red[2u * CB + c] + red[3u * CB + c]) * (1.0f / sqrt(float(S)));
     }
-    for (int r = 0; r < RPG; ++r) State.f[uint(base + uint64_t(r) * rs)] = s[r];
+    for (int r = 0; r < RPG; ++r) State.f[base + uint(r) * rs] = s[r];
 }
 
 // mode 5: one (t, head) row: the mean of the squares, then the gate's sigmoid and gamma, then fp16.
@@ -153,11 +163,19 @@ void main() {
     if (pc.mode == 1) {
         const uint c = gl_GlobalInvocationID.x;
         if (c >= uint(pc.C)) return;
-        // a = history, b = qkv, c = conv_w, d = h
-        float v0 = A.f[c * 3u], v1 = A.f[c * 3u + 1u], v2 = A.f[c * 3u + 2u];
+        // a = history, b = qkv, c = conv_w, d = h; tile y: tokens 64 y .. 64 y + 63 (kernels.cu's CONV_TILE), the three
+        // before it from the chunk or the history - the same expression per element as one walk over the chunk
+        const int64_t t0 = int64_t(gl_WorkGroupID.y) * 64, t1 = min(t0 + 64, pc.T);
+        if (t0 >= pc.T) return;
+        float v[3];
+        for (int k = 0; k < 3; ++k) {
+            const int64_t t = t0 - 3 + k;
+            v[k] = t >= 0 ? B.f[uint(uint64_t(t) * uint64_t(pc.C) + uint64_t(c))] : A.f[c * 3u + uint(t + 3)];
+        }
+        float v0 = v[0], v1 = v[1], v2 = v[2];
         const float w0 = Cc.f[c * 4u], w1 = Cc.f[c * 4u + 1u], w2 = Cc.f[c * 4u + 2u], w3 = Cc.f[c * 4u + 3u];
         F32 H = F32(pc.d);
-        for (int64_t t = 0; t < pc.T; ++t) {
+        for (int64_t t = t0; t < t1; ++t) {
             const float x = B.f[uint(uint64_t(t) * uint64_t(pc.C) + uint64_t(c))];
             const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
             H.f[uint(uint64_t(t) * uint64_t(pc.C) + uint64_t(c))] = s / (1.0f + iq_expf(-s));

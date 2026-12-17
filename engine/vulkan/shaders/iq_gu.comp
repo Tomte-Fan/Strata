@@ -132,14 +132,12 @@ void main() {
 #ifdef IQ_GU_GS
     {   // iq_gu_gs: the running format's codebook into shared memory first (stage_iq_grid's step); the dots read the same
         // words there, so the same bits.  Before the uniform early return, so every invocation reaches the barrier.
-        const uint tid = gl_LocalInvocationIndex;
-        if (pc.fmt == 22) for (uint i = tid; i < 2048u; i += 256u) iq_gsh[i] = IQ_IQ2S_GRID[i];
-        else if (pc.fmt == 21) { for (uint i = tid; i < 512u; i += 256u) iq_gsh[i] = IQ_IQ3S_GRID[i]; iq_stage_iq3s_masks(tid, 256u); }
-        else if (pc.fmt == 18) for (uint i = tid; i < 256u; i += 256u) iq_gsh[i] = IQ_IQ3XXS_GRID[i];
+        iq_stage_grid(pc.fmt, gl_LocalInvocationIndex, 256u);
         barrier();
     }
 #endif
     const bool sub16 = pc.gu_rows >= 16;
+    const int total = pc.nb * pc.ipb;   // calls a row
     const int lb = sub16 ? 4 : 5, rpp = sub16 ? 16 : 8;
     const int warp = int(gl_LocalInvocationIndex.x) >> lb;
     const int lane = int(gl_LocalInvocationIndex.x) & ((1 << lb) - 1);
@@ -175,8 +173,11 @@ void main() {
                 const int r = is_up ? row - pc.n_ff : row;
                 const uint off = (is_up ? pc.up_off : 0u) + uint(r) * pc.gu_row;
                 float s[IQ_NC];
-                if (sub16) row_dot_80_sub16(blob, x, off, ycol, n, lane, s);
-                else row_dot_multi(blob, x, off, ycol, n, lane, s);
+                if (sub16) {   // 16 lanes a row: Flash-Next's 80 calls, Qwen4's 64 or 128 (iq_rows_impl.glsl)
+                    if (total == 64) row_dot_64_sub16(blob, x, off, ycol, n, lane, s);
+                    else if (total == 128) row_dot_128_sub16(blob, x, off, ycol, n, lane, s);
+                    else row_dot_80_sub16(blob, x, off, ycol, n, lane, s);
+                } else row_dot_multi(blob, x, off, ycol, n, lane, s);
                 if (lane == 0)
                     for (int c = 0; c < IQ_NC; ++c) {
                         if (c >= n) break;

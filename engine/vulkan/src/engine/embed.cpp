@@ -105,7 +105,7 @@ void launched(const char* what, Error e, const void* bound_base) {
 
 // iq_kernels.cu:5348, answered for exactly the types shaders/embed_rows.comp dequantizes (see the file header).
 bool embed_type_supported(int t) noexcept {
-    return t == 8 || t == 14 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 30 || t == 42;
+    return t == 8 || t == 13 || t == 14 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 30 || t == 42;
 }
 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,

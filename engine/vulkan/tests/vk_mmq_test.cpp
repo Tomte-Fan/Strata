@@ -106,10 +106,16 @@ void run_case(int gu_t, int d_t, int n_embd, int n_ff, const std::vector<int>& c
     Stream s = nullptr;
     stream_create(&s, 0);
     const bool cm = cm_here();
-    // iq_mmq_h11 (FLOAT16 gate/up for IQ3_XXS / IQ3_S / IQ2_S) where the device has float16 matrices: checked on its own
-    // (its down mode: IQ4_NL / Q2_0 with n_embd a multiple of 128; a case with neither part runs it not at all)
-    const bool h11 = cm && ((gu_t == 18 || gu_t == 21 || gu_t == 22 || gu_t == 23) || ((d_t == 20 || d_t == 42) && n_embd % 128 == 0)) &&
-                     vulkan::device_has_coopmat(false, true);
+    // iq_mmq_h11 (FLOAT16 gate/up for IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS / Q4_K / Q5_K) where the device has float16 matrices:
+    // checked on its own (its down mode: IQ4_NL / Q2_0 / Q4_K / Q5_K / Q6_K with n_embd a multiple of 128; a case with
+    // neither part runs it not at all)
+    auto h11_fmt = [](int t) {   // experts.cpp's h11_fmt
+        return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 ||
+               (t >= 10 && t <= 14);
+    };
+    const bool h11_gu = h11_fmt(gu_t) && gu_t != 20 && gu_t != 42 && gu_t != 14;
+    const bool h11_dn = h11_fmt(d_t) && n_embd % 128 == 0;
+    const bool h11 = cm && (h11_gu || h11_dn) && vulkan::device_has_coopmat(false, true);
     setenv("STRATA_VK_MMQ_H11", "0", 1);
     setenv("STRATA_VK_MMQ_CM", "0", 1);   // iq_mmq
     strata::kernels::native_expert_i8(L, (const unsigned long long*) dgrp, (const int32_t*) dstart, (const int32_t*) dng,
@@ -131,6 +137,15 @@ void run_case(int gu_t, int d_t, int n_embd, int n_ff, const std::vector<int>& c
     memcpy_sync(a.data(), out_a, ob, kDeviceToHost);
     memcpy_sync(b.data(), out_b, ob, kDeviceToHost);
     if (cm) memcpy_sync(c.data(), out_c, ob, kDeviceToHost);
+    if (const char* hv = std::getenv("VK_MMQ_HASH"); hv != nullptr && hv[0] == '1') {   // iq_mmq's bits (two runs compare two tiles)
+        uint64_t h = 1469598103934665603ull;
+        for (float f : a) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            for (int k = 0; k < 4; ++k) h = (h ^ ((u >> (8 * k)) & 0xFFu)) * 1099511628211ull;
+        }
+        std::printf("vk_mmq_test: bits gu %d down %d %016llx\n", gu_t, d_t, (unsigned long long) h);
+    }
     double mag = 0.0;
     for (float v : b) mag = std::max(mag, double(std::fabs(v)));
     const Err ea = compare(a, b, mag);
@@ -154,7 +169,7 @@ void run_case(int gu_t, int d_t, int n_embd, int n_ff, const std::vector<int>& c
         memcpy_sync(d.data(), out_d, ob, kDeviceToHost);
         const Err eh = compare(d, b, mag);
         std::printf("vk_mmq_test:   iq_mmq_h11 (%s) worst %.2e median %.2e\n",
-                    (gu_t == 18 || gu_t == 21 || gu_t == 22 || gu_t == 23) ? ((d_t == 20 || d_t == 42) ? "gate/up + down" : "gate/up") : "down",
+                    h11_gu ? (h11_dn ? "gate/up + down" : "gate/up") : "down",
                     eh.worst, eh.median);
         CHECK(eh.finite);
         CHECK(eh.worst <= 2e-2);
@@ -183,6 +198,24 @@ int main() {
     run_case(12, 7, 2560, 640, counts);     // Unsloth UD-Q4_K_XL: Q4_K gate/up with Q5_1 or Q8_0 down, one layer Q5_K
     run_case(12, 8, 2560, 640, counts);
     run_case(13, 8, 2560, 640, counts);
+    run_case(12, 13, 2048, 512, counts);    // Qwen4-35B-A3B UD-Q4_K_XL: Q4_K gate/up with Q5_K or Q6_K down, Q5_K with Q6_K
+    run_case(12, 14, 2048, 512, counts);
+    run_case(13, 14, 2048, 512, counts);
+    run_case(23, 12, 2048, 512, counts);    // UD-IQ4_XS: IQ4_XS gate/up, Q4_K down
+    run_case(10, 11, 2048, 512, counts);    // ISTA-DASLab's K-quant GGUFs: Q2_K / Q3_K
+    run_case(11, 10, 2048, 512, counts);
+    run_case(23, 11, 2048, 512, counts);
+    run_case(11, 12, 2048, 512, counts);
+    run_case(10, 42, 2048, 512, counts);
+    run_case(11, 23, 2048, 512, counts);    // GSQ-RCO-Q3_K_XL: IQ4_XS down in 25 of its 40 layers
+    run_case(23, 23, 2048, 512, counts);
+    run_case(16, 21, 2048, 512, counts);    // GSQ-RCO's IQ files: IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M, IQ3_S / IQ3_XXS / IQ2_S down
+    run_case(17, 17, 2048, 512, counts);
+    run_case(19, 16, 2048, 512, counts);
+    run_case(29, 22, 2048, 512, counts);
+    run_case(21, 18, 2048, 512, counts);
+    run_case(22, 19, 2048, 512, counts);
+    run_case(29, 29, 2048, 512, counts);
     std::printf("vk_mmq_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
