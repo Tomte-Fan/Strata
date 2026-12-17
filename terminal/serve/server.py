@@ -4742,7 +4742,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if qwen4_kind.is_qwen4(cfg) and not cfg.get(qwen4_kind.SPLIT_MARK):    # Qwen4-35B-A3B runs on the Strata engine program: the generic start, then its sidecar / Loop / picture flags (serve/qwen4_kind.py)
         raw_cfg_args = [str(a) for a in (cfg.get("args") or [])]
         cfg_spec = raw_cfg_args[raw_cfg_args.index("--spec") + 1] if "--spec" in raw_cfg_args[:-1] else None
-        args = qwen4_kind.extra_args(cfg, engine_args(qwen4_kind.split_config(cfg), exe, announce=announce), exe, announce=announce)
+        inner = qwen4_kind.split_config(cfg)
+        if qwen4_kind.vulkan_auto_dflash2(cfg, exe):
+            inner["drafting"] = "auto"               # the AMD Vulkan engine: the draft layer's Auto (setup writes "off" as the drafting word's placeholder) is DFlash2 there (drafting.qwen4_vulkan_auto)
+        args = qwen4_kind.extra_args(cfg, engine_args(inner, exe, announce=announce), exe, announce=announce)
         if "--mtp" in args and "--spec-min-p" in args:
             # The Qwen4 sidecar supplies its default after user_args were applied. Restore only this explicit choice;
             # the sidecar's availability and the other drafter choices remain authoritative.

@@ -1054,6 +1054,49 @@ def qwen4_hip_df2_window(archs: Any) -> int | None:
     return min(wins) if found and all(w is not None for w in wins) else None
 
 
+#: The AMD Vulkan engine (engine/vulkan, a q4_lite build added with `strata components add-build`): Qwen4 DFlash2 is Auto there, at these windows.  Decode of 256 tokens after a
+#: short chat prompt and after 961 tokens, Unsloth UD-Q4_K_XL, two rounds, the RadixArk pack (selq4), block-input tap, conf 0.35, tok/s at windows 4 / 6 / 8 against the MTP at --spec 3 / 4
+#: (2026-12-17, docs/AMD_VULKAN.md):
+#:   gfx12  RX 9070 XT: chat 129.3-131.5 / 115.8-118.7 / 129.7, 961 tokens 147.9-148.1 / 125.4-125.7 / 130.7-131.2; MTP 114.5-115.3 / 110.0-110.2, 122.6-123.4 / 131.1
+#:   gfx11  RX 7900 XTX: chat 151.6-154.3 / 153.9 / 154.8-155.2, 961 tokens 159.7-160.6 / 162.6-163.2 / 164.2-164.5; MTP 138.9-139.0 / 146.1-146.6, 149.4-149.5 / 152.2-152.5
+#:   gfx103 RX 6900 XT: chat 97.2-97.6 / 99.1-99.2 / 101.2-102.2, 961 tokens 105.3-105.4 / 99.9-100.0 / 105.8-105.9; MTP 91.3-91.6 / 88.8-89.0, 94.2-94.3 / 101.8-101.9
+#: The HIP engine's rules (QWEN4_HIP_DF2_CLASSES: by name only, its own windows) are unchanged.
+QWEN4_VULKAN_DF2_CLASSES = {
+    "gfx12": (("gfx1200", "gfx1201"), 4),
+    "gfx11": (("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151"), 8),
+    "gfx103": (("gfx1030", "gfx1031", "gfx1032"), 8),
+}
+
+
+def qwen4_vulkan_df2_window(archs: Any) -> int | None:
+    """The Vulkan engine's Qwen4 DFlash2 window for this PC's AMD cards (QWEN4_VULKAN_DF2_CLASSES; the narrowest when the cards differ), None when a deciding card is of no class or none can be read."""
+    found = _qwen4_hip_df2_archs(archs)
+    wins = [next((w for members, w in QWEN4_VULKAN_DF2_CLASSES.values() if a in members), None) for a in found]
+    return min(wins) if found and all(w is not None for w in wins) else None
+
+
+def qwen4_on_vulkan(engine: str | os.PathLike[str] | None = None, components: str | Path | None = None) -> bool:
+    """Does Qwen4 run on the AMD Vulkan engine here?  `engine`: the program that will start (a path or a component reference), its folder says its family (engine_family_of);
+    None: the Qwen4 engine installed here (qwen4_family.vulkan_engine).  Never raises."""
+    try:
+        if engine is None:
+            from strata_control import qwen4_family
+            return qwen4_family.vulkan_engine(components)
+        text = engine_file(engine)
+        return text is not None and engine_family_of(text) == "vulkan"
+    except Exception:                                    # noqa: BLE001
+        return False
+
+
+def qwen4_vulkan_auto(backend: str | None, archs: Any = None, engine: str | os.PathLike[str] | None = None) -> bool:
+    """Is Auto DFlash2 for Qwen4 here: an AMD card of QWEN4_VULKAN_DF2_CLASSES, the Qwen4 engine is the Vulkan one and it reads the Qwen4 drafter?  False on every other engine
+    (the HIP engine keeps Auto the MTP)."""
+    if str(backend or "").strip().lower() not in ("hip", "vulkan") or qwen4_vulkan_df2_window(archs) is None or not qwen4_on_vulkan(engine):
+        return False
+    exe = engine_file(engine) if engine is not None else installed_qwen4_engine_exe(None, backend)
+    return ENGINE_SERVES_DFLASH2 and exe is not None and engine_reads_qwen4_dflash2(exe)
+
+
 def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
     """Qwen4 DFlash2 backend/architecture gate: NVIDIA CUDA sm_75+, Intel Arc SYCL, Apple silicon (Metal), or an AMD class of QWEN4_HIP_DF2_CLASSES, gated by the binary
     capability probe (engine_reads_qwen4_dflash2: a Mac engine from before MAC-DF2 has no Qwen4 geometry marker and is not offered it)."""
@@ -1240,13 +1283,18 @@ def qwen4_vram_gb(data_dir: str | Path | None = None, engine: str | os.PathLike[
 
 
 def qwen4_window_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
-                     slots: int | float | None = None) -> int:
+                     slots: int | float | None = None, *, engine: str | os.PathLike[str] | None = None) -> int:
     """Measured `--spec` window width for Qwen4-35B-A3B DFlash2 on NVIDIA (`sm_75+`):
     - `strata` (the GGUF build and, 0.2.34, every .strata tier; the 5 / 0.5 of `strata-q4-lite` went with it): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86).
-    AMD (`hip`): never wider than the class's widest exact window (QWEN4_HIP_DF2_CLASSES: gfx12 6, gfx11 5, gfx103 6).  Mac (`metal`): QWEN4_METAL_WINDOW."""
+    AMD (`hip`): never wider than the class's widest exact window (QWEN4_HIP_DF2_CLASSES: gfx12 6, gfx11 5, gfx103 6).  Mac (`metal`): QWEN4_METAL_WINDOW.
+    The AMD Vulkan engine (`engine` of that family): QWEN4_VULKAN_DF2_CLASSES (gfx12 4, gfx11 8, gfx103 8)."""
     be = str(backend or "").strip().lower()
     if be == "metal":
         return QWEN4_METAL_WINDOW
+    if be in ("hip", "vulkan") and engine is not None and qwen4_on_vulkan(engine):
+        vk = qwen4_vulkan_df2_window(archs)
+        if vk is not None:
+            return vk
     w = QWEN4_GGUF_WINDOW
     if be == "hip":
         cap = qwen4_hip_df2_window(archs)
@@ -2269,6 +2317,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     if asked == "mtp":
         return "mtp"
     if pack is None and is_qwen4_model(model_name, family, args=args):
+        if asked == "auto" and qwen4_vulkan_auto(backend, archs, engine):
+            asked = "dflash2"                                 # the AMD Vulkan engine: Auto is DFlash2 for Qwen4 (QWEN4_VULKAN_DF2_CLASSES)
         if asked != "dflash2":
             return "off" if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib) else "mtp"
         return "dflash2" if (ENGINE_SERVES_DFLASH2 and qwen4_arch_ok(backend, archs)
@@ -2309,6 +2359,11 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         have_mtp = mtp_here is not False
         if asked in ("mtp", "dflash2") and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)       # Intel Arc: the build does not fit the card with that drafter: plain + lookup, and the person is told
+        if asked == "auto" and qwen4_vulkan_auto(backend, archs, engine):
+            # the AMD Vulkan engine: Auto is DFlash2 for Qwen4; where it cannot start (no drafter file, several requests) Auto is the MTP, without a note
+            if not (blocked or not vocab_here) and qwen4_pack_ready(data_dir, engine):
+                return Decision(asked, "dflash2", flags=engine_flags(qwen4_pack_path(data_dir, engine), tap=tap or QWEN4_TAP, engine=engine))
+            return Decision(asked, "mtp") if have_mtp else Decision(asked, "off", NONE_HERE)
         if asked != "dflash2":
             if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib):
                 return Decision(asked, "off", qwen4_plain_note(backend, model_name, vram_mib))
@@ -2639,7 +2694,9 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
             cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
             return Decision(asked, "off", QWEN4_SYCL_NOFIT)
-        if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
+        vk_auto = (asked == "auto" and is_qwen4_model(name, family, args=args, cfg=cfg) and qwen4_vulkan_auto(backend, archs, engine)
+                   and qwen4_pack_ready(Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir()), engine))     # the AMD Vulkan engine: Auto is DFlash2 for Qwen4 when its file is here
+        if (asked == "dflash2" or vk_auto) and is_qwen4_model(name, family, args=args, cfg=cfg):
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
             form = engine_form(engine)
             vocab = vocab_path(args, data)
@@ -2652,6 +2709,11 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,
                               mtp_here=q4_mtp_here, blocked=blocked_q4, vocab_here=vocab is not None,
                               args=strip_mtp_flags(clean_args), vram_mib=vram_mib, tap=tap, engine=engine)
+            if vk_auto:
+                if decision.drafter != "dflash2" or data is None:
+                    cfg["args"] = clean_args                      # Auto: the MTP, as on every other engine, without a note
+                    return Decision(asked, "mtp")
+                decision.asked = asked
             if decision.drafter == "dflash2" and data is not None:
                 pack = qwen4_pack_path(data, engine, vram_mib=vram_mib, backend=backend, archs=archs)
                 base = strip_mtp_flags(clean_args)
@@ -2661,7 +2723,7 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
                 kept_conf = _flag_value(mine, "--draft-conf")
                 held = slots_of(base, vram_mib)
                 conf_val = qwen4_conf_for(backend, archs, vram_mib, held)
-                win_val = qwen4_window_for(backend, archs, vram_mib, held)
+                win_val = qwen4_window_for(backend, archs, vram_mib, held, engine=engine)
                 flags[flags.index("--draft-conf") + 1] = kept_conf if kept_conf is not None else f"{conf_val:g}"
                 kept_spec = _flag_value(mine, "--spec")
                 if kept_spec is None:
