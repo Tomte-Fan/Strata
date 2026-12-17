@@ -290,10 +290,11 @@ void test_rope() {
     for (void* p : {(void*) dp, (void*) dinv, (void*) dt, (void*) di}) free_device(p);
 }
 
-void test_attention() {
-    const int slots = 2048, window = 2048, H = kDf2Hd;
+// QH query and KV K/V heads (Flash-Next 32 / 8; Qwen4-35B-A3B 16 / 2, whose default is the causal block mask: dflash2_attention_mode.hpp)
+void test_attention(int QH, int KV, bool causal) {
+    const int slots = 2048, window = 2048, H = kDf2Hd, W = QH * H;
     for (int s : {5, 300, 2100}) {   // a short context, one that spans chunks, one past the window (the ring wraps)
-        std::vector<float> q((size_t) 8 * 32 * H), kr((size_t) 8 * slots * H), vr(kr.size()), kb((size_t) 8 * 8 * H), vb(kb.size());
+        std::vector<float> q((size_t) 8 * QH * H), kr((size_t) KV * slots * H), vr(kr.size()), kb((size_t) 8 * KV * H), vb(kb.size());
         for (auto* v : {&q, &kr, &vr, &kb, &vb})
             for (auto& x : *v) x = sym();
         float* dq = up(q);
@@ -302,19 +303,20 @@ void test_attention() {
         float* dkb = up(kb);
         float* dvb = up(vb);
         int32_t* dpos = up(std::vector<int32_t>{s});
-        float* part = static_cast<float*>(dev((size_t) kDf2MaxChunks * 8 * 32 * 130 * 4));
-        int8_t* xq = static_cast<int8_t*>(dev(8 * 4096 + 64));
-        float* xd = static_cast<float*>(dev(8 * 128 * 4 + 64));
-        df2_attention(dq, dkr, dvr, dkb, dvb, dpos, slots, window, part, xq, xd, nullptr);
+        float* part = static_cast<float*>(dev((size_t) kDf2MaxChunks * (QH / 4) * 32 * 130 * 4));
+        int8_t* xq = static_cast<int8_t*>(dev(8 * W + 64));
+        float* xd = static_cast<float*>(dev(8 * (W / 32) * 4 + 64));
+        if (QH == kDf2Kv * kDf2Gqa && KV == kDf2Kv && !causal) df2_attention(dq, dkr, dvr, dkb, dvb, dpos, slots, window, part, xq, xd, nullptr);
+        else df2_attention(dq, dkr, dvr, dkb, dvb, dpos, slots, window, QH, KV, part, xq, xd, nullptr, nullptr, nullptr, causal);
         device_synchronize();
-        const std::vector<int8_t> gq = down(xq, 8 * 4096);
-        const std::vector<float> gd = down(xd, 8 * 128);
+        const std::vector<int8_t> gq = down(xq, 8 * W);
+        const std::vector<float> gd = down(xd, 8 * (W / 32));
         const int lo = std::max(0, s - (window - 1)), nctx = s - lo;
         long bad = 0;
         double worst = 0.0;
         for (int row = 0; row < 8; ++row)
-            for (int head = 0; head < 32; ++head) {
-                const int kvh = head / 4;
+            for (int head = 0; head < QH; ++head) {
+                const int kvh = head / (QH / KV);
                 std::vector<double> sc, w;
                 std::vector<const float*> vs;
                 const double scale = 1.0 / std::sqrt((double) H);
@@ -325,11 +327,12 @@ void test_attention() {
                         kk = &kr[((size_t) kvh * slots + (lo + k) % slots) * H];
                         vv = &vr[((size_t) kvh * slots + (lo + k) % slots) * H];
                     } else {
-                        kk = &kb[((size_t) (k - nctx) * 8 + kvh) * H];
-                        vv = &vb[((size_t) (k - nctx) * 8 + kvh) * H];
+                        if (causal && k - nctx > row) continue;
+                        kk = &kb[((size_t) (k - nctx) * KV + kvh) * H];
+                        vv = &vb[((size_t) (k - nctx) * KV + kvh) * H];
                     }
                     double dot = 0.0;
-                    for (int d = 0; d < H; ++d) dot += (double) q[((size_t) row * 32 + head) * H + d] * scale * kk[d];
+                    for (int d = 0; d < H; ++d) dot += (double) q[((size_t) row * QH + head) * H + d] * scale * kk[d];
                     sc.push_back(dot);
                     vs.push_back(vv);
                 }
@@ -345,9 +348,9 @@ void test_attention() {
                         amax = std::max(amax, std::fabs(o[j]));
                     }
                     const int qb = head * 4 + blk;
-                    const double d = gd[(size_t) row * 128 + qb];
+                    const double d = gd[(size_t) row * (W / 32) + qb];
                     for (int j = 0; j < 32; ++j) {
-                        const double got = (double) gq[(size_t) row * 4096 + qb * 32 + j] * d;
+                        const double got = (double) gq[(size_t) row * W + qb * 32 + j] * d;
                         const double err = std::fabs(got - o[j]);
                         worst = std::max(worst, amax > 0 ? err / (amax / 127.0) : 0.0);
                         if (err > 1.5 * amax / 127.0 + 1e-12) ++bad;
@@ -355,8 +358,8 @@ void test_attention() {
                 }
             }
         ++g_checks;
-        std::printf("vk_df2_test: attention at position %d: %ld of 32768 outputs past 1.5 quantization steps, worst %.2f steps\n", s, bad,
-                    worst);
+        std::printf("vk_df2_test: attention %d / %d heads%s at position %d: %ld of %d outputs past 1.5 quantization steps, worst %.2f steps\n",
+                    QH, KV, causal ? " causal" : "", s, bad, 8 * W, worst);
         if (bad) ++g_fail;
         for (void* p : {(void*) dq, (void*) dkr, (void*) dvr, (void*) dkb, (void*) dvb, (void*) dpos, (void*) part, (void*) xq, (void*) xd})
             free_device(p);
@@ -460,7 +463,9 @@ int main() {
     test_quant_rows();
     test_topk();
     test_rope();
-    test_attention();
+    test_attention(32, 8, false);   // Flash-Next
+    test_attention(16, 2, true);    // Qwen4-35B-A3B (its default)
+    test_attention(16, 2, false);
     test_select();
     std::printf("vk_df2_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
