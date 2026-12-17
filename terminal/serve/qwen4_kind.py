@@ -137,6 +137,21 @@ def draft_layer_off(cfg: dict) -> bool:
     return draft_layer.is_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
 
 
+def vulkan_auto_dflash2(cfg: dict, exe=None) -> bool:
+    """Is this Qwen4 start's drafter Auto, on the AMD Vulkan engine where Auto is DFlash2 (drafting.qwen4_vulkan_auto)?  The draft layer's mode word is Auto (MTP_MODE_KEY "auto": `--drafting off` removes it,
+    `--drafting mtp` makes it "on") and the drafting word is setup's placeholder "off" or "auto".  `exe`: the engine program that starts (its folder says its family).  False on every other engine; never raises."""
+    try:
+        from strata_control import drafting, qwen4_family
+        if not is_qwen4(cfg) or draft_layer_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() != "auto":
+            return False
+        if str(cfg.get("drafting") or "off").strip().lower() not in ("off", "auto"):
+            return False
+        backend, archs = drafting.hardware_for(cfg.get("backend"))
+        return drafting.qwen4_vulkan_auto(backend, archs, exe)
+    except Exception:                                                   # noqa: BLE001
+        return False
+
+
 def mmproj_gone(cfg: dict) -> bool:
     """The run config's picture file (the "vision" section's mmproj) is named but not on the disk."""
     section = (cfg or {}).get("vision")
