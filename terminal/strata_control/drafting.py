@@ -1052,22 +1052,30 @@ def qwen4_arch_ok(backend: str | None, archs: Any = None) -> bool:
     return qwen4_cuda_arch_ok(be, archs)
 
 
+def engine_file(engine: str | os.PathLike[str]) -> str | None:
+    """The program a run config's engine names: a path as it is, a component reference ("component:strata") resolved the way the server's own start resolves it (engine_component.expand;
+    full=False: only the file is needed here, the start checks every hash).  None for a reference that does not resolve (no such engine here)."""
+    text = str(engine)
+    from strata_control import engine_component as ec
+    if not ec.is_reference(text):
+        return text
+    try:
+        return str(ec.expand(text, None, full=False)) or None
+    except Exception:                                    # noqa: BLE001 - EngineMissing and the like: nothing to read
+        return None
+
+
 def engine_reads_qwen4_dflash2(exe: str | os.PathLike[str] | None) -> bool:
     """Does the installed engine binary at `exe` report Qwen4 DFlash2 capability?
     - `strata` (every build; 0.2.34: the .strata tiers run on it too, no package holds `strata-q4-lite`): binary carries both `--draft-tap` and the 512-wide Qwen4 DF2P geometry loader (`512-wide GEMM tiles`).
     - `exe is None`: True (no binary to reject; hardware gate `qwen4_cuda_arch_ok` decides)."""
     if not exe:
         return True
-    text = str(exe)
+    resolved = engine_file(exe)                         # (called engine_component.resolve_reference, which does not exist: a reference raised AttributeError, as #8834 found in serve/qwen4_kind.py)
+    if resolved is None:
+        return True
     try:
-        from strata_control import engine_component as ec
-        if ec.is_reference(text):
-            resolved = ec.resolve_reference(text)
-            if resolved is None:
-                return True
-            path = Path(resolved)
-        else:
-            path = Path(text)
+        path = Path(resolved)
         stat = path.stat()
     except (OSError, ValueError):
         return True
@@ -1564,13 +1572,9 @@ def sycl_tier_df2_unflagged(backend: str | None, engine: str | os.PathLike[str] 
     if not tier or not engine or str(backend or "").strip().lower() != "sycl":
         return False
     try:
-        text = str(engine)
-        from strata_control import engine_component as ec
-        if ec.is_reference(text):
-            resolved = ec.resolve_reference(text)
-            if resolved is None:
-                return False
-            text = str(resolved)
+        text = engine_file(engine)                       # (a reference used to raise AttributeError here: engine_component has no resolve_reference)
+        if text is None:
+            return False
         return engine_form(text) == FORM_NONE
     except Exception:                                      # noqa: BLE001
         return False
