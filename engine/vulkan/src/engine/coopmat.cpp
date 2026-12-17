@@ -31,7 +31,7 @@ Pipeline probe_pipe(std::string& err) {
 
 // mode 0/1/2 with `a`, `b` (bytes each) uploaded and `out_bytes` read back into `out`
 bool run_probe(int mode, const void* a, size_t ab_bytes, const void* b, void* out, size_t out_bytes) {
-    if (!device_has_coopmat(mode == 1, mode == 2)) return false;
+    if (!device_has_coopmat(mode == 1, mode >= 2)) return false;
     std::string err;
     Pipeline p = probe_pipe(err);
     if (!p) {
@@ -39,7 +39,7 @@ bool run_probe(int mode, const void* a, size_t ab_bytes, const void* b, void* ou
         return false;
     }
     void *dout = nullptr, *da = nullptr, *db = nullptr;
-    bool ok = malloc_device_raw(&dout, 2048) == kSuccess && malloc_device_raw(&da, 1024) == kSuccess &&
+    bool ok = malloc_device_raw(&dout, 4096) == kSuccess && malloc_device_raw(&da, 1024) == kSuccess &&
               malloc_device_raw(&db, 1024) == kSuccess;
     PcProbe pc{0, 0, 0, mode, 0};
     if (ok && a != nullptr) ok = memcpy_sync(da, a, ab_bytes, kHostToDevice) == kSuccess &&
@@ -86,6 +86,43 @@ const CoopmatLayout& coopmat_layout() {
         L.ok = true;
     });
     return L;
+}
+
+namespace {
+// mode 3 (B: the lane's elements run down rows k of column lane & 15) or 4 (A: along columns k of row lane & 15): 8 or
+// 16 as in coopmat_b_layout(), 0 for any other order
+int operand_layout(int mode) {
+    uint16_t b[256];
+    {
+        for (int i = 0; i < 256; ++i) {   // i = k * 16 + n as a float16 (exact below 2048)
+            const float v = float(i);
+            uint32_t u;
+            std::memcpy(&u, &v, 4);
+            const uint32_t e = ((u >> 23) & 0xFF), mant = (u >> 13) & 0x3FF;
+            b[i] = i == 0 ? 0 : uint16_t(((e - 127 + 15) << 10) | mant);
+        }
+        float m[513] = {};
+        if (!run_probe(mode, b, 512, b, m, sizeof m)) return 0;
+        const int L = int(m[512]);
+        if (L != 8 && L != 16) return 0;
+        for (int lane = 0; lane < 32; ++lane)
+            for (int i = 0; i < L; ++i) {
+                const int k = L == 8 ? 8 * (lane >> 4) + i : i, n = lane & 15;
+                if (m[lane * 16 + i] != float(mode == 3 ? k * 16 + n : n * 16 + k)) return 0;
+            }
+        return L;
+    }
+}
+}  // namespace
+
+int coopmat_b_layout() {
+    static const int kind = operand_layout(3);
+    return kind;
+}
+
+int coopmat_a_layout() {
+    static const int kind = operand_layout(4);
+    return kind;
 }
 
 bool coopmat_product_s8(const int8_t a[256], const int8_t b[256], int32_t c[256]) {

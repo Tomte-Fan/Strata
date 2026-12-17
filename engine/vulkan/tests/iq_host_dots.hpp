@@ -164,6 +164,13 @@ inline bool fmt_of(int t, FmtC* f) {
         case 42: *f = {64, 2, 1, 1}; return true;    // Q2_0
         case 12: *f = {256, 16, 2, 2}; return true;  // Q4_K
         case 13: *f = {256, 16, 2, 2}; return true;  // Q5_K
+        case 14: *f = {256, 32, 1, 1}; return true;  // Q6_K
+        case 10: *f = {256, 8, 1, 1}; return true;   // Q2_K
+        case 11: *f = {256, 8, 1, 1}; return true;   // Q3_K
+        case 16: *f = {256, 8, 2, 2}; return true;   // IQ2_XXS
+        case 17: *f = {256, 8, 2, 2}; return true;   // IQ2_XS
+        case 19: *f = {256, 8, 1, 1}; return true;   // IQ1_S
+        case 29: *f = {256, 8, 1, 1}; return true;   // IQ1_M
         case 8: *f = {32, 4, 2, 2}; return true;     // Q8_0
         case 7: *f = {32, 2, 2, 2}; return true;     // Q5_1
         default: return false;
@@ -179,6 +186,13 @@ inline int block_bytes(int t) {
         case 23: return 136;  // block_iq4_xs
         case 12: return 144;  // block_q4_K
         case 13: return 176;  // block_q5_K
+        case 14: return 210;  // block_q6_K
+        case 10: return 84;   // block_q2_K
+        case 11: return 110;  // block_q3_K
+        case 16: return 66;   // block_iq2_xxs
+        case 17: return 74;   // block_iq2_xs
+        case 19: return 50;   // block_iq1_s
+        case 29: return 56;   // block_iq1_m
         case 8: return 34;    // block_q8_0
         case 7: return 24;    // block_q5_1
         default: return 18;   // block_q2_0
@@ -354,12 +368,168 @@ inline float dot_q5_1(const uint8_t* w, const uint8_t* y, int kbx, int iqs) {
     return std::fma((float) sumi, a, (float) sumu * bm);
 }
 
+// vec_dot_q2_K_q8_1 / vec_dot_q3_K_q8_1 (iq_kernels.cu:704 / 735), transcribed: ISTA-DASLab's K-quant GGUFs.  Q2_K's tail
+// d8 * (d * sumi - dmin * sumu) with the first product fused into the subtraction, as hipcc and nvcc contract it.
+inline float dot_q2_k(const uint8_t* w, const uint8_t* y, int kbx, int iqs) {
+    const uint8_t* b = w + (size_t) kbx * 84;
+    const uint8_t* q8 = y + (size_t) kbx * 288 + (size_t) iqs * 36;
+    const uint8_t* q = b + 16 + 32 * (iqs >> 2);
+    const int shift = 2 * (iqs & 3);
+    int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
+    for (int k = 0; k < 4; ++k) {
+        const int q0 = (get_int_b2(q, k) >> shift) & 0x03030303;
+        const int q1 = (get_int_b2(q, k + 4) >> shift) & 0x03030303;
+        const int u0 = get_int_b4(q8 + 4, k), u1 = get_int_b4(q8 + 4, k + 4);
+        sumi0 = dp4a(q0, u0, sumi0);
+        sumu0 = dp4a(0x01010101, u0, sumu0);
+        sumi1 = dp4a(q1, u1, sumi1);
+        sumu1 = dp4a(0x01010101, u1, sumu1);
+    }
+    const uint8_t sc0 = b[2 * iqs], sc1 = b[2 * iqs + 1];
+    const int sumi = sumi0 * (sc0 & 0x0F) + sumi1 * (sc1 & 0x0F);
+    const int sumu = sumu0 * (sc0 >> 4) + sumu1 * (sc1 >> 4);
+    const float d = f16_to_f32(h16(b + 80)), dmin = f16_to_f32(h16(b + 82)), d8 = f16_to_f32(h16(q8));
+    return d8 * std::fma(d, (float) sumi, -(dmin * (float) sumu));
+}
+inline int q3_k_scale_at(const uint8_t* s, int is) {
+    const int us = is < 4  ? ((s[is] & 0xF) | (((s[is + 8] >> 0) & 3) << 4)) :
+                   is < 8  ? ((s[is] & 0xF) | (((s[is + 4] >> 2) & 3) << 4)) :
+                   is < 12 ? ((s[is - 8] >> 4) | (((s[is] >> 4) & 3) << 4)) :
+                             ((s[is - 8] >> 4) | (((s[is - 4] >> 6) & 3) << 4));
+    return us - 32;
+}
+inline float dot_q3_k(const uint8_t* w, const uint8_t* y, int kbx, int iqs) {
+    const uint8_t* b = w + (size_t) kbx * 110;
+    const uint8_t* q8 = y + (size_t) kbx * 288 + (size_t) iqs * 36;
+    const uint8_t* q = b + 32 + 32 * (iqs >> 2);
+    const int shift = 2 * (iqs & 3);
+    int sumi0 = 0, sumi1 = 0;
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t ql0 = ((uint32_t) get_int_b2(q, k) >> shift) & 0x03030303u;
+        const uint32_t hm0 = ((uint32_t) get_int_b2(b, k) >> iqs) & 0x01010101u;
+        sumi0 = dp4a(vsub4((int) (ql0 | (hm0 << 2)), 0x04040404), get_int_b4(q8 + 4, k), sumi0);
+        const uint32_t ql1 = ((uint32_t) get_int_b2(q, k + 4) >> shift) & 0x03030303u;
+        const uint32_t hm1 = ((uint32_t) get_int_b2(b, k + 4) >> iqs) & 0x01010101u;
+        sumi1 = dp4a(vsub4((int) (ql1 | (hm1 << 2)), 0x04040404), get_int_b4(q8 + 4, k + 4), sumi1);
+    }
+    const int s0 = q3_k_scale_at(b + 96, 2 * iqs), s1 = q3_k_scale_at(b + 96, 2 * iqs + 1);
+    return f16_to_f32(h16(b + 108)) * f16_to_f32(h16(q8)) * (float) (sumi0 * s0 + sumi1 * s1);
+}
+
+// iq1s_grid_gpu (the GPU table; the C++ side of the quant header has only iq1s_grid): a point's 8 values + 1 in 4-bit fields,
+// values 0..3 the bytes' low nibbles, 4..7 the high ones
+inline const uint32_t* iq1s_gpu() {
+    static const std::vector<uint32_t> t = [] {
+        std::vector<uint32_t> g(NGRID_IQ1S);
+        for (int i = 0; i < NGRID_IQ1S; ++i) {
+            uint32_t w = 0;
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t v = (uint32_t) ((int8_t) (iq1s_grid[i] >> (8 * j)) + 1);
+                w |= v << (j < 4 ? 8 * j : 8 * (j - 4) + 4);
+            }
+            g[i] = w;
+        }
+        return g;
+    }();
+    return t.data();
+}
+
+// vec_dot_iq2_xxs_q8_1 / iq2_xs / iq1_s / iq1_m (iq_kernels.cu:164 / 200 / 341 / 367), transcribed: ISTA-DASLab's GSQ-RCO
+// files.  The float tails as hipcc contracts them: IQ1_S's sumi + delta * sumy and IQ1_M's sumf += delta * sumy fused, IQ1_M's
+// (a * sc0 + b * sc1) with the first product fused into the sum.
+inline float dot_iq2_xxs(const uint8_t* w, const uint8_t* y, int kbx, int iqs) {
+    const uint8_t* b = w + (size_t) kbx * 66;
+    const uint8_t* q8 = y + (size_t) kbx * 288 + (size_t) (iqs / 2) * 36;
+    const uint32_t q2 = (uint32_t) get_int_b2(b + 2, iqs), aux32 = (uint32_t) get_int_b2(b + 2, iqs + 1);
+    int sumi = 0;
+    for (int k = 0; k < 4; ++k) {
+        const uint64_t gp = iq2xxs_grid[(q2 >> (8 * k)) & 0xFF];
+        const uint32_t signs = unpack_ksigns((uint8_t) (aux32 >> (7 * k)));
+        const int s0 = vcmpne4(signs & 0x08040201u), s1 = vcmpne4(signs & 0x80402010u);
+        sumi = dp4a(vsub4((int) (uint32_t) gp ^ s0, s0), get_int_b4(q8 + 4, 2 * k), sumi);
+        sumi = dp4a(vsub4((int) (uint32_t) (gp >> 32) ^ s1, s1), get_int_b4(q8 + 4, 2 * k + 1), sumi);
+    }
+    const int ls = (int) (aux32 >> 27 | 1);
+    sumi = sumi * ls / 8;
+    const float d = f16_to_f32(h16(b)) * f16_to_f32(h16(q8));
+    return d * (float) sumi;
+}
+inline float dot_iq2_xs(const uint8_t* w, const uint8_t* y, int kbx, int iqs) {
+    const uint8_t* b = w + (size_t) kbx * 74;
+    const uint8_t* q8 = y + (size_t) kbx * 288 + (size_t) (iqs / 2) * 36;
+    const int ls0 = b[66 + iqs / 2] & 0x0F, ls1 = b[66 + iqs / 2] >> 4;
+    int sumi0 = 0, sumi1 = 0;
+    for (int k = 0; k < 4; ++k) {
+        const uint16_t q = (uint16_t) (b[2 + 4 * iqs + 2 * k] | (b[3 + 4 * iqs + 2 * k] << 8));
+        const uint64_t gp = iq2xs_grid[q & 0x1FF];
+        const uint32_t signs = unpack_ksigns((uint8_t) (q >> 9));
+        const int s0 = vcmpne4(signs & 0x08040201u), s1 = vcmpne4(signs & 0x80402010u);
+        const int gl = vsub4((int) (uint32_t) gp ^ s0, s0), gh = vsub4((int) (uint32_t) (gp >> 32) ^ s1, s1);
+        const int u0 = get_int_b4(q8 + 4, 2 * k), u1 = get_int_b4(q8 + 4, 2 * k + 1);
+        if (k < 2) sumi0 = dp4a(gh, u1, dp4a(gl, u0, sumi0));
+        else sumi1 = dp4a(gh, u1, dp4a(gl, u0, sumi1));
+    }
+    const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
+    const float d = f16_to_f32(h16(b)) * f16_to_f32(h16(q8));
+    return d * (float) sumi;
+}
+inline float dot_iq1_s(const uint8_t* w, const uint8_t* y, int kbx, int iqs) {
+    const uint8_t* b = w + (size_t) kbx * 50;
+    const uint8_t* q8 = y + (size_t) kbx * 288 + (size_t) iqs * 36;
+    const uint16_t qh = (uint16_t) (b[34 + 2 * iqs] | (b[35 + 2 * iqs] << 8));
+    int sumi = 0, sumy = 0;
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t g = iq1s_gpu()[b[2 + 4 * iqs + k] | (((qh >> (3 * k)) & 7) << 8)];
+        const int u0 = get_int_b4(q8 + 4, 2 * k), u1 = get_int_b4(q8 + 4, 2 * k + 1);
+        sumi = dp4a((int) (g & 0x0F0F0F0Fu), u0, sumi);
+        sumi = dp4a((int) ((g >> 4) & 0x0F0F0F0Fu), u1, sumi);
+        sumy = dp4a(u0, 0x01010101, sumy);
+        sumy = dp4a(u1, 0x01010101, sumy);
+    }
+    const float delta = (qh & 0x8000) ? (-1.0f - IQ1S_DELTA) : (-1.0f + IQ1S_DELTA);
+    const int sc = 2 * ((qh >> 12) & 0x07) + 1;
+    const float d = f16_to_f32(h16(b)) * f16_to_f32(h16(q8));
+    return d * (float) sc * std::fma(delta, (float) sumy, (float) sumi);
+}
+inline float dot_iq1_m(const uint8_t* w, const uint8_t* y, int kbx, int iqs) {
+    const uint8_t* b = w + (size_t) kbx * 56;
+    const uint8_t* q8 = y + (size_t) kbx * 288 + (size_t) iqs * 36;
+    int sumi[2] = {0, 0};
+    float sumf[2] = {0.0f, 0.0f};
+    for (int k = 0; k < 4; ++k) {
+        const int qhl = b[32 + 2 * iqs + k / 2] >> (4 * (k % 2));
+        const uint32_t g = iq1s_gpu()[b[4 * iqs + k] | ((qhl & 0x07) << 8)];
+        const int u0 = get_int_b4(q8 + 4, 2 * k), u1 = get_int_b4(q8 + 4, 2 * k + 1);
+        sumi[k / 2] = dp4a((int) (g & 0x0F0F0F0Fu), u0, sumi[k / 2]);
+        sumi[k / 2] = dp4a((int) ((g >> 4) & 0x0F0F0F0Fu), u1, sumi[k / 2]);
+        const float delta = -1.0f + IQ1M_DELTA - (qhl & 0x08) * (2.0f * IQ1M_DELTA / 0x08);
+        int sumy = 0;
+        sumy = dp4a(u0, 0x01010101, sumy);
+        sumy = dp4a(u1, 0x01010101, sumy);
+        sumf[k / 2] = std::fma(delta, (float) sumy, sumf[k / 2]);
+    }
+    uint16_t sc[4];
+    for (int i = 0; i < 4; ++i) sc[i] = (uint16_t) (b[48 + 2 * i] | (b[49 + 2 * i] << 8));
+    const uint16_t sbits = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000));
+    const float d = f16_to_f32(sbits) * f16_to_f32(h16(q8));
+    const int tmp = sc[iqs / 2] >> (6 * (iqs % 2));
+    const int sc0 = 2 * ((tmp >> 0) & 0x07) + 1, sc1 = 2 * ((tmp >> 3) & 0x07) + 1;
+    return d * std::fma((float) sumi[0] + sumf[0], (float) sc0, ((float) sumi[1] + sumf[1]) * (float) sc1);
+}
+
 inline float dot(int fmt, const uint8_t* wrow, const uint8_t* y, int kbx, int iqs) {
     switch (fmt) {
         case 12: return dense_host::dot_q4_k(wrow, 0, y, 0, kbx, iqs, dense_host::kFma);
         case 13: return dense_host::dot_q5_k(wrow, 0, y, 0, kbx, iqs, dense_host::kFma);
+        case 14: return dense_host::dot_q6_k(wrow, 0, y, 0, kbx, iqs, dense_host::kFma);
         case 8: return dense_host::dot_q8_0(wrow, 0, y, 0, kbx, iqs, dense_host::kFma);
         case 7: return dot_q5_1(wrow, y, kbx, iqs);
+        case 10: return dot_q2_k(wrow, y, kbx, iqs);
+        case 11: return dot_q3_k(wrow, y, kbx, iqs);
+        case 16: return dot_iq2_xxs(wrow, y, kbx, iqs);
+        case 17: return dot_iq2_xs(wrow, y, kbx, iqs);
+        case 19: return dot_iq1_s(wrow, y, kbx, iqs);
+        case 29: return dot_iq1_m(wrow, y, kbx, iqs);
         case 18: return dot_iq3_xxs(wrow, y, kbx, iqs);
         case 20: return dot_iq4_nl(wrow, y, kbx, iqs);
         case 21: return dot_iq3_s(wrow, y, kbx, iqs);

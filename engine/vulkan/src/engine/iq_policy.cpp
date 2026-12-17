@@ -12,10 +12,13 @@
 //     native_expert_i8 / native_expert_i8_quantize / native_expert_i8_put_record stay named stubs;
 //     with the policy answering false no host path reaches them.
 
+#include "strata/core/geometry.hpp"
+#include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 
 #include <cstdlib>
+#include <string_view>
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -31,11 +34,13 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
         case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
         case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
+        case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
         case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
         case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
         case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
         case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
         case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
+        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
         case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
         case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
         case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
@@ -106,9 +111,16 @@ bool native_expert_i8_by_default() noexcept { return i8_switch() != 0; }
 
 bool native_expert_i8_floor_gated() noexcept { return false; }
 
+// The Qwen4-35B-A3B build (q4_lite) takes no few-rows route by default: its experts' int8 path is the matrix-core tile
+// (iq_mmq_h11.comp, a card with float16 matrices), which is as fast as the grouped kernels from ~2 rows an expert, and a short prompt's layers below the
+// CUDA crossing (7) lost to it.  UD-Q4_K_XL, prompt ms, STRATA_I8_FEWROWS 7 -> 0: RX 9070 XT 16 tokens 102-103 -> 97,
+// 64 182 -> 150, 128 198-210 -> 179-183, 256 220-222 (unchanged); RX 7900 XTX 16 tokens 97-101 -> 86 (from 64 tokens it
+// streams: unchanged).  STRATA_I8_FEWROWS=<n> sets a limit by hand.
 int native_expert_i8_few_rows_limit() noexcept {
     if (i8_switch() == 0) return 0;
-    return i8_fewrows_limit(std::getenv("STRATA_I8_FEWROWS"), kI8FewRowsDefault);
+    static const int dflt =
+        std::string_view(strata::core::kGeometryName) == "q4_lite" && strata::gpu::vulkan::device_has_coopmat(false, true) ? 0 : kI8FewRowsDefault;
+    return i8_fewrows_limit(std::getenv("STRATA_I8_FEWROWS"), dflt);
 }
 
 }  // namespace strata::kernels

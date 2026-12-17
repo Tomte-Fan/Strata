@@ -59,8 +59,18 @@ float f16_at(uint64_t base, uint64_t index) {   // element of an f16 array packe
     return f16_val((index & 1u) != 0u ? (word >> 16u) : word);
 }
 
-const int N = 2560;    // the compiled geometry
-const int FFC = 640;
+#ifndef GEO_N                   // the compiled geometry (shaders/CMakeLists.txt passes -DGEO_* for a shape other than Flash-Next)
+#define GEO_N 2560
+#define GEO_HC 4
+#define GEO_LR 320
+#define GEO_FF 640
+#endif
+#ifndef GEO_NH
+#define GEO_NH 24
+#endif
+const int N = GEO_N;    // the compiled geometry
+const int FFC = GEO_FF;
+#define NH GEO_NH       // attention query heads (split_q)
 
 void main() {
     const uint64_t gid = uint64_t(gl_GlobalInvocationID.x);
@@ -120,11 +130,11 @@ void main() {
         return;
     }
     if (pc.mode == 6) {
-        // qf is [T, 24, 512]; q is [T, 24, 256], the first half of each pair
-        const uint64_t total = uint64_t(pc.n) * 24u * 256u;
+        // qf is [T, NH, 512]; q is [T, NH, 256], the first half of each pair (NH 24 on Flash-Next)
+        const uint64_t total = uint64_t(pc.n) * uint(NH) * 256u;
         for (uint64_t i = gid; i < total; i += stride) {
-            const uint64_t t = i / (24u * 256u), h = (i / 256u) % 24u, d = i % 256u;
-            Y.f[uint(i)] = X.f[uint(t * 24u * 512u + h * 512u + d)];
+            const uint64_t t = i / (uint(NH) * 256u), h = (i / 256u) % uint(NH), d = i % 256u;
+            Y.f[uint(i)] = X.f[uint(t * uint(NH) * 512u + h * 512u + d)];
         }
         return;
     }

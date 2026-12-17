@@ -23,16 +23,22 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-#define N 2560
-#define HC 4
-#define D 10240
-#define LR 320
-#define PR 324
-#define LU 10
-#define H 1280
+#ifndef GEO_N                   // the compiled geometry (shaders/CMakeLists.txt passes -DGEO_* for a shape other than Flash-Next)
+#define GEO_N 2560
+#define GEO_HC 4
+#define GEO_LR 320
+#define GEO_FF 640
+#endif
+#define N GEO_N
+#define HC GEO_HC
+#define D (N * HC)
+#define LR GEO_LR
+#define PR (LR + HC)
+#define LU (LR / 32)
+#define H (N / 2)
 #define TH 256
 #define WV 8
-#define HQ 5
+#define HQ (H / 8 / 32)               // 5 on Flash-Next, 4 on q4_lite
 #define UC 16
 #define MAX_T 8
 

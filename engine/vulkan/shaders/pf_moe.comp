@@ -46,7 +46,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32W { uint 
 
 #include "f16_rne.glsl"
 
-#define KU 10
+#ifndef GEO_KU                  // the compiled geometry's routed experts a token (shaders/CMakeLists.txt): 10 on Flash-Next
+#define GEO_KU 10
+#endif
+#define KU GEO_KU
 #define REG 16
 #define NEG_INF uintBitsToFloat(0xFF800000u)   // GLSL has no INFINITY name; these are CUDA's -INFINITY bits
 

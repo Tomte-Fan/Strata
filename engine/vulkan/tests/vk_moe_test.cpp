@@ -3,6 +3,9 @@
 //   native_router_top10   512 experts / top 10 against a double softmax and a stable index-ordered selection:
 //                         exact ids, weights within 1e-6.  Two cases: random logits, and all-equal logits (every
 //                         tie, so the lowest-index rule decides all ten).
+//   router_top10          the generic router (router_generic.comp: Qwen4-35B-A3B's 256 / 8, any 65..512 / 1..32)
+//                         against router_top10_kernel transcribed: exact ids, weights within 1e-6 and counted
+//                         bitwise.  Random, all-equal and NaN-free large-spread logits, at 256/8, 512/10, 100/3.
 //   native_moe_combine    the k10 float4 arithmetic and the scalar one against a double reference.
 //   shared_expert         the native composition - q8_1 -> mmvq gate/up -> fused SwiGLU+q8_1 -> mmvq down ->
 //                         the double scalar gate -> scale - compared BITWISE against the same seams called by
@@ -23,10 +26,12 @@
 #include <thread>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -65,7 +70,9 @@ static int g_checks = 0;
 // ---- the prompt's MoE (prefill::route, the three SwiGLU forms, combine/combine16/init/scatter) ---------
 namespace pmoe {
 
-constexpr int N = 2560, FFC = 640, KU = 10;
+// the compiled model shape (Flash-Next 2560 / 640 / 10, q4_lite 2048 / 512 / 8): the prompt kernels are built for it
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, FFC = (int) strata::core::kCompiledGeometry.n_ff,
+              KU = (int) strata::core::kCompiledGeometry.n_expert_used;
 
 // hf_sat: a NaN stays a NaN, finite values clamp to FP16's range, then round to nearest even
 uint16_t hf_sat(float f) {
@@ -753,6 +760,121 @@ int main() {
             if (p) CHECK_OK(free_host(p));
     }
 
+
+    // ---- 6b. the generic router (kernels::router_top10): router_top10_kernel's expressions on the host
+    {
+        struct Case { int ne, k, kind; const char* name; };
+        const Case cases[] = {{256, 8, 0, "256/8 random"}, {256, 8, 1, "256/8 all equal"}, {256, 8, 2, "256/8 wide"},
+                              {512, 10, 0, "512/10 random"}, {100, 3, 0, "100/3 random"}};
+        for (const Case& cs : cases) {
+            const int T = 9, ne = cs.ne, k = cs.k;
+            std::vector<float> logits = payload(size_t(T) * size_t(ne), 500u + unsigned(ne) + unsigned(cs.kind));
+            if (cs.kind == 1) std::fill(logits.begin(), logits.end(), 0.25f);
+            if (cs.kind == 2) for (float& v : logits) v *= 40.0f;   // most p round to 0: the floor and the ties
+            std::vector<int32_t> w_ids(size_t(T * k), -1);
+            std::vector<float> w_w(size_t(T * k), 0.0f);
+            for (int t = 0; t < T; ++t) {
+                const float* l = &logits[size_t(t) * size_t(ne)];
+                float mx = -INFINITY;
+                for (int e = 0; e < ne; ++e) mx = std::fmax(mx, l[e]);
+                std::vector<double> ex(static_cast<size_t>(ne));
+                double sum = 0.0;
+                for (int e = 0; e < ne; ++e) ex[size_t(e)] = std::exp(double(l[e]) - double(mx));
+                for (int e = 0; e < ne; ++e) sum += ex[size_t(e)];
+                const float inv = float(1.0 / sum);
+                std::vector<float> p(static_cast<size_t>(ne));
+                for (int e = 0; e < ne; ++e) p[size_t(e)] = float(ex[size_t(e)] * double(inv));
+                std::vector<char> taken(static_cast<size_t>(ne), 0);
+                for (int i = 0; i < k; ++i) {
+                    float bv = -INFINITY;
+                    int bi = ne;
+                    for (int e = 0; e < ne; ++e)
+                        if (!taken[size_t(e)] && p[size_t(e)] > bv) { bv = p[size_t(e)]; bi = e; }
+                    if (bi < ne) { w_ids[size_t(t * k + i)] = bi; w_w[size_t(t * k + i)] = bv; taken[size_t(bi)] = 1; }
+                }
+                double ss = 0.0;
+                for (int i = 0; i < k; ++i) ss += double(w_w[size_t(t * k + i)]);
+                const double sc = std::fmax(ss, 6.103515625e-05);
+                for (int i = 0; i < k; ++i) w_w[size_t(t * k + i)] = float(double(w_w[size_t(t * k + i)]) / sc);
+            }
+            void* dl = dev_alloc(logits.size() * 4);
+            void* dids = dev_alloc(w_ids.size() * 4);
+            void* dw = dev_alloc(w_w.size() * 4);
+            CHECK(dl && dids && dw);
+            if (dl && dids && dw) {
+                CHECK(upload(dl, logits.data(), logits.size() * 4));
+                router_top10(static_cast<const float*>(dl), T, ne, k, static_cast<int32_t*>(dids), static_cast<float*>(dw),
+                             stream);
+                CHECK_OK(stream_synchronize(stream));
+                std::vector<int32_t> g_ids(w_ids.size());
+                std::vector<float> g_w(w_w.size());
+                CHECK(download(g_ids.data(), dids, g_ids.size() * 4));
+                CHECK(download(g_w.data(), dw, g_w.size() * 4));
+                const bool ids_ok = g_ids == w_ids;
+                const double rel = pmoe::rel_l1(w_w, g_w);
+                const bool bitwise = std::memcmp(g_w.data(), w_w.data(), g_w.size() * 4) == 0;
+                ++g_checks;
+                std::printf("vk_moe_test: router_top10 %s: ids %s, weights rel %.2e (%s)\n", cs.name,
+                            ids_ok ? "exact" : "*** DIFFER ***", rel, bitwise ? "bitwise" : "not bitwise");
+                if (!ids_ok || rel > 1e-6) ++g_fail;
+                int shown = 0;
+                for (size_t i = 0; i < g_w.size() && shown < 4; ++i)
+                    if (g_ids[i] != w_ids[i] || std::memcmp(&g_w[i], &w_w[i], 4) != 0) {
+                        std::printf("vk_moe_test:   token %zu rank %zu: id %d / %d, weight %.9g / %.9g\n", i / size_t(k),
+                                    i % size_t(k), g_ids[i], w_ids[i], double(g_w[i]), double(w_w[i]));
+                        ++shown;
+                    }
+            }
+            for (void* p : {dl, dids, dw}) if (p) CHECK_OK(free_device(p));
+        }
+    }
+    // ---- 6c. router_generic_fast.comp (the default) against router_generic.comp: ids and weights bit for bit, with its
+    // bracket and with the serial sum forced, over 4096 rows of every kind (random, ties, peaked, near-equal pairs)
+    {
+        struct Case { int ne, k; };
+        for (const Case cs : {Case{256, 8}, Case{512, 10}, Case{100, 3}, Case{512, 32}}) {
+            const int T = 4096, ne = cs.ne, k = cs.k;
+            std::vector<float> logits = payload(size_t(T) * size_t(ne), 900u + unsigned(ne) + unsigned(k));
+            for (int t = 0; t < T; ++t) {
+                float* l = &logits[size_t(t) * size_t(ne)];
+                switch (t % 6) {
+                    case 1: for (int e = 0; e < ne; ++e) l[e] = 0.25f; break;                         // all equal
+                    case 2: for (int e = 0; e < ne; ++e) l[e] *= 40.0f; break;                        // peaked: p round to 0
+                    case 3: for (int e = 0; e < ne; e += 2) l[e + 1 < ne ? e + 1 : e] = l[e]; break;  // pairs of ties
+                    case 4: for (int e = 0; e < ne; ++e) l[e] = std::nextafter(0.5f, e % 3 ? 1.0f : 0.0f); break;
+                    default: break;
+                }
+            }
+            void* dl = dev_alloc(logits.size() * 4);
+            void* di[3] = {dev_alloc(size_t(T * k) * 4), dev_alloc(size_t(T * k) * 4), dev_alloc(size_t(T * k) * 4)};
+            void* dw[3] = {dev_alloc(size_t(T * k) * 4), dev_alloc(size_t(T * k) * 4), dev_alloc(size_t(T * k) * 4)};
+            CHECK(dl && di[0] && di[1] && di[2] && dw[0] && dw[1] && dw[2]);
+            std::vector<int32_t> ids[3];
+            std::vector<float> ws[3];
+            bool ran = dl != nullptr;
+            if (ran) CHECK(upload(dl, logits.data(), logits.size() * 4));
+            for (int v = 0; v < 3 && ran; ++v) {
+                ran = router_top10_variant(static_cast<const float*>(dl), T, ne, k, static_cast<int32_t*>(di[v]),
+                                           static_cast<float*>(dw[v]), stream, v);
+                CHECK(ran);
+                CHECK_OK(stream_synchronize(stream));
+                ids[v].resize(size_t(T * k));
+                ws[v].resize(size_t(T * k));
+                CHECK(download(ids[v].data(), di[v], ids[v].size() * 4));
+                CHECK(download(ws[v].data(), dw[v], ws[v].size() * 4));
+            }
+            if (ran) {
+                for (int v = 1; v < 3; ++v) {
+                    const bool same = ids[v] == ids[0] && std::memcmp(ws[v].data(), ws[0].data(), ws[0].size() * 4) == 0;
+                    ++g_checks;
+                    std::printf("vk_moe_test: router_generic_fast%s %d/%d, %d rows: ids and weights %s router_generic.comp's\n",
+                                v == 2 ? " (serial sum forced)" : "", ne, k, T, same ? "bitwise" : "*** DIFFER FROM ***");
+                    if (!same) ++g_fail;
+                }
+            }
+            for (void* p : {dl, di[0], di[1], di[2], dw[0], dw[1], dw[2]}) if (p) CHECK_OK(free_device(p));
+        }
+    }
 
     // ---- 7. the prompt's MoE kernels (prefill::*)
     {

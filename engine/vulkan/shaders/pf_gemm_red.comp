@@ -1,0 +1,31 @@
+// pf_gemm_red.comp - the sum of pf_gemm_cm.comp's split-k partials (prefill_gemm.cpp, flags bits 8-15 = S > 1).
+//
+//   Y[t, n] = (beta 1: Y[t, n] +) P[0][t, n] + P[1][t, n] + ... + P[S-1][t, n]      P[z] at p + z * T * N floats, ldy N
+//
+// One invocation an element, the partials added in z order: the same bits every run.  No subgroup operation.
+#version 450
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int T, N, ldy, S;
+    float beta;    // 0 replaces, 1 adds Y once
+    int pad;
+    uint64_t p, y;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x, N = uint(pc.N), TN = uint(pc.T) * N;
+    if (i >= TN) return;
+    const uint t = i / N, n = i - t * N;
+    F32 p = F32(pc.p);
+    float s = p.f[i];
+    for (uint z = 1u; z < uint(pc.S); ++z) s += p.f[z * TN + i];
+    F32 y = F32(pc.y);
+    const uint o = t * uint(pc.ldy) + n;
+    y.f[o] = pc.beta != 0.0f ? y.f[o] + s : s;
+}
