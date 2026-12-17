@@ -76,11 +76,36 @@ the cache (HIP 700) and counts the VRAM the desktop holds. The RX 6900 XT's HIP 
 45; see [RDNA2](AMD_HIP.md#rdna2-gfx1030)): the server does it by itself, the decode runs above set
 `ROCBLAS_TENSILE_LIBPATH`.
 
+### Qwen4-35B-A3B
+
+The engine runs Qwen4-35B-A3B when it is built for that model's shape: add `-DSTRATA_GEOMETRY=q4_lite` to the `cmake`
+line above (a build runs one model family, as with the HIP engine). Its expert files in K-quant and IQ1 / IQ2 formats
+run too (the Unsloth and ISTA-DASLab builds).
+
+Measured on 2026-12-17 with Unsloth's UD-Q4_K_XL against the released HIP engine 0.1.83 (Strata 0.2.33, the package
+for each card), on the two computers above (Mesa 26.3.2 on both). Prompt in one chunk, then 256 new tokens; two rounds
+alternating Vulkan and HIP (the lowest and highest round):
+
+| Vulkan / HIP | RX 9070 XT | RX 7900 XTX | RX 6900 XT |
+|---|---|---|---|
+| 16-token prompt, ms | 94-105 / 125-128 | 78-79 / 232-240 | 170-193 / 405-409 |
+| 961-token prompt, ms | 367-368 / 440-441 | 237-240 / 441-447 | 880-887 / 912-940 |
+| 3,965-token prompt, ms | 882-884 / 899-910 | 740 / 927-930 | 1,988-1,991 / 1,996-2,003 |
+| decode, no drafter, tok/s | 77.9-78.0 / 65.4-66.6 | 86.6 / 60.9-61.0 | 58.8-58.9 / 47.1-47.5 |
+| decode, MTP, tok/s | 117.7-120.1 / 92.8-94.2 | 130-131 / 94-98 | 86.4-86.5 / 71.0-71.1 |
+
+So every prompt and every decode measured is faster than with HIP. The closest is the RX 6900 XT's 3,965-token prompt,
+under 1% apart. On the RX 6900 XT the prompt's dense products use the card's FP16 dot instruction (`v_dot2_f32_f16`,
+through RADV's `VK_VALVE_shader_mixed_float_dot_product`), with FP32 sums as rocBLAS uses there, and its expert products
+a tile of 128 threads, so two workgroups share a compute unit. Both also apply to Flash-Next on that card: its IQ3_S
+prompts there went from 2,711-2,730 to 1,959-1,971 ms at 961 tokens and from 8,476-9,245 to 4,332-4,341 ms at 3,965
+tokens (the same build with `STRATA_VK_PFGEMM_BIG=0 STRATA_VK_MMQ_BIG=0`, 2026-12-17; not yet measured against HIP).
+
 How it gets there, so the numbers can be checked:
 
 - **Matrix cores.** On RX 7000 and 9000 cards the prompt's products run on the cards' matrix cores through
-  `VK_KHR_cooperative_matrix`: the expert products in FP16 for the IQ3_XXS, IQ3_S and IQ2_S gate/up rows and the IQ4_NL
-  and Q2_0 down rows (each token's activations scaled to stay in FP16's range), int8 for the other formats; the dense
+  `VK_KHR_cooperative_matrix`: the expert products in FP16 for every expert format of the Flash-Next and Qwen4 files
+  (each token's activations scaled to stay in FP16's range in the down rows), int8 for any other; the dense
   products in FP16 (BF16 operands are turned into FP16 as they load, which is exact for the values these products see).
   RX 6000 cards have no matrix cores and keep the plain kernels.
 - **Experts sorted on the card.** On RX 7000 and 9000 cards with the IQ3_S pack, the card itself sorts each layer's
@@ -154,6 +179,12 @@ Every one of these is a measurement or rollback switch; the defaults are the mea
 | `STRATA_VK_FILL_SDMA=0` | the expert cache's refills on the compute queue, not the copy engines |
 | `STRATA_VK_GEMM_CM=0`, `STRATA_VK_GEMM_CM_BF16=0` | the prompt's dense products (all, or the BF16 ones) on the plain kernel |
 | `STRATA_VK_PROMPT_ATTN=0` | the prompt's attention through the decode kernels |
+| `STRATA_VK_PA_CM=0` | RX 7000 and 9000: the prompt's attention on the plain kernel, not the matrix cores (the default for Qwen4; `=1` uses the matrix cores for Flash-Next too, which measured no faster there) |
+| `STRATA_VK_PA_R=0` | RX 7000 and 9000, Qwen4: the prompt's attention on the matrix-core kernel of before, not the one built for the card's operand order |
+| `STRATA_VK_PF_FLOOR=0` | RX 7000 and 9000, Qwen4: a prompt streams every expert the card does not hold from 1,024 tokens, not from the card's own floor, and the CPU share stays off |
+| `STRATA_VK_PFGEMM_BIG=0` | RX 6000: the prompt's dense products on the 64-wide tile, not the 128 one (`=1`: the 128 tile at any size) |
+| `STRATA_VK_MIXDOT=0` | RX 6000: the 128 tile in FP32, without the FP16 dot instruction |
+| `STRATA_VK_MMQ_BIG=0` | RX 6000: the prompt's expert products on the 256-thread tile (`=1`: the 128-thread one at any size) |
 | `STRATA_VK_HOST_UNCACHED=0` | no device-uncached host memory (the hand-off waits go through host callbacks) |
 | `STRATA_VK_GTT_RESERVE_MIB=N` | GTT left free for later allocations (default 6144) |
 | `STRATA_VULKAN_RENDER_NODE=renderD12N` | the card to run on |
