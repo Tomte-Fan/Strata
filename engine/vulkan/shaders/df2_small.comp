@@ -40,7 +40,6 @@ layout(buffer_reference, std430, buffer_reference_align = 8) buffer I64 { int64_
 #include "q8_1_quant.glsl"   // iq_expf: the __expf transcription
 
 const int HD = 128;
-const int KV = 8;            // kDf2Kv
 const int MAX_CHUNKS = 17;   // kDf2MaxChunks
 
 shared float red[32];
@@ -260,22 +259,22 @@ void main() {
         return;
     }
 
-    if (DF2_MODE == 7) {   // attn_merge: grid 128, two (kvh, query) pairs a workgroup
+    if (DF2_MODE == 7) {   // attn_merge: grid groups x 16 (i0 = groups, the query heads / 4), two (group, query) pairs a workgroup
         const uint a = gl_WorkGroupID.x * 2u + (tid >> 7u), d = tid & 127u;
-        const uint kvh = a >> 5u, qi = a & 31u;
+        const uint grp = a >> 5u, qi = a & 31u, groups = uint(pc.i0);
         F32 part = F32(pc.p0);
         float M = -1.0 / 0.0;
-        for (uint c = 0u; c < uint(MAX_CHUNKS); ++c) M = max(M, part.f[((c * uint(KV) + kvh) * 32u + qi) * 130u]);
+        for (uint c = 0u; c < uint(MAX_CHUNKS); ++c) M = max(M, part.f[((c * groups + grp) * 32u + qi) * 130u]);
         float L = 0.0, o = 0.0;
         for (uint c = 0u; c < uint(MAX_CHUNKS); ++c) {
-            const uint p = ((c * uint(KV) + kvh) * 32u + qi) * 130u;
+            const uint p = ((c * groups + grp) * 32u + qi) * 130u;
             const float mc = part.f[p];
             const float w = isinf(mc) && mc < 0.0 ? 0.0 : iq_expf(mc - M);
             L = fma(part.f[p + 1u], w, L);
             o = fma(part.f[p + 2u + d], w, o);
         }
         const uint row = qi >> 2u, g = qi & 3u;
-        quant_block(L > 0.0 ? fdiv(o, L) : 0.0, (kvh * 4u + g) * uint(HD / 32) + (d >> 5u), row, 32u * uint(HD), pc.p1, pc.p2);
+        quant_block(L > 0.0 ? fdiv(o, L) : 0.0, (grp * 4u + g) * uint(HD / 32) + (d >> 5u), row, groups * 4u * uint(HD), pc.p1, pc.p2);
         return;
     }
 
