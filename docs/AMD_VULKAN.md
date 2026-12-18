@@ -217,11 +217,16 @@ Every one of these is a measurement or rollback switch; the defaults are the mea
 | `STRATA_VK_GEMM_CM=0`, `STRATA_VK_GEMM_CM_BF16=0` | the prompt's dense products (all, or the BF16 ones) on the plain kernel |
 | `STRATA_VK_PROMPT_ATTN=0` | the prompt's attention through the decode kernels |
 | `STRATA_VK_PA_CM=0` | RX 7000 and 9000: the prompt's attention on the plain kernel, not the matrix cores (the default for Qwen4; `=1` uses the matrix cores for Flash-Next too, which measured no faster there) |
+| `STRATA_VK_PA_F16=0` | RX 6000: the prompt's attention over fp16 K/V (the default) on the plain kernel of before, which reads every key four times. On an RX 6900 XT a 16K prompt's attention then takes 2,838-2,856 ms, not 1,764 (2026-12-18, two runs each); `=1` uses the new kernel on RX 7000 and 9000 too, where it measured slower |
 | `STRATA_VK_PA_R=0` | RX 7000 and 9000, Qwen4: the prompt's attention on the matrix-core kernel of before, not the one built for the card's operand order |
 | `STRATA_VK_PF_FLOOR=0` | RX 7000 and 9000, Qwen4: a prompt streams every expert the card does not hold from 1,024 tokens, not from the card's own floor, and the CPU share stays off |
 | `STRATA_VK_PFGEMM_BIG=0` | RX 6000: the prompt's dense products on the 64-wide tile, not the 128 one (`=1`: the 128 tile at any size) |
+| `STRATA_VK_BIG_SPLIT=0` | RX 6000: a dense product of few 128 tiles over a long k (the hyper-connection down, the router) in one piece, not in up to 8 slices of k. On an RX 6900 XT a 16K prompt's down+silu then takes 1,382-1,446 ms, not 1,144-1,146, and the prompt 14.89-14.96 s, not 14.68 (2026-12-18, two runs each); `=N` takes N slices |
+| `STRATA_VK_GEMM_THIN_N=0` | the prompt's products of at most 8 columns (the hyper-connection mix) on the tiles of a long prompt, not the dot shape. On an RX 6900 XT a 16K prompt's inject then takes 394-397 ms, not 103, and the prompt 14.95-14.98 s, not 14.68; on an RX 7900 XTX (as the build before) inject 142 ms, not 52-58, and the prompt 5.84-5.90 s, not 5.81-5.83 (2026-12-18, two runs each) |
+| `STRATA_VK_BF16_DOT2=0` | RX 6000: the prompt's BF16 products (the hyper-connection read, the router) on the 128 tile in FP32, not turned to FP16 for the FP16 dot instruction. On an RX 6900 XT a 16K prompt then takes 14.66-14.67 s, not 14.18-14.20, and a 4K one 3.77 s, not 3.67 (2026-12-18, two runs each) |
 | `STRATA_VK_MIXDOT=0` | RX 6000: the 128 tile in FP32, without the FP16 dot instruction |
 | `STRATA_VK_MMQ_BIG=0` | RX 6000: the prompt's expert products on the 256-thread tile (`=1`: the 128-thread one at any size) |
+| `STRATA_I8_DEFER=0` | RX 6000, Flash-Next: an expert that no token of the prompt picked cuts the open group of expert products short again, as before. On the server, an RX 6900 XT then reads the 4K prompt at 767-770 tokens a second, not 874-878 (2026-12-18, two runs each) |
 | `STRATA_VK_HOST_UNCACHED=0` | no device-uncached host memory (the hand-off waits go through host callbacks) |
 | `STRATA_VK_GTT_RESERVE_MIB=N` | GTT left free for later allocations (default 6144) |
 | `STRATA_VULKAN_RENDER_NODE=renderD12N` | the card to run on |
