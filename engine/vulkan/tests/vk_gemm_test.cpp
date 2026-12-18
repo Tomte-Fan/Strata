@@ -13,7 +13,7 @@
 //                        and native() over Q8_0 blocks with ldx > K and a scratch that splits N into chunks at
 //                        4-byte (not 16-byte) aligned column offsets of Y.  Same reference, same bound.
 //   VK_GEMM_BENCH=1        times the prompt's FP16 products at T 3999 (whichever kernel the switch picks); VK_GEMM_BENCH_T=<t>
-//                          at another length.
+//                          at another length, VK_GEMM_BENCH_BF16=1 through the BF16 entry.
 //   the policy answers   bf16_converts_x() false, bf16_hcd_exact() false with nothing launched, set_dequant_side()
 //                        false with its message, and init() (its own scratch) producing the same product as
 //                        init_external().
@@ -142,6 +142,11 @@ int main() {
         {"f16 split T383 N256 K8192 beta 1 ldy 260", 1, 383, 256, 8192, 260, 0, 1.0f},
         {"bf16 split T15 N256 K2048", 0, 15, 256, 2048, 0, 0, 0.0f},
         {"f16 split T1 N256 K8192", 1, 1, 256, 8192, 0, 0, 0.0f},
+        // on RDNA2, pf_gemm_big's split k (48 / 51 tiles: 6 and 8 slices, a partial last step and a short last slice),
+        // elsewhere the tile shapes; and a long product of 4 columns in the dot shape (STRATA_VK_GEMM_THIN_N)
+        {"bf16 big split T2049 N330 K2056 b1 ldy 340", 0, 2049, 330, 2056, 340, 0, 1.0f},
+        {"f16 big split T2000 N260 K1544", 1, 2000, 260, 1544, 0, 0, 0.0f},
+        {"bf16 thin T5200 N4 K1024", 0, 5200, 4, 1024, 0, 0, 0.0f},
     };
     {
         const char* e = std::getenv("STRATA_VK_GEMM_CM");
@@ -309,7 +314,10 @@ int main() {
                                 {"N2560 K10240", 2560, 10240}, {"q4 qkv N8192 K2048", 8192, 2048},
                                 {"q4 z N4096 K2048", 4096, 2048}, {"q4 out N2048 K4096", 2048, 4096},
                                 {"q4 hc N8192 K256", 8192, 256}, {"q4 hc down N256 K8192", 256, 8192},
-                                {"q4 router N256 K2048", 256, 2048}, {"q4 ab N32 K2048", 32, 2048}};
+                                {"q4 router N256 K2048", 256, 2048}, {"q4 ab N32 K2048", 32, 2048},
+                                {"hc down N320 K10240", 320, 10240}, {"hc mix N4 K10240", 4, 10240},
+                                {"N1 K2560", 1, 2560}, {"N48 K2560", 48, 2560}, {"N128 K2560", 128, 2560},
+                                {"N512 K2560", 512, 2560}};
         const char* bt = std::getenv("VK_GEMM_BENCH_T");   // another prompt length (the short prompts' skinny products)
         const int64_t T = bt != nullptr ? std::atoll(bt) : 3999;
         for (const Shape& sh : shapes) {
@@ -323,9 +331,14 @@ int main() {
                 Gemm gemm;
                 std::string err;
                 gemm.init_external(stream, nullptr, 0, nullptr, 0, err);
+                static const bool bf = std::getenv("VK_GEMM_BENCH_BF16") != nullptr;   // the BF16 entry (mode 0)
                 auto run = [&] {
-                    gemm.f16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dw), static_cast<float*>(dy),
-                             T, sh.N, sh.K, 0, 0.0f);
+                    if (bf)
+                        gemm.bf16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dw), static_cast<float*>(dy),
+                                  T, sh.N, sh.K, 0, 0.0f);
+                    else
+                        gemm.f16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dw), static_cast<float*>(dy),
+                                 T, sh.N, sh.K, 0, 0.0f);
                 };
                 run();
                 stream_synchronize(stream);
