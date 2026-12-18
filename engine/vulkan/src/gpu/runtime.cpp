@@ -226,6 +226,7 @@
 #include "hostmap_probe_spv.h"
 #include "cm_probe_spv.h"
 #include "qsa_prompt_attn_spv.h"
+#include "qsa_prompt_attn_f16_spv.h"
 #include "qsa_prompt_attn_cm_spv.h"
 #include "iq_mmq_cm_spv.h"
 #include "iq_mmq_h11_spv.h"
@@ -851,6 +852,7 @@ constexpr ShaderEntry kShaders[] = {
     {"cm_probe", "cm_probe", cm_probe_spv, sizeof(cm_probe_spv), false, 32, 32, kNeedCmS8 | kNeedCmF16},
     // the prompt's attention in one pass (no cooperative matrices: every device), its softmax reductions over 32 lanes
     {"qsa_prompt_attn", "qsa_prompt_attn", qsa_prompt_attn_spv, sizeof(qsa_prompt_attn_spv), false, 32, 256},
+    {"qsa_prompt_attn_f16", "qsa_prompt_attn_f16", qsa_prompt_attn_f16_spv, sizeof(qsa_prompt_attn_f16_spv), false, 32, 256},
     {"qsa_prompt_attn_cm", "qsa_prompt_attn_cm", qsa_prompt_attn_cm_spv, sizeof(qsa_prompt_attn_cm_spv), false, 32, 256, kNeedCmF16},
     {"iq_mmq_cm", "iq_mmq_cm", iq_mmq_cm_spv, sizeof(iq_mmq_cm_spv), false, 32, 256, kNeedCmS8},
     {"iq_mmq_h11", "iq_mmq_h11", iq_mmq_h11_spv, sizeof(iq_mmq_h11_spv), false, 32, 256, kNeedCmF16},

@@ -209,6 +209,7 @@ static const Expected kExpected[] = {
     {"iq_down_gs_dot4", "iq_down_gs", true, 32, 256},
     {"cm_probe", "cm_probe", false, 32, 32},
     {"qsa_prompt_attn", "qsa_prompt_attn", false, 32, 256},
+    {"qsa_prompt_attn_f16", "qsa_prompt_attn_f16", false, 32, 256},
     {"qsa_prompt_attn_cm", "qsa_prompt_attn_cm", false, 32, 256},
     {"iq_mmq_cm", "iq_mmq_cm", false, 32, 256},
     {"iq_mmq_h11", "iq_mmq_h11", false, 32, 256},

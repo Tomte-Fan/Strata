@@ -9,13 +9,16 @@
 // Steps of 32 and a wave of 32 (the runtime pins it) were 2-7% faster than steps of 16 and wave64 each on the 6900 XT.
 // Each output is summed over k ASCENDING in FP32 fma, one term at a time: the same order, and so the same bits, as
 // pf_gemm.comp's TILE shape.  The push block, its flags (bit 0: 8-element vector loads) and the loads are pf_gemm's; the
-// DOT shape (bit 1) is not here (the host keeps it on pf_gemm).
+// DOT shape (bit 1) is not here (the host keeps it on pf_gemm).  Split k (flags bits 8-15 = S > 1, prefill_gemm.cpp's
+// big_split): workgroup z walks its own slice of the k steps and writes its partial at y + z * T * ldy floats; pf_gemm_red
+// adds them in slice order (each slice keeps the ascending order within it; the slices' sums are not pf_gemm's bits).
 //
 // PGB_D2 (pf_gemm_big_d2, FP16 operands on a device with VK_VALVE_shader_mixed_float_dot_product): shared memory holds
 // the FP16 values as they are, k pairs in one word, and each output takes two terms an instruction (FP16 products summed
 // in FP32 with the running sum, k pairs ascending): not pf_gemm's bits, within the same 1e-5 of sum|term| bound
 // (tests/vk_gemm_test.cpp, worst 1.3e-7 on the 6900 XT).  1.4-1.6x the FP32 form's rate there (vk-gemm, T 3,999, ms:
-// N 10,240 K 2,560 11.2 -> 7.1; N 8,192 K 2,048 7.8 -> 5.4; N 2,048 K 4,096 4.8 -> 3.5).
+// N 10,240 K 2,560 11.2 -> 7.1; N 8,192 K 2,048 7.8 -> 5.4; N 2,048 K 4,096 4.8 -> 3.5).  BF16 operands (mode 0) are
+// turned to FP16 as they go to shared memory: exact for FP16's normal range (6.1e-5 .. 65504), as on the matrix cores.
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_buffer_reference : require
@@ -85,7 +88,7 @@ void decode8(uvec4 r, out float v[8]) {
 void store_out(uint t, uint n, float v) {
     if (t >= uint(pc.T) || n >= uint(pc.N)) return;
     const uint ldy = uint(pc.ldy > 0 ? pc.ldy : pc.N);
-    F32 y = F32(pc.y);
+    F32 y = F32(pc.y + uint64_t(gl_WorkGroupID.z) * uint64_t(pc.T) * uint64_t(ldy) * 4ul);   // split k: slice z's partial (0: Y)
     const uint at = t * ldy + n;
     y.f[at] = pc.beta == 0.0f ? v : y.f[at] + v;
 }
@@ -100,22 +103,31 @@ void main() {
     const uint lrow = tid >> 1u, lk = (tid & 1u) * 8u * NCH;
     const uint ty = tid >> 4u, tx = tid & 15u;
 
+    // split k (flags bits 8-15 = S > 1, grid z = the slice): slice z walks its own steps of k and writes a partial that
+    // pf_gemm_red adds in slice order; S = 1 walks all of k, as before
+    const uint nst = (K + BK - 1u) / BK, S = max((uint(pc.flags) >> 8u) & 255u, 1u), sps = (nst + S - 1u) / S;
+    const uint sb = min(gl_WorkGroupID.z * sps, nst), kb = sb * BK, ke = min(K, min(nst, sb + sps) * BK);
     uvec4 rx[NCH], rw[NCH];
     for (uint q = 0u; q < NCH; ++q) {
-        rx[q] = load8(pc.x, t0 + lrow, T, lk + 8u * q, ldx);
-        rw[q] = load8(pc.w, n0 + lrow, N, lk + 8u * q, K);
+        rx[q] = load8(pc.x, t0 + lrow, T, kb + lk + 8u * q, ldx);
+        rw[q] = load8(pc.w, n0 + lrow, N, kb + lk + 8u * q, K);
     }
     vec4 acc[8][2];
     for (uint i = 0u; i < 8u; ++i) { acc[i][0] = vec4(0.0); acc[i][1] = vec4(0.0); }
 #ifdef PGB_D2
-    for (uint k0 = 0u; k0 < K; k0 += BK) {
+    for (uint k0 = kb; k0 < ke; k0 += BK) {
         for (uint q = 0u; q < NCH; ++q)
             for (uint w = 0u; w < 4u; ++w) {
-                xs[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = rx[q][w];
-                ws[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = rw[q][w];
+                uint xv = rx[q][w], wv = rw[q][w];
+                if (pc.mode == 0) {   // BF16 operands to FP16 (exact for FP16's normal range)
+                    xv = packHalf2x16(vec2(uintBitsToFloat(xv << 16u), uintBitsToFloat(xv & 0xFFFF0000u)));
+                    wv = packHalf2x16(vec2(uintBitsToFloat(wv << 16u), uintBitsToFloat(wv & 0xFFFF0000u)));
+                }
+                xs[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = xv;
+                ws[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = wv;
             }
         barrier();
-        if (k0 + BK < K) {
+        if (k0 + BK < ke) {
             for (uint q = 0u; q < NCH; ++q) {
                 rx[q] = load8(pc.x, t0 + lrow, T, k0 + BK + lk + 8u * q, ldx);
                 rw[q] = load8(pc.w, n0 + lrow, N, k0 + BK + lk + 8u * q, K);
@@ -139,7 +151,7 @@ void main() {
         barrier();
     }
 #else
-    for (uint k0 = 0u; k0 < K; k0 += BK) {
+    for (uint k0 = kb; k0 < ke; k0 += BK) {
         float v[8];
         for (uint q = 0u; q < NCH; ++q) {
             decode8(rx[q], v);
@@ -148,7 +160,7 @@ void main() {
             for (uint i = 0u; i < 8u; ++i) ws[lk + 8u * q + i][lrow >> 2u][lrow & 3u] = v[i];
         }
         barrier();
-        if (k0 + BK < K) {
+        if (k0 + BK < ke) {
             for (uint q = 0u; q < NCH; ++q) {
                 rx[q] = load8(pc.x, t0 + lrow, T, k0 + BK + lk + 8u * q, ldx);
                 rw[q] = load8(pc.w, n0 + lrow, N, k0 + BK + lk + 8u * q, K);
