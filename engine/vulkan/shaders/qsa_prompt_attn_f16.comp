@@ -1,0 +1,178 @@
+// qsa_prompt_attn_f16.comp - qsa_prompt_attn.comp for fp16 pools (the engine's default --kv), with the scores' loads
+// shared out: each K row is read once a chunk.
+//
+// qsa_prompt_attn.comp's four groups of 64 threads each score the chunk's 64 cells for 3 of the 12 heads over all 256
+// dimensions, so every K row of the chunk is read four times.  Here thread t takes cell t % 64 and dimension group
+// t / 64 (64 values) for all 12 heads; the four partial sums meet in shared memory and are added in group order.  The
+// probabilities are kept cell-major for the values' vector loads.  The online softmax and the values are
+// qsa_prompt_attn.comp's.  Not its bits (the scores are summed in another order): vk-qsa bounds both against the
+// decode pair.  Int8 pools keep qsa_prompt_attn.comp: there the split measured slower (its shared memory, ~25 KB a
+// workgroup against ~15 KB, costs more than the K loads it saves on rows of 256 bytes).
+//
+//   grid (n_q, n_head_kv), 256 invocations; the push block is qsa_prompt_attn.comp's (kv_mode must be 0).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HD 256
+#define CHUNK 64
+#ifndef GEO_HPK                 // query heads a KV head in the compiled geometry (shaders/CMakeLists.txt): 12 on Flash-Next
+#define GEO_HPK 12
+#endif
+#define G GEO_HPK
+#define HPT (G / 4)             // heads a thread scores: 256 threads = 4 groups of CHUNK cells
+#if G % 4 != 0
+#error "qsa_prompt_attn.comp: the query heads a KV head must be a multiple of 4"
+#endif
+
+layout(push_constant) uniform Pc {
+    int n_head_kv;
+    int page_size;
+    int cap;
+    int kv_mode;     // 0: fp16 (the only form this kernel reads)
+    int n_head;
+    float scale;     // 1 / sqrt(HD)
+    int pad0, pad1;
+    uint64_t q;      // [n_q, n_head, HD]
+    uint64_t kp;     // k_pool (fp16) or k_q (int8)
+    uint64_t vp;     // v_pool or v_q
+    uint64_t ks;     // int8: k_scale [row][HD / 64]
+    uint64_t vs;     // int8: v_scale
+    uint64_t table;  // page table
+    uint64_t ids;    // [n_q, cap]
+    uint64_t step;   // [n_q, 4]: word 3 = the query's width
+    uint64_t attn;   // [n_q, n_head, HD]
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U128V { uvec4 v[]; };
+
+float f16at(uint64_t a, uint idx) {
+    const uint w = U32(a).u[idx >> 1u];
+    return unpackHalf2x16((idx & 1u) != 0u ? (w >> 16u) : (w & 0xFFFFu)).x;
+}
+
+shared vec4 sq4[G * HD / 4];    // the KV head's 12 query rows
+shared float sp4[4 * G * CHUNK];   // the scores' four partial sums, [dimension group][h][cell]
+#define sp sp4                  // a chunk's scores, then its weights, [h][cell]: the first group's part of sp4
+shared int srow[CHUNK];
+shared float svs[CHUNK * 4];    // int8: the chunk's V scales, [cell][dimension group]         // the pool row of each cell of the chunk, -1 when not resident
+shared float sm[G], sl[G], sa[G];   // per head: running max, running sum, this chunk's rescale of the old sums
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID, warp = gl_SubgroupID, nwarp = gl_NumSubgroups;
+    const uint qi = gl_WorkGroupID.x, kvh = gl_WorkGroupID.y;
+    const uint64_t q_at = pc.q + uint64_t(qi) * uint64_t(pc.n_head) * uint64_t(HD) * 4u;
+    const uint64_t ids_at = pc.ids + uint64_t(qi) * uint64_t(pc.cap) * 4u;
+    const int width = min(I32(pc.step + uint64_t(qi) * 16u).i[3], pc.cap);
+
+    for (uint i = tid; i < uint(G * HD / 4); i += 256u) {
+        const uint o = kvh * uint(G * HD) + 4u * i;
+        sq4[i] = vec4(F32(q_at).f[o], F32(q_at).f[o + 1u], F32(q_at).f[o + 2u], F32(q_at).f[o + 3u]);
+    }
+    if (tid < uint(G)) {
+        sm[tid] = -3.402823466e38f;
+        sl[tid] = 0.0f;
+    }
+    float acc[G];
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+
+    for (int c0 = 0; c0 < width; c0 += CHUNK) {
+        const int n_here = min(CHUNK, width - c0);
+        if (tid < uint(CHUNK)) {
+            int r = -1;
+            if (int(tid) < n_here) {
+                const int cell = I32(ids_at).i[uint(c0) + tid];
+                if (cell >= 0) {
+                    const int page = I32(pc.table).i[uint(cell / pc.page_size)];
+                    if (page >= 0) r = (page * pc.n_head_kv + int(kvh)) * pc.page_size + cell % pc.page_size;
+                }
+            }
+            srow[tid] = r;
+        }
+        barrier();
+
+        {   // scores: thread t takes cell t % 64 and dimension group t / 64 (64 values) for every
+            // head: each K row is read once a chunk.  The four partial sums meet in sp4 and are added in group order.
+            const uint c = tid % uint(CHUNK), g = tid / uint(CHUNK);
+            float sv[G];
+            for (int j = 0; j < G; ++j) sv[j] = 0.0f;
+            const int row = srow[c];
+            if (row >= 0) {
+                const uint r = uint(row);
+                for (uint l = 0u; l < 8u; ++l) {
+                    const uint b = g * 64u + l * 8u;
+                    const uvec4 w = U128V(pc.kp).v[(r * uint(HD) + b) >> 3u];
+                    const vec4 ka = vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y)), kb = vec4(unpackHalf2x16(w.z), unpackHalf2x16(w.w));
+                    for (int j = 0; j < G; ++j) {
+                        const uint q4 = (uint(j) * HD + b) >> 2u;
+                        sv[j] += dot(ka, sq4[q4]) + dot(kb, sq4[q4 + 1u]);
+                    }
+                }
+            }
+            for (int j = 0; j < G; ++j) sp4[(g * uint(G) + uint(j)) * CHUNK + c] = sv[j];
+        }
+        barrier();
+        for (uint i = tid; i < uint(G * CHUNK); i += 256u) {   // i = h * CHUNK + c
+            const uint c = i % uint(CHUNK);
+            const float s = ((sp4[i] + sp4[uint(G * CHUNK) + i]) + sp4[2u * uint(G * CHUNK) + i]) + sp4[3u * uint(G * CHUNK) + i];
+            sp4[i] = srow[c] >= 0 ? s * pc.scale : -3.402823466e38f;   // (i is read and written by this thread alone)
+        }
+        barrier();
+
+        // the online softmax: subgroup w takes heads w, w + nwarp, ...; lanes walk the chunk's cells
+        for (uint h = warp; h < uint(G); h += nwarp) {
+            float mc = -3.402823466e38f;
+            for (uint c = lane; c < uint(CHUNK); c += gl_SubgroupSize) mc = max(mc, sp[h * CHUNK + c]);
+            mc = subgroupMax(mc);
+            const float mo = sm[h], mn = max(mo, mc);
+            float ls = 0.0f;
+            for (uint c = lane; c < uint(CHUNK); c += gl_SubgroupSize) {
+                const float s = sp[h * CHUNK + c];
+                const float p = (int(c) < n_here && srow[c] >= 0) ? exp(s - mn) : 0.0f;
+                sp4[uint(G * CHUNK) + c * uint(G) + h] = p;   // cell-major, for the values' vector loads
+                ls += p;
+            }
+            ls = subgroupAdd(ls);
+            if (lane == 0u) {
+                const float a = mo == -3.402823466e38f ? 0.0f : exp(mo - mn);
+                sa[h] = a;
+                sl[h] = sl[h] * a + ls;
+                sm[h] = mn;
+            }
+        }
+        barrier();
+
+        {   // values: thread t owns dimension t of the 12 heads
+            for (int h = 0; h < G; ++h) acc[h] *= sa[h];
+            for (int c = 0; c < n_here; ++c) {
+                const int row = srow[c];
+                if (row < 0) continue;
+                const uint r = uint(row);
+                const float v = f16at(pc.vp, r * uint(HD) + tid);
+                const uint pb = uint(G * CHUNK) + uint(c) * uint(G);
+                for (int h4 = 0; h4 < G; h4 += 4) {
+                    const vec4 p4 = vec4(sp4[pb + uint(h4)], sp4[pb + uint(h4) + 1u], sp4[pb + uint(h4) + 2u], sp4[pb + uint(h4) + 3u]);
+                    acc[h4] = fma(p4.x, v, acc[h4]);
+                    acc[h4 + 1] = fma(p4.y, v, acc[h4 + 1]);
+                    acc[h4 + 2] = fma(p4.z, v, acc[h4 + 2]);
+                    acc[h4 + 3] = fma(p4.w, v, acc[h4 + 3]);
+                }
+            }
+        }
+        barrier();   // sp and srow are rewritten by the next chunk
+    }
+
+    const uint64_t o_at = uint64_t(qi) * uint64_t(pc.n_head) * uint64_t(HD) + uint64_t(kvh) * uint64_t(G * HD);
+    for (int h = 0; h < G; ++h) {
+        const float l = sl[h];
+        F32(pc.attn).f[uint(o_at) + uint(h) * uint(HD) + tid] = l > 0.0f ? acc[h] / l : 0.0f;
+    }
+}
