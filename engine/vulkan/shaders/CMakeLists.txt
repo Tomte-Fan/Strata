@@ -165,6 +165,8 @@ set(STRATA_SHADER_SOURCES
   cm_probe.comp
   # the prompt's QSA attention in one pass per (query, KV head): an online softmax over the query's own cells
   qsa_prompt_attn.comp
+  # the same for fp16 pools, each K row read once a chunk (the scores split by dimension group)
+  qsa_prompt_attn_f16.comp
   # the same on the FLOAT16 matrix cores (HIP's prompt_attn_wmma design, FLOAT32-level by split parts)
   qsa_prompt_attn_cm.comp
   # the same with its operands in registers (int8 pools, 8 or fewer heads a KV head); _r16: RDNA3's B operand order

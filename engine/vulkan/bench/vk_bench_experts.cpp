@@ -67,7 +67,8 @@ int main(int argc, char** argv) {
     std::printf("gate/up %d, down %d, %.2f MB a blob\n", gu_t, d_t, L.bytes / 1e6);
     struct Case { int ng, per; } cases[] = {{1, 1}, {4, 1}, {10, 1}, {16, 1}, {10, 2}, {24, 1},
                                      {16, 8}, {16, 16}, {16, 32}, {16, 64}, {8, 128}, {80, 16}, {80, 32}, {80, 64},   // prompt groups
-                                     {80, 1}, {80, 2}, {80, 4}, {80, 8}};      // a short prompt's layer (Qwen4, 64-256 tokens)
+                                     {80, 1}, {80, 2}, {80, 4}, {80, 8},
+                                     {16, 128}, {16, 256}};   // an 8K-token prompt chunk's groups (Flash-Next: ~256 tokens an expert)      // a short prompt's layer (Qwen4, 64-256 tokens)
     for (int ci = 0; ci < int(sizeof cases / sizeof cases[0]); ++ci) {
         if (only >= 0 && ci != only) continue;
         const Case& c = cases[ci];
