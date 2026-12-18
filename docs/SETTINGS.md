@@ -181,7 +181,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_HY4_TAIL_SKIP` | number | NVIDIA and AMD | - |
 | `STRATA_HY4_VRAM_GB` | number | NVIDIA and AMD | - |
 | `STRATA_I8_DBG` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
-| `STRATA_I8_DEFER` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_I8_DEFER` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [AMD_VULKAN.md](AMD_VULKAN.md) |
 | `STRATA_I8_GRF` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
 | `STRATA_I8_MT` | number | Intel Arc | [INTEL_INT8_EXPERTS.md](INTEL_INT8_EXPERTS.md) |
 | `STRATA_I8_PASCAL_GRID` | on / off | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
