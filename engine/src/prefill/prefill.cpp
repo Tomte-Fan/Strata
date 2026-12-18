@@ -481,6 +481,9 @@ inline bool stager_sleep() {
     return v;
 }
 constexpr int RING_MAX = 1024;          // the arrays; the ring itself is ring_slots(), at most ring_cap()
+#if defined(STRATA_GPU_VULKAN)
+constexpr int kUsedNone = RING_MAX;      // used_of's value for a slot the compute stream never read (Impl::used)
+#endif
 // The chunk size from which every expert streams: 1024 since 0.1.30 (was 2048).  Measured on the 5070, Q2_0 / IQ2_XS,
 // fixed cache: 1,500-token prompts 621 -> 785 / 612 -> 735 tok/s, 2,000 727 -> 934 / 712 -> 892, 4,000 (its last
 // chunk) 779 -> 912 / 766 -> 844, the same output.  Below ~1,000 tokens the output changed on Q2_0 (a smaller chunk
@@ -2027,7 +2030,13 @@ struct Prefill::Impl {
     std::unique_ptr<Stager> stager;         // the unpinned experts' host copies (step 4)
     std::unique_ptr<PrefillWarmer> warmer;   // STRATA_PREFILL_WARM=1: the per-layer walk's page warming
     std::vector<std::vector<int64_t>> warm_prev;   // per layer: the file-tier experts of the previous chunk
+#if defined(STRATA_GPU_VULKAN)
+    // used[kUsedNone]: recorded once at setup and never again, so a wait on it is met at once (no submit): the release of
+    // a slot whose expert no token picked (prefill walk's release_to), which the compute stream never read
+    cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX + 1] = {};
+#else
     cudaEvent_t copied[RING_MAX] = {}, used[RING_MAX] = {};
+#endif
     bool stage_live[RING_MAX] = {};
     // the event that releases each ring slot: its own `used`, or - when an MMQ group is gathered in one launch - the
     // `used` of the last slot gathered with it, recorded once for all of them (a later record only waits longer)
@@ -2241,6 +2250,9 @@ void Prefill::release() {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
     }
+#if defined(STRATA_GPU_VULKAN)
+    if (impl_->used[kUsedNone]) cudaEventDestroy(impl_->used[kUsedNone]);
+#endif
     for (int b = 0; b < 2; ++b) {
         if (impl_->hand[b]) cudaFreeHost(impl_->hand[b]);
 #ifdef STRATA_WITH_LOOP
@@ -3067,6 +3079,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
+#if defined(STRATA_GPU_VULKAN)
+    if (m.used[kUsedNone] == nullptr) {
+        if (cudaEventCreateWithFlags(&m.used[kUsedNone], cudaEventDisableTiming) != cudaSuccess) ok = false;
+        else cudaEventRecord(m.used[kUsedNone], m.cs);
+    }
+#endif
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
         const int hw = (int) std::thread::hardware_concurrency();
@@ -5788,8 +5806,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // only once the layer's routing is known - a cold entry no token routes to is dropped.  The consumer runs the
         // layer as two passes, each expert's rows once, as before (the same bits): the resident and hot experts, then the
         // cold tail.  A layer's entries stay together, so what is given back is still a prefix of the walk.  Without a
-        // history (the first chunk), with staged (unpinned) entries, with an event per copy or without the native fused
-        // kernels on every layer, the walk keeps its order.  rs_rec[s]: the layer whose offsets event s follows in this
+        // history (the first chunk), with an event per copy or without the native fused kernels on every layer, the walk
+        // keeps its order.  A layer with a staged (unpinned) entry keeps its order too, the others are split: a staged
+        // entry is never dropped and its job is issued in walk order, so no staged entry may sit in a cold tail.  It was
+        // the whole walk: with 0.84 GiB of the 46.84 GiB arena past the GTT budget (an RX 9070 XT whose desktop held
+        // 1.2 GB of GTT, so the last layer's experts were staged) no layer was split, and the server's agent turns of
+        // ~1,650 new tokens took 1.70-1.72 s, not 1.08-1.15.  rs_rec[s]: the layer whose offsets event s follows in this
         // chunk (-1: none yet).
         std::atomic<int64_t> rs_rec[Impl::kRsRing];
         for (auto& r : rs_rec) r.store(-1, std::memory_order_relaxed);
@@ -5827,8 +5849,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 const char* v = std::getenv("STRATA_VK_RS_COLD");
                 return v != nullptr ? (float) std::atof(v) : 3.0f;
             }();
-            bool all_dma = true;
-            for (const StreamEntry& en : seq) all_dma = all_dma && en.job < 0;
+            // per layer: every entry copied by DMA (a layer with a staged entry is not split)
+            std::vector<uint8_t> rs_dma_layer((size_t) g.n_layers, 1);
+            bool any_dma = false;
+            for (int64_t l2 = LB; l2 < LE; ++l2) {
+                for (size_t k2 = seq_start[(size_t) l2]; k2 < seq_start[(size_t) l2 + 1]; ++k2)
+                    if (seq[k2].job >= 0) { rs_dma_layer[(size_t) l2] = 0; break; }
+                any_dma = any_dma || rs_dma_layer[(size_t) l2];
+            }
             // every layer on the native fused kernels (the consumer's two passes are written for them only)
             bool all_fused = mmq_plan().any && lay0.native && !kva_approx;
             for (int64_t l2 = LB; all_fused && l2 < LE; ++l2) {
@@ -5836,7 +5864,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 all_fused = (mmq_plan().layer[(size_t) l2] || mmq_plan().fo[(size_t) l2]) && !f2.had_gu && !f2.had_d &&
                             fused::native_supported(f2.gu_type, f2.d_type);
             }
-            if (issuer_on && copy_event_every > 1 && all_dma && !ps_on && all_fused && !m.rs_freq.empty() &&
+            if (issuer_on && copy_event_every > 1 && any_dma && !ps_on && all_fused && !m.rs_freq.empty() &&
                 rs_cold_tok > 0.0f && LE > LB) {
                 std::vector<StreamEntry> nseq;
                 nseq.reserve(seq.size());
@@ -5846,9 +5874,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 for (int64_t l2 = LB; l2 < LE; ++l2) {   // per layer: the hot entries, then the cold ones (id order in each)
                     const float* f = m.rs_freq.data() + (size_t) l2 * (size_t) ne;
                     cold.clear();
+                    const bool split_l = rs_dma_layer[(size_t) l2] != 0;
                     for (size_t k2 = seq_start[(size_t) l2]; k2 < seq_start[(size_t) l2 + 1]; ++k2) {
                         const float fe = f[seq[k2].e];
-                        if (fe >= 0.0f && fe * (float) T < rs_cold_tok) cold.push_back(k2);
+                        if (split_l && fe >= 0.0f && fe * (float) T < rs_cold_tok) cold.push_back(k2);
                         else nseq.push_back(seq[k2]);
                     }
                     rs_c0[(size_t) l2] = nseq.size();
@@ -9709,7 +9738,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // walk's `gg_nslots == 0 -> give_back(consumed)` then hands back everything up to here), so no slot of the open group
                             // can be refilled before it is read.  The stager is held back by those entries meanwhile: when the entries not yet
                             // handed back plus a full group would come near the ring, the early launch is kept.
+#if defined(STRATA_GPU_VULKAN)
+                            // The Vulkan build, Qwen3.8-Flash-Next (not the q4_lite build: not measured there): on unless STRATA_I8_DEFER is set
+                            // (=1 on, anything else off).  Each early launch is a release event the copy queue then waits for, and on Vulkan a wait
+                            // on another queue's event splits both queues' submissions: a prompt that leaves many streamed experts unrouted cut its
+                            // groups into fragments and the submissions doubled.  RX 6900 XT, IQ3_S, the server's settings with DFlash2, prompt ms
+                            // as-is / on (two runs each, the same first logits): strata_bench's 4K prompt of words 5,089-5,476 / 4,245-4,250 (HIP
+                            // 0.1.83 4,222-4,276), 4,000 tokens of text 4,586-4,590 / 4,233-4,237, 8,000 8,588-8,604 / 8,293-8,295, 16,000
+                            // 17,505-17,862 / 16,880-16,942, the 16K prompt of words 18,362 / 17,057; 600-2,500 tokens (the staged walk) the same.
+                            // strata_bench on the server (two runs): 4K 767-770 -> 874-878 tok/s, 16K 844-845 -> 905-908.  RX 7000 / 9000 run these layers on the
+                            // fused kernels, not the int8 groups.
+                            static const bool i8_defer = [] {
+                                const char* v = std::getenv("STRATA_I8_DEFER");
+                                if (v != nullptr && v[0] != '\0') return v[0] == '1';
+                                return std::string_view(strata::core::kGeometryName) != "q4_lite";
+                            }();
+#else
                             static const bool i8_defer = [] { const char* v = std::getenv("STRATA_I8_DEFER"); return v != nullptr && v[0] == '1'; }();
+#endif
+#if defined(STRATA_GPU_VULKAN)
+                            // An entry no token picked is never read by the compute stream, so its slot's refill waits for nothing
+                            // there: used_of points it at used[kUsedNone] (recorded once at setup, a wait met at once) instead of an
+                            // event recorded here.  An event record is a queue submit on this engine (~45-150 us of the issuing
+                            // thread): a 4K prompt of words left 11,080 entries unrouted on an RX 6900 XT (485 ms of submits), the 16K
+                            // prompt ~11,000 more after runs of them shared one event.  The refill still follows the slot's earlier
+                            // copy on the copy stream, as it did (the event recorded here never waited for that copy either).
+                            auto release_to = [&](int32_t e_stop) {
+                                while (k < kend && seq[k].e < e_stop) {
+                                    const bool defer = i8_defer && i8_l && gg_nslots > 0 &&
+                                                       (k + 1 - given_upto) + (size_t) strata::prefill::i8grp::kGroupMax + 2 < (size_t) m.ring;
+                                    if (gg_nslots > 0 && !defer) flush(0);   // the open group's slots get their event first
+                                    m.used_of[(int) (k % (size_t) m.ring)] = kUsedNone;
+                                    consumed = ++k;
+                                    if (!defer) give_back(consumed);
+                                }
+                            };
+#else
                             auto release_to = [&](int32_t e_stop) {
                                 while (k < kend && seq[k].e < e_stop) {
                                     const bool defer = i8_defer && i8_l && gg_nslots > 0 &&
@@ -9722,6 +9786,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     if (!defer) give_back(consumed);
                                 }
                             };
+#endif
                             for (size_t j = 0; j < order.size(); ++j) {
                                 const int32_t e = order[j];
                                 release_to(e);
