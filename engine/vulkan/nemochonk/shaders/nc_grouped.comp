@@ -1,0 +1,67 @@
+// nc_grouped.comp - grouped small-M product of the routed experts of a prefill chunk (ncsy gemm_grouped): one launch covers every
+// (expert tile, output row); a tile = the weights of one expert matrix and rows [row0, row0 + nrows <= 8) of the expert-sorted activations
+// X[., K]; Y row = ymap ? ymap[row] : row.  One 16-lane cluster per (tile, output row), two passes of 4 rows.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+struct Tile { uint64_t W; int code; int row0; int nrows; int pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Tiles { Tile t[]; };
+layout(push_constant) uniform P {
+    uint64_t tiles, X, Y, ymap, e8p, d255;
+    int ntiles, N, K, pad;
+} p;
+
+void tile_body(int code, uint64_t W, int N, int K, int n, uint64_t xp[4], inout float acc[4], int l, int cnt) {
+    if (code != C_MXFP4) {
+        const int BS = sb_bytes(code);
+        const int nsb = K >> 8;
+        const uint64_t rp = W + uint64_t(n) * uint64_t(nsb * BS);
+        for (int i = 0; i < nsb; ++i) {
+            const uint64_t bp = rp + uint64_t(i * BS);
+            const float D = half_at(bp);
+            const uint64_t pl = bp + 6u;
+            for (int j = 0; j < 16; ++j) {
+                const int t = l + 16 * j;
+                const float eff = D * DIV255(p.d255, u8_at(bp + uint(2 + (j >> 2))));
+                const float w = sb_weight(code, pl, t, eff, p.e8p);
+                [[unroll]] for (int m = 0; m < 4; ++m) acc[m] += w * F32(xp[m]).v[(i << 8) + t];
+            }
+        }
+    } else {
+        const uint64_t wr = W + uint64_t(n) * uint64_t(K >> 1);
+        const uint64_t sr = W + uint64_t(N) * uint64_t(K >> 1) + uint64_t(n) * uint64_t(K >> 5);
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            const int k = k0 + l * 2;
+            const uint byte = u8_at(wr + uint(k >> 1));
+            const float sc = ue8m0(u8_at(sr + uint(k0 >> 5)));
+            const float w0 = mx_lut(byte & 15u) * sc, w1 = mx_lut(byte >> 4) * sc;
+            [[unroll]] for (int m = 0; m < 4; ++m) acc[m] += w0 * F32(xp[m]).v[k] + w1 * F32(xp[m]).v[k + 1];
+        }
+    }
+}
+
+void main() {
+    const int l = NC_LANE;
+    const int N = p.N, K = p.K;
+    const uint row = gl_GlobalInvocationID.x >> 4;
+    if (row >= uint(p.ntiles) * uint(N)) return;
+    const int ti = int(row / uint(N)), n = int(row % uint(N));
+    const Tile tl = Tiles(p.tiles).t[ti];
+    for (int hb = 0; hb < 2; ++hb) {
+        const int r0 = hb * 4;
+        if (r0 >= tl.nrows) break;
+        const int cnt = min(4, tl.nrows - r0);
+        uint64_t xp[4];
+        for (int m = 0; m < 4; ++m) xp[m] = p.X + uint64_t(tl.row0 + r0 + (m < cnt ? m : cnt - 1)) * uint64_t(K) * 4u;
+        float acc[4] = float[4](0, 0, 0, 0);
+        tile_body(tl.code, tl.W, N, K, n, xp, acc, l, cnt);
+        [[unroll]] for (int m = 0; m < 4; ++m) {
+            const float s = NC_RED16(acc[m]);
+            if (l == 0 && m < cnt) {
+                const int r = tl.row0 + r0 + m;
+                const int yr = p.ymap != 0ul ? I32(p.ymap).v[r] : r;
+                F32(p.Y).v[uint(yr) * uint(N) + uint(n)] = s;
+            }
+        }
+    }
+}

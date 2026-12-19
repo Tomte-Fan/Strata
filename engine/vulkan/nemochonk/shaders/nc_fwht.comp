@@ -1,0 +1,47 @@
+// nc_fwht.comp - FWHT-128 of 128-blocks (normalized by 1/sqrt(128)), one 16-lane cluster per block, 8 values a lane:
+//   mode 0 (ncsy fwht128): every block of X [nblocks][128] in place; blocks of rows whose bit in row_mask is clear are skipped
+//          (row = block / blocks_per_row, bit = row & 31; row_mask 0xFFFFFFFF = all)
+//   mode 1 (fwht128_flagged): the blocks of rows whose byte flag[row] is set, in place
+//   mode 2 (fwht128_flagged_src<RELU2 = relu2>): X[row] = [relu2](src[row * src_stride]) and then the FWHT when flag[row] is set
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uint64_t X, src, flag;
+    uint nblocks, row_mask;
+    int blocks_per_row, mode, relu2, src_stride;
+} p;
+
+void main() {
+    const int l = NC_LANE;
+    const uint b = gl_GlobalInvocationID.x >> 4;
+    if (b >= p.nblocks) return;
+    const uint row = b / uint(p.blocks_per_row), blk = b % uint(p.blocks_per_row);
+    bool rot = true;
+    if (p.mode == 0) rot = p.row_mask == 0xFFFFFFFFu || ((p.row_mask >> (row & 31u)) & 1u) != 0u;
+    else rot = u8_at(p.flag + row) != 0u;
+    if (p.mode != 2 && !rot) return;
+    float v[8];
+    const uint64_t dst = p.X + (uint64_t(b) * 128u + uint64_t(l * 8)) * 4u;
+    const uint64_t sp = p.mode == 2 ? p.src + (uint64_t(row) * uint64_t(p.src_stride) + uint64_t(blk) * 128u + uint64_t(l * 8)) * 4u : dst;
+    [[unroll]] for (int e = 0; e < 8; ++e) {
+        v[e] = F32(sp).v[e];
+        if (p.mode == 2 && p.relu2 != 0) v[e] = relu2_clamped(v[e]);
+    }
+    if (rot) {
+        [[unroll]] for (int s = 1; s < 8; s <<= 1) {
+            [[unroll]] for (int e = 0; e < 8; ++e) {
+                if ((e & s) == 0) { const float a = v[e], c = v[e + s]; v[e] = a + c; v[e + s] = a - c; }
+            }
+        }
+        [[unroll]] for (int s = 1; s < 16; s <<= 1) {
+            const bool hi = (l & s) != 0;
+            [[unroll]] for (int e = 0; e < 8; ++e) {
+                const float o = subgroupShuffleXor(v[e], uint(s));
+                v[e] = hi ? (o - v[e]) : (v[e] + o);
+            }
+        }
+        [[unroll]] for (int e = 0; e < 8; ++e) v[e] *= 0.08838834764831845;
+    }
+    [[unroll]] for (int e = 0; e < 8; ++e) F32(dst).v[e] = v[e];
+}

@@ -65,6 +65,9 @@
 #include <vector>
 
 #include "poison_fill_spv.h"
+#if defined(STRATA_VK_NEMOCHONK)
+#include "nc_spv.inc"
+#endif
 #include "gemv_q8_0_spv.h"
 #include "gemv_q8_0_dot4_spv.h"
 #include "gemv_q8_1_spv.h"
@@ -864,6 +867,9 @@ constexpr ShaderEntry kShaders[] = {
     {"pf_gemm_cm256", "pf_gemm_cm256", pf_gemm_cm256_spv, sizeof(pf_gemm_cm256_spv), false, 32, 256, kNeedCmF16},
     // pf_gemm_cm's split-k partials summed in order (one element an invocation, no subgroup operation)
     {"pf_gemm_red", "pf_gemm_red", pf_gemm_red_spv, sizeof(pf_gemm_red_spv), false, 0, 256},
+#if defined(STRATA_VK_NEMOCHONK)
+#include "nc_registry.inc"
+#endif
 };
 constexpr int kShaderCount = static_cast<int>(sizeof(kShaders) / sizeof(kShaders[0]));
 constexpr int kFamilies[] = {0, 1, 3, 5, 6, 7};   // the generic twins; the dot4 variants are reached through them
@@ -1957,6 +1963,25 @@ bool rt_init() {
         feats.pNext = &abr_e;
         denable.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
     }
+#if defined(STRATA_VK_NEMOCHONK)
+    // the NemoChonk engine's shaders (nemochonk/shaders) read bytes, halves and bf16 words through 8- and 16-bit
+    // buffer references and compute in fp16 / int8: those features come on in its own build of this runtime only
+    VkPhysicalDeviceVulkan11Features v11_e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    {
+        VkPhysicalDeviceVulkan11Features v11_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &v11_q;
+        vkGetPhysicalDeviceFeatures2(g_rt.phys, &f2);
+        v11_e.storageBuffer16BitAccess = v11_q.storageBuffer16BitAccess;
+        v11_e.uniformAndStorageBuffer16BitAccess = v11_q.uniformAndStorageBuffer16BitAccess;
+        v11_e.pNext = feats.pNext;
+        feats.pNext = &v11_e;
+        v12.storageBuffer8BitAccess = v12_q.storageBuffer8BitAccess;
+        v12.uniformAndStorageBuffer8BitAccess = v12_q.uniformAndStorageBuffer8BitAccess;
+        v12.shaderInt8 = v12_q.shaderInt8;
+        v12.shaderFloat16 = v12_q.shaderFloat16;
+    }
+#endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &feats;
     dci.queueCreateInfoCount = n_qci;

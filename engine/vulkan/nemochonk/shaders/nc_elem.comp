@@ -1,0 +1,51 @@
+// nc_elem.comp - the elementwise passes of ncsy_kernels.hpp, one module, `mode` picks the pass; grid-stride over n elements:
+//   0 relu2 (a[i] = relu2(16 tanh(a/16)))   1 scale (a[i] *= s)   2 add_out (c[i] = a[i] + b[i])   3 add_inplace (a[i] += b[i])
+//   4 spread3 (b[t][s][d] = a[t][d], s < 3)  5 wide_write (c[t][s][d] = g[s] a[t][s][d] + w[s] b[t][d])   6 replicate_row (b[i] = a[i % K])
+//   7 gather_rows (c[r][k] = a[rows[r]][k], rows = b)   8 scatter_rows (c[pos[r]][k] = a[r][k], pos = b)
+//   9 moe_combine (c[t][d] = sum_j b[t*10+j] * a[(t*10+j)][d], d < 768, fixed j order)   10 to_half (half(b[i]) = a[i])
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t a, b, c;
+    float w0, w1, w2, g0, g1, g2, s;
+    uint n;
+    int K, mode;
+} p;
+
+void main() {
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    const int mode = p.mode;
+    const uint K = uint(p.K);
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) {
+        if (mode == 0) F32(p.a).v[i] = relu2_clamped(F32(p.a).v[i]);
+        else if (mode == 1) F32(p.a).v[i] *= p.s;
+        else if (mode == 2) F32(p.c).v[i] = F32(p.a).v[i] + F32(p.b).v[i];
+        else if (mode == 3) F32(p.a).v[i] += F32(p.b).v[i];
+        else if (mode == 4) {
+            const uint t = i / K, d = i % K;
+            const float v = F32(p.a).v[i];
+            const uint b = t * 3u * K + d;
+            F32(p.b).v[b] = v; F32(p.b).v[b + K] = v; F32(p.b).v[b + 2u * K] = v;
+        } else if (mode == 5) {
+            const uint t = i / K, d = i % K;
+            const float u = F32(p.b).v[i];
+            const uint b = t * 3u * K + d;
+            F32(p.c).v[b] = p.g0 * F32(p.a).v[b] + p.w0 * u;
+            F32(p.c).v[b + K] = p.g1 * F32(p.a).v[b + K] + p.w1 * u;
+            F32(p.c).v[b + 2u * K] = p.g2 * F32(p.a).v[b + 2u * K] + p.w2 * u;
+        } else if (mode == 6) F32(p.b).v[i] = F32(p.a).v[i % K];
+        else if (mode == 7) {
+            const uint r = i / K, k = i % K;
+            F32(p.c).v[i] = F32(p.a).v[uint(I32(p.b).v[r]) * K + k];
+        } else if (mode == 8) {
+            const uint r = i / K, k = i % K;
+            F32(p.c).v[uint(I32(p.b).v[r]) * K + k] = F32(p.a).v[i];
+        } else if (mode == 9) {
+            const uint t = i / 768u, d = i % 768u;
+            float acc = 0.0;
+            for (uint j = 0u; j < 10u; ++j) acc += F32(p.b).v[t * 10u + j] * F32(p.a).v[(t * 10u + j) * 768u + d];
+            F32(p.c).v[i] = acc;
+        } else if (mode == 10) F16(p.b).v[i] = float16_t(F32(p.a).v[i]);
+    }
+}
