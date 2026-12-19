@@ -81,11 +81,14 @@ static int selftest_topk() {
     return bad;
 }
 
-// gemv micro-benchmark on random weight bytes: --bench-gemv <code> <N> <K> <M>
+// gemv micro-benchmark on random weight bytes: --bench-gemv <code> <N> <K> <M>; the weights are copied until they pass 384 MB and the runs
+// rotate through the copies (an RX 6900 XT has a 128 MB Infinity Cache, an RX 7900 XTX 96 MB: one small matrix would stay in it)
 static int bench_gemv(int code, int N, int K, int M) {
     DevQueue q = make_queue();
     const size_t wb = ncvk::mat_bytes(code, N, K);
-    uint8_t* W = dev_alloc<uint8_t>(wb + 4096);
+    const size_t stride = (wb + 4095) & ~static_cast<size_t>(4095);
+    const int copies = static_cast<int>(std::max<size_t>(1, (384u << 20) / stride + 1));
+    uint8_t* W = dev_alloc<uint8_t>(stride * copies + 4096);
     float* X = dev_alloc<float>(static_cast<size_t>(M) * K);
     float* Y = dev_alloc<float>(static_cast<size_t>(M) * N);
     uint8_t* e8 = dev_alloc<uint8_t>(2048);
@@ -95,15 +98,15 @@ static int bench_gemv(int code, int N, int K, int M) {
     // keep fp16 scales finite: first two bytes of every superblock = 0x3C00 (1.0)
     if (code >= 2 && code <= 8) { const int bs = ncvk::sb_bytes(code); for (size_t o = 0; o + bs <= wb; o += bs) { h[o] = 0; h[o + 1] = 0x3C; } }
     std::vector<float> hx(static_cast<size_t>(M) * K, 0.01f);
-    q.memcpy(W, h.data(), wb).wait();
+    for (int c = 0; c < copies; ++c) q.memcpy(W + stride * c, h.data(), wb).wait();
     q.memcpy(X, hx.data(), hx.size() * 4).wait();
     q.memset(e8, 1, 2048).wait();
     ncvk::init(e8);
     for (int i = 0; i < 3; ++i) ncvk::gemv(q, code, W, N, K, X, Y, M);
     q.wait();
-    const int it = 20;
+    const int it = std::getenv("NCVK_BENCH_IT") ? std::atoi(std::getenv("NCVK_BENCH_IT")) : std::max(20, 2 * copies);
     const double t0 = now_s();
-    for (int i = 0; i < it; ++i) ncvk::gemv(q, code, W, N, K, X, Y, M);
+    for (int i = 0; i < it; ++i) ncvk::gemv(q, code, W + stride * (i % copies), N, K, X, Y, M);
     q.wait();
     const double dt = (now_s() - t0) / it;
     std::printf("gemv code %d N %d K %d M %d: %.3f ms  weights %.1f MB -> %.0f GB/s  %.1f GFMA/s (x%d rows)\n", code, N, K, M, dt * 1e3, wb / 1e6, wb / dt / 1e9, 1.0 * N * K * M / dt / 1e9, M);

@@ -202,6 +202,7 @@ public:
     std::vector<uint8_t*> exp_dev;  // per (slot*512+e): device pointer or null
     static constexpr int kScratch = 64;  // two banks of 32 expert slots (prefill rounds) / the first 10 slots (decode)
     uint8_t* scratch[kScratch] = {};
+    int nring = kScratch;                // the decode step's miss ring: slots of the scratch block (>= kScratch; the block holds nring)
     uint8_t* pin[kScratch] = {};         // pinned host staging, one slot per scratch slot
     Tile* tiles_d = nullptr;
     Tile* tiles_h = nullptr;

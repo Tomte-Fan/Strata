@@ -18,6 +18,12 @@ shared uint s_e8p[512];
 shared float s_d255[256];
 
 const int RW = 4;   // rows a subgroup
+#ifndef KSPLIT
+#define KSPLIT 0    // 1: the workgroup's 8 subgroups share 4 rows and take every 8th step of k each (w2: K 4096, N 768: 8x the workgroups)
+#endif
+#if KSPLIT
+shared float s_red[8][RW];
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationID.x;
@@ -27,12 +33,18 @@ void main() {
     const Item m = Items(p.items).it[gl_WorkGroupID.y];
     const uint l = gl_SubgroupInvocationID;
     const uint N = uint(p.N), K = uint(p.K);
+#if KSPLIT
+    const uint n0 = gl_WorkGroupID.x * uint(RW);
+    const uint i_first = gl_SubgroupID, i_step = gl_NumSubgroups;
+#else
     const uint n0 = gl_WorkGroupID.x * 32u + gl_SubgroupID * uint(RW);
+    const uint i_first = 0u, i_step = 1u;
+#endif
     const uint nsb = K >> 8u;
     float acc[RW];
     [[unroll]] for (int r = 0; r < RW; ++r) acc[r] = 0.0;
     if (m.code == C_E8P) {
-        for (uint i = 0u; i < nsb; ++i) {
+        for (uint i = i_first; i < nsb; i += i_step) {
             const uint64_t xa = m.x + uint64_t((i * 256u + 8u * l) * 4u);
             const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
             uint w[RW], dh[RW], sc[RW];
@@ -55,7 +67,7 @@ void main() {
             }
         }
     } else if (m.code == C_S3K) {
-        for (uint i = 0u; i < nsb; ++i) {
+        for (uint i = i_first; i < nsb; i += i_step) {
             const uint64_t xa = m.x + uint64_t((i * 256u + 8u * l) * 4u);
             const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
             uint lo[RW], hi[RW], dh[RW], sc[RW];
@@ -76,7 +88,7 @@ void main() {
         }
     } else if (m.code == C_MXFP4) {
         const uint64_t sbase = m.W + uint64_t(N) * uint64_t(K >> 1u);
-        for (uint i = 0u; i < nsb; ++i) {
+        for (uint i = i_first; i < nsb; i += i_step) {
             const uint64_t xa = m.x + uint64_t((i * 256u + 8u * l) * 4u);
             const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
             uint q[RW], e[RW];
@@ -94,7 +106,7 @@ void main() {
         }
     } else {
         // other codecs: per element (sb_weight), 8 weights a lane and step
-        for (uint i = 0u; i < nsb; ++i) {
+        for (uint i = i_first; i < nsb; i += i_step) {
             [[unroll]] for (int r = 0; r < RW; ++r) {
                 const uint n = n0 + uint(r);
                 float s = 0.0;
@@ -111,8 +123,21 @@ void main() {
             }
         }
     }
+#if KSPLIT
+    [[unroll]] for (int r = 0; r < RW; ++r) {
+        const float s = subgroupAdd(acc[r]);
+        if (l == 0u) s_red[gl_SubgroupID][r] = s;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u && l < uint(RW)) {
+        float t = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) t += s_red[g][l];
+        F32(m.y).v[n0 + l] = t;
+    }
+#else
     [[unroll]] for (int r = 0; r < RW; ++r) {
         const float s = subgroupAdd(acc[r]);
         if (l == 0u) F32(m.y).v[n0 + uint(r)] = s;
     }
+#endif
 }
