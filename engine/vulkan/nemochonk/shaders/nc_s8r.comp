@@ -1,0 +1,78 @@
+// nc_s8r.comp - products of the S8R trunk matrices (S8_K repacked at load: int8 W[N][K], K contiguous, then fp16 group scales [N][K/64]).
+//   mode 0 (ncsy gemv_s8r_m1_launch<R>): one activation row; one 16-lane cluster per R output rows (R = 4, or 1 when N % 4 != 0), every lane
+//          reads 16 weight bytes a row and step with one 128-bit load and its 16 activations once for the R rows.
+//   mode 1 (gemv_s8r_mb_launch<MB>): Mcnt (<= 8) activation rows starting at M0, one cluster per output row.
+//   K % 256 == 0.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uint64_t W, X, Y;
+    int N, K, M0, Mcnt, mode, R;
+} p;
+
+float s8_dot16(uvec4 w, vec4 x0, vec4 x1, vec4 x2, vec4 x3) {
+    vec4 xs[4] = vec4[4](x0, x1, x2, x3);
+    float s = 0.0;
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        const int u = int(w[j]);
+        s += float(bitfieldExtract(u, 0, 8)) * xs[j].x;
+        s += float(bitfieldExtract(u, 8, 8)) * xs[j].y;
+        s += float(bitfieldExtract(u, 16, 8)) * xs[j].z;
+        s += float(bitfieldExtract(u, 24, 8)) * xs[j].w;
+    }
+    return s;
+}
+
+void main() {
+    const int l = NC_LANE;
+    const int K = p.K, N = p.N;
+    const int ns = K >> 8;
+    const uint64_t scb = p.W + uint64_t(N) * uint64_t(K);
+    if (p.mode == 0) {
+        const int R = p.R;
+        const int sgi = int(gl_GlobalInvocationID.x) >> 4;
+        if (sgi >= N / R) return;
+        const int n0 = sgi * R;
+        float acc[4] = float[4](0, 0, 0, 0);
+        const uint64_t wq = p.W + uint64_t(n0) * uint64_t(K);
+        const uint64_t sc = scb + uint64_t(n0) * uint64_t(K >> 6) * 2u;
+        for (int s = 0; s < ns; ++s) {
+            const int k = (s << 8) + l * 16;
+            const uint64_t xa = p.X + uint64_t(k) * 4u;
+            const vec4 x0 = F32x4(xa).v[0], x1 = F32x4(xa).v[1], x2 = F32x4(xa).v[2], x3 = F32x4(xa).v[3];
+            [[unroll]] for (int r = 0; r < 4; ++r) {
+                if (r < R) {
+                    const uvec4 wv = U32x4(wq + uint64_t(r) * uint64_t(K) + uint64_t(k)).v[0];
+                    const float sv = float(F16(sc).v[r * (K >> 6) + (k >> 6)]);
+                    acc[r] += s8_dot16(wv, x0, x1, x2, x3) * sv;
+                }
+            }
+        }
+        [[unroll]] for (int r = 0; r < 4; ++r) {
+            const float s = NC_RED16(acc[r]);
+            if (l == 0 && r < R) F32(p.Y).v[n0 + r] = s;
+        }
+        return;
+    }
+    const int n = int(gl_GlobalInvocationID.x) >> 4;
+    if (n >= N) return;
+    const uint64_t wq = p.W + uint64_t(n) * uint64_t(K);
+    const uint64_t sc = scb + uint64_t(n) * uint64_t(K >> 6) * 2u;
+    float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    for (int s = 0; s < ns; ++s) {
+        const int k = (s << 8) + l * 16;
+        const uvec4 wv = U32x4(wq + uint64_t(k)).v[0];
+        const float sv = float(F16(sc).v[k >> 6]);
+        [[unroll]] for (int m = 0; m < 8; ++m) {
+            if (m < p.Mcnt) {
+                const uint64_t xa = p.X + (uint64_t(p.M0 + m) * uint64_t(K) + uint64_t(k)) * 4u;
+                acc[m] += s8_dot16(wv, F32x4(xa).v[0], F32x4(xa).v[1], F32x4(xa).v[2], F32x4(xa).v[3]) * sv;
+            }
+        }
+    }
+    [[unroll]] for (int m = 0; m < 8; ++m) {
+        const float s = NC_RED16(acc[m]);
+        if (l == 0 && m < p.Mcnt) F32(p.Y).v[uint(p.M0 + m) * uint(N) + uint(n)] = s;
+    }
+}

@@ -1,0 +1,76 @@
+// nc_norm.comp - the row norms of ncsy_kernels.hpp, one work-group of 256 per row (16 clusters of 16, the SYCL sub-group tree):
+//   mode 0 wide_read_rms: out[t] = rmsnorm(a0 st[t][0] + a1 st[t][1] + a2 st[t][2]) * nw   (x = the 3-stream state [T][3][D])
+//   mode 1 rms_rows:      out[t] = x[t] * rsqrt(mean(x^2) + eps) * w   (w optional)
+//   mode 2 layernorm_rows: out[t] = (x[t] - mu) / sqrt(var + eps) * w + b
+//   mode 3 moe_combine_rms1 (decode): zr[d] = sum_j wts[j] eo[j][d] (d < 768) and zn = rmsnorm(zr) * w; one work-group
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t x, w, b, out_, out2;
+    float a0, a1, a2, eps;
+    int D, mode;
+} p;
+shared float red[32];
+
+float group_sum(float v, int slot0) {
+    const int tid = int(gl_LocalInvocationID.x);
+    v = NC_RED16(v);
+    if ((tid & 15) == 0) red[slot0 + (tid >> 4)] = v;
+    barrier();
+    float tot = 0.0;
+    for (int i = 0; i < 16; ++i) tot += red[slot0 + i];
+    return tot;
+}
+
+void main() {
+    const int t = int(gl_WorkGroupID.x);
+    const int tid = int(gl_LocalInvocationID.x);
+    const int D = p.D;
+    if (p.mode == 0) {
+        const uint64_t s0 = p.x + uint64_t(t) * 3u * uint64_t(D) * 4u;
+        float ss = 0.0;
+        for (int d = tid; d < D; d += 256) {
+            const float m = p.a0 * F32(s0).v[d] + p.a1 * F32(s0).v[D + d] + p.a2 * F32(s0).v[2 * D + d];
+            ss += m * m;
+        }
+        const float inv = inversesqrt(group_sum(ss, 0) / float(D) + p.eps);
+        for (int d = tid; d < D; d += 256) {
+            const float m = p.a0 * F32(s0).v[d] + p.a1 * F32(s0).v[D + d] + p.a2 * F32(s0).v[2 * D + d];
+            F32(p.out_).v[uint(t) * uint(D) + uint(d)] = m * inv * (p.w != 0ul ? F32(p.w).v[d] : 1.0);
+        }
+    } else if (p.mode == 1) {
+        const uint64_t xr = p.x + uint64_t(t) * uint64_t(D) * 4u;
+        float ss = 0.0;
+        for (int d = tid; d < D; d += 256) { const float v = F32(xr).v[d]; ss += v * v; }
+        const float inv = inversesqrt(group_sum(ss, 0) / float(D) + p.eps);
+        for (int d = tid; d < D; d += 256) F32(p.out_).v[uint(t) * uint(D) + uint(d)] = F32(xr).v[d] * inv * (p.w != 0ul ? F32(p.w).v[d] : 1.0);
+    } else if (p.mode == 2) {
+        const uint64_t xr = p.x + uint64_t(t) * uint64_t(D) * 4u;
+        float s = 0.0;
+        for (int d = tid; d < D; d += 256) s += F32(xr).v[d];
+        const float mu = group_sum(s, 0) / float(D);
+        float v = 0.0;
+        for (int d = tid; d < D; d += 256) { const float c = F32(xr).v[d] - mu; v += c * c; }
+        const float inv = inversesqrt(group_sum(v, 16) / float(D) + p.eps);
+        for (int d = tid; d < D; d += 256)
+            F32(p.out_).v[uint(t) * uint(D) + uint(d)] = (F32(xr).v[d] - mu) * inv * F32(p.w).v[d] + F32(p.b).v[d];
+    } else {
+        // x = eo [10][768], b = wts [10], out_ = zr, out2 = zn, w = norm weight (optional)
+        float v[3];
+        float ss = 0.0;
+        [[unroll]] for (int k = 0; k < 3; ++k) {
+            const int d = tid + 256 * k;
+            float acc = 0.0;
+            for (int j = 0; j < 10; ++j) acc += F32(p.b).v[j] * F32(p.x).v[j * 768 + d];
+            v[k] = acc;
+            F32(p.out_).v[d] = acc;
+            ss += acc * acc;
+        }
+        const float inv = inversesqrt(group_sum(ss, 0) / 768.0 + p.eps);
+        [[unroll]] for (int k = 0; k < 3; ++k) {
+            const int d = tid + 256 * k;
+            F32(p.out2).v[d] = v[k] * inv * (p.w != 0ul ? F32(p.w).v[d] : 1.0);
+        }
+    }
+}
