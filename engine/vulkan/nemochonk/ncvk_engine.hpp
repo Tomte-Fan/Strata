@@ -317,6 +317,11 @@ public:
     void sync() { q.wait(); }
 
     void run_block(int bi, int T, int pos0);
+    // a decode step's state update (wide_write) waits for the norm that reads the new state and runs inside it (nc_norm mode 4)
+    struct PendWrite { const float* pre = nullptr; const float* upd = nullptr; float* out = nullptr; float w[3] = {}, g[3] = {}; bool on = false; } pw;
+    void state_write(const float* pre, const float* upd, float* out, const float w[3], const float g[3], int T);
+    void state_read_rms(const float* st, const float a[3], const float* nw, float* out, int T);
+    void state_flush();
     void gdp_layer(int lid, int T);
     void dsa_layer(int lid, int T);
     void moe_layer(int lid, int T);

@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "strata/gpu/runtime.hpp"
+#include "strata/gpu/vulkan.hpp"
 
 namespace ncvk {
 
@@ -58,7 +59,10 @@ uint64_t addr(const void* p);
 
 void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M);
 // one row, x rotated by the FWHT-128 inside the product (X is not changed); false: not taken (the caller rotates X and calls gemv)
-bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y);
+// relu2_first: x = relu2(x) before the rotation (X is not changed either)
+bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool relu2_first = false);
+// strata::gpu::vulkan::stream_skip_next_barrier for the engine's streams
+inline void no_barrier_next(Stream q) { strata::gpu::vulkan::stream_skip_next_barrier(q); }
 // the prompt's products on the matrix cores (nc_mm.comp), when the device has float16 cooperative matrices (and NCVK_NO_MM is unset)
 bool mm_ok();
 // dense Y[T][N] = X[T][K] . W[N][K]^T for S8R / BF16 (K % 32 == 0); false: not taken (the caller uses gemv)
@@ -79,6 +83,9 @@ void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* i
 // slab copies by the shader cores (nc_copy.comp): n entries of at most max_bytes each
 void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes);
 void replicate_row(Stream q, const float* x, float* y, int n, int K);
+// wide_write then wide_read_rms of the new state, one dispatch (false: D too large, nothing done)
+bool wide_write_rms(Stream q, const float* pre, const float* upd, float* st_out, const float w[3], const float g[3], float a0, float a1, float a2, const float* nw,
+                    float* out, int T, int D, float eps);
 void wide_read_rms(Stream q, const float* st, float a0, float a1, float a2, const float* nw, float* out, int T, int D, float eps);
 void rms_rows(Stream q, const float* x, const float* w, float* out, int T, int D, float eps);
 void layernorm_rows(Stream q, const float* x, const float* w, const float* b, float* out, int T, int D, float eps);

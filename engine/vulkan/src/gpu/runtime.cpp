@@ -986,6 +986,9 @@ struct StreamImpl {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;           // the open recording; nullptr = nothing recorded yet
     bool wrote = false;                            // a recorded command wrote memory: the next one needs a barrier
+#if defined(STRATA_VK_NEMOCHONK)
+    bool skip_barrier = false;                     // stream_skip_next_barrier: the next command runs beside the one before it
+#endif
     std::vector<VkDescriptorPool> dpools;          // sets for the open segment, owned by the next Submit
     VkQueue q = VK_NULL_HANDLE;                    // its own queue (stream_own_queue); null: the runtime's queue
     uint32_t fam = UINT32_MAX;                     // its queue's family when not the runtime's (the copy family)
@@ -2946,8 +2949,15 @@ VkCommandBuffer cur_cb(StreamImpl* s) {
 // is what a correct-first port costs; nothing is batched away yet.  HOST_WRITE covers the staging memcpy a
 // host-to-device copy reads back.
 VkCommandBuffer begin_write(StreamImpl* s) {
+#if defined(STRATA_VK_NEMOCHONK)
+    const bool skip = s->skip_barrier && s->cb != VK_NULL_HANDLE;   // never across a submit
+    s->skip_barrier = false;
+    VkCommandBuffer cb = cur_cb(s);
+    if (s->wrote && !skip) {
+#else
     VkCommandBuffer cb = cur_cb(s);
     if (s->wrote) {
+#endif
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         // HOST_WRITE is in the source mask because the engine publishes its plan / doorbell / PLE rows into
         // PINNED HOST memory that kernels read through the imported alias, and those stores happen on the CPU
@@ -3813,6 +3823,15 @@ bool stream_write_word(Stream s, uint32_t* host_word, uint32_t value) {
 }
 
 void keep_awake_gate(const std::atomic<bool>* busy) { impl::g_keep_awake_gate.store(busy, std::memory_order_release); }
+
+#if defined(STRATA_VK_NEMOCHONK)
+void stream_skip_next_barrier(Stream s) {
+    if (!impl::g_ready) return;
+    StreamImpl& st = impl::STR(s);
+    std::lock_guard<std::recursive_mutex> lk(st.mu);
+    if (!st.capturing) st.skip_barrier = true;
+}
+#endif
 
 bool stream_own_queue(Stream s) {
     auto& rt = impl::g_rt;
