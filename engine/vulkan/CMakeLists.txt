@@ -28,6 +28,16 @@ enable_testing()
 get_filename_component(STRATA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 include(${STRATA_ROOT}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name> (default flash_next, no flag added)
 
+# Qwen4 .strata (Q4S) experts on the q4_lite build, as the CUDA / HIP / SYCL engines have them (STRATA_HAVE_Q4S): Strata's own
+# Compact / Balanced / Ultra files, read by src/engine/q4s.cpp and shaders/q4s_*.comp with the shared host route (Q4sExpertSource,
+# the Q4S CPU rows, layout v6, MTP.strata).  Every other build (Flash-Next and the other shapes) compiles what it did before.
+# -DSTRATA_Q4S=OFF (strata_geometry.cmake's option) leaves it out of a q4_lite build.
+if(STRATA_Q4S AND NOT STRATA_GEOMETRY_FILE AND STRATA_GEOMETRY STREQUAL "q4_lite")
+  set(STRATA_HAVE_Q4S_BUILD ON)
+  add_compile_definitions(STRATA_HAVE_Q4S=1)
+  message(STATUS "Strata Vulkan: Qwen4 .strata (Q4S) expert route compiled in (STRATA_HAVE_Q4S)")
+endif()
+
 # The version comes from the repo's root CMakeLists (a copy drifts), all of it: 0.1.75.2, not 0.1.75 (Control compares
 # engine versions, and 0.1.75 sorts before the 0.1.75.1 features).
 if(NOT DEFINED STRATA_VERSION)
@@ -168,7 +178,36 @@ endif()
 if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: generate.cpp names the loop adapter's entry points; Vulkan has no loop adapter (Metal's choice)
   list(APPEND STRATA_VULKAN_HOST_SOURCES ${S}/kernels/loop_adapter_stub.cpp)
 endif()
+if(STRATA_HAVE_Q4S_BUILD)   # cmake/backends/cpu.cmake's Q4S block: the .strata reader, the Q4S CPU rows, zstd (the decoder only)
+  list(APPEND STRATA_VULKAN_HOST_SOURCES ${S}/q4lite/q4_moe_cpu.cpp ${S}/q4lite/q4_moe_cpu_rdna23.cpp ${S}/q4lite/q4_file.cpp
+       ${S}/artifact/strata_reader.cpp ${S}/kernels/cpu/q4s_cpu.cpp)
+  if(STRATA_CPU_X86)
+    list(APPEND STRATA_VULKAN_HOST_SOURCES ${S}/q4lite/q4_moe_cpu_rdna23_avx512.cpp ${S}/kernels/cpu/q4s_avx2.cpp)
+  endif()
+endif()
 add_library(strata_vulkan_host STATIC ${STRATA_VULKAN_HOST_SOURCES})
+if(STRATA_HAVE_Q4S_BUILD)
+  # contraction off, as cpu.cmake: every multiply-add of the CPU rows is the one written (q4_moe_cpu.cpp's scalar expert, bit for bit)
+  set_source_files_properties(${S}/q4lite/q4_moe_cpu.cpp ${S}/kernels/cpu/q4s_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  if(STRATA_CPU_X86)
+    set_source_files_properties(${S}/q4lite/q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
+      COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+    set_property(SOURCE ${S}/q4lite/q4_moe_cpu_rdna23.cpp ${S}/q4lite/q4_moe_cpu.cpp APPEND PROPERTY
+      COMPILE_DEFINITIONS Q4LITE_HAVE_RDNA23_AVX512=1)
+    set_source_files_properties(${S}/kernels/cpu/q4s_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  endif()
+  set(_strata_zstd_dir "${STRATA_ROOT}/third_party/zstd-dec")
+  add_library(strata_vk_zstd_dec STATIC
+    ${_strata_zstd_dir}/common/debug.c ${_strata_zstd_dir}/common/entropy_common.c ${_strata_zstd_dir}/common/error_private.c
+    ${_strata_zstd_dir}/common/fse_decompress.c ${_strata_zstd_dir}/common/xxhash.c ${_strata_zstd_dir}/common/zstd_common.c
+    ${_strata_zstd_dir}/decompress/huf_decompress.c ${_strata_zstd_dir}/decompress/zstd_ddict.c
+    ${_strata_zstd_dir}/decompress/zstd_decompress.c ${_strata_zstd_dir}/decompress/zstd_decompress_block.c)
+  target_include_directories(strata_vk_zstd_dec PUBLIC ${_strata_zstd_dir} ${_strata_zstd_dir}/common ${_strata_zstd_dir}/decompress)
+  target_compile_definitions(strata_vk_zstd_dec PRIVATE ZSTD_DISABLE_ASM=1)
+  target_include_directories(strata_vulkan_host PUBLIC ${S}/q4lite)
+  target_link_libraries(strata_vulkan_host PUBLIC strata_vk_zstd_dec)
+endif()
 set_source_files_properties(${S}/core/device.cu ${S}/core/pinned.cu PROPERTIES LANGUAGE CXX)
 
 target_include_directories(strata_vulkan_host BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/vulkan_compat)

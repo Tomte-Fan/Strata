@@ -1,0 +1,104 @@
+// q4s_mm_d2.comp - q4s_mm.comp's prompt tiles for a card without float16 matrices (RDNA2): the same tiles, Q4S decode and push block
+// (q4s_mm_fetch.glsl), the products in FP16 pairs summed in FP32 with VK_VALVE_shader_mixed_float_dot_product (RDNA2's v_dot2c_f32_f16,
+// two products an instruction).  The shape is strata-nemochonk's nc_mm_d2.comp (GROUPED): 256 invocations, 64 entries x 128 outputs, k in
+// steps of 32 staged in shared memory k-pair-major (FP16 (k, k + 1) in one word), each invocation 4 entries x 8 outputs (entries 4 ty + i,
+// outputs 4 tx + j and 64 + 4 tx + j); the next step's loads are in registers while this step computes.
+//   gate/up (Q4S_DN 0): gu[e][n] = W_gu[n] . x[ent_tok[e]]        down (Q4S_DN 1): out[ent_dst[e]][n] = W_dn[n] . act[e]
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_spirv_intrinsics : require
+// OpFDot2MixAcc32VALVE (SPV_VALVE_mixed_float_dot_product): a.x * b.x + a.y * b.y + acc, FP16 in, FP32 sum
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2_mix(f16vec2 a, f16vec2 b, float acc);
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef Q4S_DN
+#define Q4S_DN 0
+#endif
+
+const uint BM = 64u, BN = 128u, BK = 32u;
+const uint ROWS = BM + BN;
+const uint NL = ROWS * 4u / 256u;   // 8-value chunks an invocation loads a step
+
+shared uvec4 xs[BK / 2u][BM / 4u];   // [k pair][entry quad]
+shared uvec4 ws[BK / 2u][BN / 4u];   // [k pair][output quad]
+
+#include "q4s_mm_fetch.glsl"
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint K = uint(pc.K);
+    const uint ty = tid >> 4u, tx = tid & 15u;
+    const Tile tl = Tiles(pc.tiles).t[gl_WorkGroupID.y];
+    const uint hw = V1(tl.blob + 4ul).v;
+    g_code = int(Q4S_DN != 0 ? (hw >> 8u) & 255u : hw & 255u);
+    g_sbb = uint(sb_bytes(g_code));
+    g_w = tl.blob + 256ul + uint64_t(V1(tl.blob + uint64_t(Q4S_DN != 0 ? 8u : 20u)).v);
+    g_row0 = uint(tl.row0);
+    g_nrows = uint(tl.nrows);
+
+    vec4 acc[4][2];
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) { acc[i][0] = vec4(0.0); acc[i][1] = vec4(0.0); }
+
+    const uint ns = (K + BK - 1u) / BK;
+    uvec4 rg[NL];
+    [[unroll]] for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        rg[l] = fetch(idx >> 2u, idx & 3u, 0u);
+    }
+    for (uint s = 0u; s < ns; ++s) {
+        [[unroll]] for (uint l = 0u; l < NL; ++l) {
+            const uint idx = tid + l * 256u;
+            const uint r = idx >> 2u, c = idx & 3u;
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                if (r < BM) xs[c * 4u + w][r >> 2u][r & 3u] = rg[l][w];
+                else ws[c * 4u + w][(r - BM) >> 2u][(r - BM) & 3u] = rg[l][w];
+            }
+        }
+        barrier();
+        if (s + 1u < ns) {
+            [[unroll]] for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                rg[l] = fetch(idx >> 2u, idx & 3u, (s + 1u) * BK);
+            }
+        }
+        [[unroll]] for (uint kp = 0u; kp < BK / 2u; ++kp) {
+            const uvec4 b0 = ws[kp][tx], b1 = ws[kp][16u + tx];
+            f16vec2 hb0[4], hb1[4];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) { hb0[j] = unpackFloat2x16(b0[j]); hb1[j] = unpackFloat2x16(b1[j]); }
+            const uvec4 a0 = xs[kp][ty];
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const f16vec2 h0 = unpackFloat2x16(a0[i]);
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][0][j] = fdot2_mix(h0, hb0[j], acc[i][0][j]);
+                    acc[i][1][j] = fdot2_mix(h0, hb1[j], acc[i][1][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    const uint N = uint(pc.N);
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint r = 4u * ty + i;
+        if (r >= g_nrows) continue;
+        uint orow = g_row0 + r;
+#if Q4S_DN
+        if ((pc.flags & 2) != 0) orow = uint(I32s(pc.ent + uint64_t(orow) * 4ul).v);
+#endif
+        [[unroll]] for (uint h = 0u; h < 2u; ++h)
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint n = gl_WorkGroupID.x * BN + h * 64u + 4u * tx + j;
+                if (n < N) F32s(pc.y + (uint64_t(orow) * uint64_t(N) + uint64_t(n)) * 4ul).f = acc[i][h][j];
+            }
+    }
+}
