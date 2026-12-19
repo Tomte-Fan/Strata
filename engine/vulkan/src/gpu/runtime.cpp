@@ -1023,6 +1023,9 @@ struct StreamImpl {
     uint64_t cap_gen = 0;                          // the owner's capture number (an event of an older one is stale)
     std::vector<StreamImpl*> joined;               // the owner's: streams that joined its capture
     std::vector<impl::StagedChunk*> pend_chunks;   // H2D staging awaiting the next submit
+    impl::StagedChunk* up_pack = nullptr;          // the open segment's shared upload chunk (small staged uploads; in pend_chunks)
+    uint64_t up_used = 0;                          // bytes of up_pack taken
+    uint64_t up_pending = 0;                       // staged upload bytes recorded since the last submit
     std::vector<impl::PendingCopy> pend_d2h;
     std::vector<impl::Submit> outstanding;         // in submit order
     // the last eight commands handed to this stream, for a submit that fails (a device loss names no command by
@@ -2764,7 +2767,7 @@ Error host_alloc_common(void** p, size_t bytes, bool owned, unsigned flags) {
 // zeroed the pages, the memcpy faulted them in, and the retire unmapped them - a 2.66 MB expert blob went up at
 // ~4 GB/s (the PCIe probe's 4.1 GB/s; the adaptive tier's blocking slot fills were 17 of 23 stack samples of a
 // decode, 2026-12-05).  Chunks are now kept, mapped and touched, in power-of-two classes from 1 MiB, and handed
-// back when their Submit retires (the GPU is done with them).  Uploads stay write-combined (CPU streaming writes);
+// back when their Submit retires (the GPU is done with them).  Uploads are write-combined (CPU streaming writes; cached on RX 9000, see alloc_staging_raw);
 // readbacks come from CACHED memory - a CPU read of write-combined memory is uncached, one load at a time.
 constexpr int kStageClasses = 8;                     // 1 MiB .. 128 MiB (kStageChunk is 64 MiB)
 constexpr uint64_t kStagePoolCap = 512ull << 20;     // pooled upload bytes kept beyond that are freed
@@ -2795,7 +2798,15 @@ Error alloc_staging_raw(StagedChunk* s, uint64_t bytes, bool down) {
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = req.size;
     const VkMemoryPropertyFlags hv = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    ai.memoryTypeIndex = down ? mem_find_type(req, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : UINT32_MAX;
+    // Uploads from CACHED memory on RX 9000 (gfx12): the Qwen4 Compact .strata prompt of 3,965 tokens 1,469 -> 1,380 ms (RX 9070 XT, two runs
+    // each, 2026-12-19); RX 7900 XTX the same, RX 6900 XT ~30 ms of 3,460 faster, so the other cards keep write-combined uploads.
+    // STRATA_VK_STAGE_UP_CACHED=1 / 0: cached / write-combined on every card.
+    static const bool up_cached = [] {
+        const char* e = std::getenv("STRATA_VK_STAGE_UP_CACHED");
+        if (e && *e) return e[0] == '1';
+        return g_rt.gfx.rfind("gfx12", 0) == 0;
+    }();
+    ai.memoryTypeIndex = down || up_cached ? mem_find_type(req, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : UINT32_MAX;
     if (ai.memoryTypeIndex == UINT32_MAX) ai.memoryTypeIndex = mem_find_type(req, hv);
     if (ai.memoryTypeIndex == UINT32_MAX || vkprof_alloc(g_rt.dev, &ai, nullptr, &s->mem) != VK_SUCCESS ||
         vkBindBufferMemory(g_rt.dev, s->buf, s->mem, 0) != VK_SUCCESS ||
@@ -3131,9 +3142,47 @@ struct CopyStats {
 };
 CopyStats g_copy_stats;
 
+// SMALL UPLOADS SHARE A CHUNK.  Each staged upload used to take a pooled chunk of its own, 1 MiB at least, and a
+// queued batch keeps every chunk until its submit retires: the 1,289 expert slots a 3,965-token prompt lent (a
+// Qwen4 Compact .strata blob is up to three pieces) took ~3,900 chunks, ~4 GB of fresh GTT past the pool's
+// 512 MiB, and the refill ran at 3 GB/s - 468 ms where HIP takes 93 (RX 9070 XT, 2026-12-19).  An upload up to
+// half of STRATA_VK_STAGE_PACK_MIB (8) now goes into the open segment's shared chunk (16-byte steps); 0: a chunk each.
+uint64_t stage_pack_bytes() {
+    static const uint64_t v = [] {
+        const char* e = std::getenv("STRATA_VK_STAGE_PACK_MIB");
+        const long long m = e ? std::atoll(e) : 8;
+        return m > 0 && m <= 64 ? (uint64_t) m << 20 : 0ull;
+    }();
+    return v;
+}
+
 bool record_staged_copy(StreamImpl* s, const DevAlloc* dev, uint64_t dev_off, const void* host, uint64_t bytes,
                         bool to_device) {
     const auto t0 = CopyStats::on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (to_device && stage_pack_bytes() != 0 && bytes <= stage_pack_bytes() / 2) {
+        uint64_t at = (s->up_used + 15) & ~15ull;
+        if (s->up_pack == nullptr || at + bytes > s->up_pack->bytes) {
+            StagedChunk* pc = new StagedChunk();
+            if (alloc_staging(pc, stage_pack_bytes(), false) != kSuccess) { delete pc; return false; }
+            s->pend_chunks.push_back(pc);
+            s->up_pack = pc;
+            at = 0;
+        }
+        VkCommandBuffer cb = begin_write(s);
+        std::memcpy(static_cast<char*>(s->up_pack->mapped) + at, host, bytes);
+        const VkBufferCopy cpy{at, dev_off, bytes};
+        vkCmdCopyBuffer(cb, s->up_pack->buf, dev->buf, 1, &cpy);
+        s->up_used = at + bytes;
+        s->up_pending += bytes;
+        g_rt.n_copies.fetch_add(1);
+        if (CopyStats::on()) {
+            g_copy_stats.staged_n.fetch_add(1);
+            g_copy_stats.staged_b.fetch_add(bytes);
+            g_copy_stats.staged_ns.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                  std::chrono::steady_clock::now() - t0).count()));
+        }
+        return true;
+    }
     StagedChunk* sc = new StagedChunk();
     if (alloc_staging(sc, std::max<uint64_t>(bytes, 4), !to_device) != kSuccess) { delete sc; return false; }
     VkCommandBuffer cb = begin_write(s);
@@ -3142,6 +3191,7 @@ bool record_staged_copy(StreamImpl* s, const DevAlloc* dev, uint64_t dev_off, co
         const VkBufferCopy cpy{0, dev_off, bytes};
         vkCmdCopyBuffer(cb, sc->buf, dev->buf, 1, &cpy);
         s->pend_chunks.push_back(sc);
+        s->up_pending += bytes;
     } else {
         const VkBufferCopy cpy{dev_off, 0, bytes};
         vkCmdCopyBuffer(cb, dev->buf, sc->buf, 1, &cpy);
@@ -3349,6 +3399,9 @@ void submit_stream(StreamImpl* s, bool force = false) {
         sub.cb_pool = scratch_of(s);
     }
     sub.chunks.swap(s->pend_chunks);
+    s->up_pack = nullptr;   // the shared upload chunk goes with this submit
+    s->up_used = 0;
+    s->up_pending = 0;
     sub.d2h.swap(s->pend_d2h);
     if (!s->stamps.empty()) sub.stamps.swap(s->stamps);
     sub.dpools.swap(s->dpools);
@@ -3624,6 +3677,15 @@ Error exec_rec_inner(StreamImpl* s, const Rec& r) {
                 done += n;
                 if (pieces && done < r.bytes) submit_stream(s);
             }
+            // A long queued batch of uploads (the lent slots' refill) is submitted every STRATA_VK_STAGE_FLUSH_MIB (32) of
+            // staged bytes, so its chunks retire and come back to the pool while the CPU fills the next ones; held to the
+            // end, every chunk of the batch was a fresh allocation.  0: submitted when the stream is.
+            static const uint64_t flush = [] {
+                const char* e = std::getenv("STRATA_VK_STAGE_FLUSH_MIB");
+                const long long m = e ? std::atoll(e) : 32;
+                return m > 0 ? (uint64_t) m << 20 : 0ull;
+            }();
+            if (to_dev && flush != 0 && s->up_pending >= flush && !s->persist && !s->capturing) submit_stream(s);
             return kSuccess;
         }
         case Rec::kCopyD2D:
