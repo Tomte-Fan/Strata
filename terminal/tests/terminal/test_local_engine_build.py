@@ -251,6 +251,36 @@ class VulkanBuild(UpdaterCase):
         with self.assertRaises(local_engine.AddBuildError):
             local_engine.add_build(self.components, make_build(self.root / "vk2", backend="vulkan"), detected="cuda")
 
+    def test_a_q4_lite_build_that_reads_strata_says_so_in_its_manifest(self):
+        """A Vulkan q4_lite build is asked whether it reads the .strata tiers (`strata --expert-support 150,150,2048,512`); the answer goes in its manifest ("reads_strata")."""
+        from strata_control import qwen4_family, shape_engine
+        for name, answer, want in (("q4s", "echo supported; exit 0", True), ("q4g", "echo unsupported; exit 3", False)):
+            with self.subTest(answer=answer):
+                script = ("#!/bin/sh\nif [ \"$1\" = --geometry ]; then echo q4_lite; exit 0; fi\n"
+                          f"if [ \"$1\" = --expert-support ] && [ \"$2\" = 150,150,2048,512 ]; then {answer}; fi\necho 'strata 0.1.85'\n")
+                comps = self.root / ("c-" + name)
+                out = local_engine.add_build(comps, make_build(self.root / name, backend="vulkan", archs=(), script=script), detected="hip")
+                self.assertEqual(out["shape"], "q4_lite")
+                where = shape_engine.root("q4_lite", comps) / "engine" / out["folder"]
+                raw = json.loads((where / ec.MANIFEST).read_text(encoding="utf-8"))
+                self.assertEqual(raw.get("reads_strata") is True, want)
+                self.assertEqual("strata_on_main" in (raw.get("features") or []), want)        # the word a released q4_lite package declares for the main route
+                (shape_engine.root("q4_lite", comps) / ".updates").mkdir(parents=True, exist_ok=True)
+                (shape_engine.root("q4_lite", comps) / ec.UPDATE_STATE).write_text(json.dumps({"engine": {"pinned": out["folder"]}}), encoding="utf-8")
+                self.assertTrue(qwen4_family.vulkan_engine(comps))
+                self.assertEqual(qwen4_family.vulkan_engine_reads_strata(comps), want)
+                # a tier then starts without "needs a newer engine" (the launch's check on an AMD card); a build that does not read them is not judged ready
+                self.assertEqual(qwen4_family.tier_engine_ready("Compact", "hip", comps), want)
+
+    def test_only_a_vulkan_build_has_the_vulkan_word(self):
+        """"reads_strata" is what the offer on a Vulkan engine goes by (qwen4_family.vulkan_engine_reads_strata): a build of another family does not get it."""
+        script = ("#!/bin/sh\nif [ \"$1\" = --geometry ]; then echo q4_lite; exit 0; fi\n"
+                  "if [ \"$1\" = --expert-support ]; then echo supported; exit 0; fi\necho 'strata 0.1.85'\n")
+        out = local_engine.add_build(self.components, make_build(self.root / "hq", backend="hip", archs=("gfx1100",), script=script), detected="hip")
+        from strata_control import shape_engine
+        raw = json.loads((shape_engine.root("q4_lite", self.components) / "engine" / out["folder"] / ec.MANIFEST).read_text(encoding="utf-8"))
+        self.assertNotIn("reads_strata", raw)
+
     def test_family_names(self):
         self.assertEqual(ec.make_of("vulkan"), "hip")
         self.assertEqual(ec.make_of("hip"), "hip")
