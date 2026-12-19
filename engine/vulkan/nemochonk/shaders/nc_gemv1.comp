@@ -16,6 +16,9 @@ layout(local_size_x = 128) in;
 #ifndef GFWHT
 #define GFWHT 0
 #endif
+#ifndef GRELU
+#define GRELU 0   // (with GFWHT) x = relu2(x) before the rotation: the relu2 pass before the product is gone too
+#endif
 #if GFWHT
 shared vec4 sx[1024];
 #define XV4(k4) sx[(k4)]
@@ -44,6 +47,9 @@ void main() {
             const uint64_t src = p.X + uint64_t((b * 128u + cl * 8u) * 4u);
             const vec4 a = F32x4(src).v[0], c = F32x4(src).v[1];
             v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = c.x; v[5] = c.y; v[6] = c.z; v[7] = c.w;
+#if GRELU
+            [[unroll]] for (int e = 0; e < 8; ++e) v[e] = relu2_clamped(v[e]);
+#endif
             [[unroll]] for (int s = 1; s < 8; s <<= 1) {
                 [[unroll]] for (int e = 0; e < 8; ++e) {
                     if ((e & s) == 0) { const float x0 = v[e], x1 = v[e + s]; v[e] = x0 + x1; v[e + s] = x0 - x1; }
