@@ -26,11 +26,11 @@ def engine_folder(root: Path, backend: str) -> Path:
 
 class Windows(unittest.TestCase):
     def test_the_vulkan_window_per_card_class(self):
-        self.assertEqual(drafting.qwen4_vulkan_df2_window(["gfx1201"]), 4)
-        self.assertEqual(drafting.qwen4_vulkan_df2_window(["gfx1200"]), 4)
+        self.assertEqual(drafting.qwen4_vulkan_df2_window(["gfx1201"]), 6)
+        self.assertEqual(drafting.qwen4_vulkan_df2_window(["gfx1200"]), 6)
         for a in ("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151", "gfx1030", "gfx1031", "gfx1032"):
             self.assertEqual(drafting.qwen4_vulkan_df2_window([a]), 8, a)
-        self.assertEqual(drafting.qwen4_vulkan_df2_window(["gfx1201", "gfx1100"]), 4)              # several cards: the narrowest
+        self.assertEqual(drafting.qwen4_vulkan_df2_window(["gfx1201", "gfx1100"]), 6)              # several cards: the narrowest
         self.assertEqual(drafting.qwen4_vulkan_df2_window(["gfx1036", "gfx1100"]), 8)              # an iGPU beside the card does not count
         for archs in (["gfx906"], ["gfx1100", "gfx906"], [], None):
             self.assertIsNone(drafting.qwen4_vulkan_df2_window(archs), archs)
@@ -39,7 +39,7 @@ class Windows(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             vk = engine_folder(Path(td) / "vk", "vulkan")
             hip = engine_folder(Path(td) / "hip", "hip")
-            self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1201"], engine=vk), 4)
+            self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1201"], engine=vk), 6)
             self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1100"], engine=vk), 8)
             self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1031"], engine=vk), 8)
             self.assertEqual(drafting.qwen4_window_for("hip", ["gfx1201"], engine=hip), 6)          # the HIP engine: its own windows, as before
@@ -96,7 +96,7 @@ class Auto(unittest.TestCase):
             (data / "dflash2").mkdir()
             (data / "dflash2" / drafting.VOCAB_NAME).write_bytes(b"v")
             with mock.patch.object(drafting, "qwen4_pack_ready", return_value=True), mock.patch.object(drafting, "converted_ok", return_value=True):
-                for archs, window in ((["gfx1201"], "4"), (["gfx1100"], "8"), (["gfx1031"], "8")):
+                for archs, window in ((["gfx1201"], "6"), (["gfx1100"], "8"), (["gfx1031"], "8")):
                     cfg = self.cfg(data)
                     d = drafting.apply(cfg, data_dir=data, backend="hip", archs=archs, engine=self.vk)
                     self.assertEqual((d.asked, d.drafter), ("auto", "dflash2"), archs)
