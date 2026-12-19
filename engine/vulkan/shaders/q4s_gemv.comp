@@ -1,0 +1,190 @@
+// q4s_gemv.comp - the Qwen4 .strata (Q4S) routed experts' products for decode / verify (q4s_expert.cu k_q4s_grouped_gemv):
+// group g (an expert blob: the 256-byte Q4sBlobHeader, then the body) times the rows of its entries [grp_start[g], grp_start[g+1]).
+//   gate/up (Q4S_DN 0): out[e * rows + n] = W_gu[n] . x[ent_tok[e]]        rows = 2 n_ff, K = n_embd, x = the FWHT-rotated input
+//   down    (Q4S_DN 1): out[ent_dst[e] * rows + n] = W_dn[n] . x[e]        rows = n_embd, K = n_ff, x = the activations (q4s_act.comp)
+// Each row is K / 256 superblocks of the blob's S_K codec (code 1..8: q4lite's sb_bytes): a 6-byte head (fp16 D, four u8 group
+// scales) and the codes of 256 weights; weight t of a superblock is D * scale[t / 64] / 255 * q(t).
+//
+// Workgroup (x, y): rows [32 x, 32 x + 32) of group y (and y + groups launched, ...); each of its 8 subgroups (32 lanes, pinned) takes
+// 4 rows.  A step is one superblock of a row: lane l takes weights [8 l, 8 l + 8), decodes them once and multiplies them with up
+// to 4 entries' activations at a time.  The sums are one subgroup add per row and entry (not CUDA's butterfly order: the same
+// products, f32 association free - the answers are checked against HIP's, not bit for bit).
+//
+// The group count is read live (binding 4, unless the push block says it is absent), as native_expert_grouped's GNG.
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 256) in;
+
+#ifndef Q4S_DN
+#define Q4S_DN 0
+#endif
+
+layout(push_constant) uniform P {
+    uint64_t x;      // FWHT-rotated input [n_tok, K] (gate/up) or the activations [entries, K] (down)
+    uint64_t y;      // the output [entries or n_tok rows, rows]
+    uint64_t e8p;    // 512 u32: the 256 x 8 E8P magnitudes, two words an index (q4s_init)
+    uint64_t trit;   // 512 u32: the 243 S1.5 five-trit words, two an index
+    int rows, K, cap_groups, flags;   // flags: 1 the group count binding is live, 2 the entry binding is live (else e itself)
+} p;
+
+layout(std430, binding = 1) readonly buffer GBLOB { uint64_t gblob[]; };
+layout(std430, binding = 2) readonly buffer GSTART { int gstart[]; };
+layout(std430, binding = 3) readonly buffer GENT { int gent[]; };   // ent_tok (gate/up) or ent_dst (down)
+layout(std430, binding = 4) readonly buffer GNG { int gng[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer U16 { uint16_t v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer U8 { uint8_t v[]; };
+
+shared uint s_tab[512];
+
+const int RW = 4;   // rows a subgroup
+const int NE = 4;   // entries a pass
+
+int sb_bytes(int code) {
+    return code == 1 ? 58 : code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 7 ? 70 :
+           code == 8 ? 262 : 0;
+}
+float sk_half(int code) {
+    return code == 2 ? 1.5 : code == 3 ? 3.5 : code == 4 ? 7.5 : code == 5 ? 15.5 : code == 6 ? 31.5 : 0.0;
+}
+uint u8_at(uint64_t a) { return uint(U8(a).v[0]); }
+uint u16_at(uint64_t a) { return uint(U16(a).v[0]); }
+
+// u / 255 correctly rounded (q4s_expert.cu div255)
+float div255(uint u) {
+    const float uf = uintBitsToFloat(u | 0x4B000000u) - 8388608.0;
+    const float rcp = 1.0 / 255.0;
+    const float q = uf * rcp;
+    const float r = fma(-q, 255.0, uf);
+    return fma(r, rcp, q);
+}
+
+// the 8 codes of lane l of a superblock (pl: its payload, byte 6) as 8 floats, q - half for the unsigned codecs
+void unpack8(int code, uint64_t pl, uint l, out float q[8]) {
+    if (code == 7) {   // E8P: an (index, signs) byte pair for the 8 weights; magnitudes from the table
+        const uint v = u16_at(pl + uint64_t(2u * l));
+        const uint idx = v & 255u, sg = v >> 8u;
+        const uint m0 = s_tab[idx * 2u], m1 = s_tab[idx * 2u + 1u];
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            const float m = float(((k < 4 ? m0 : m1) >> (8 * (k & 3))) & 255u);
+            q[k] = ((sg >> k) & 1u) != 0u ? -m : m;
+        }
+    } else if (code == 3 || code == 2) {   // S3_K / S2_K: 2-bit low codes, 4 a byte; S3_K's third bit from byte 64 + l
+        const uint c = u16_at(pl + uint64_t(2u * l));
+        const uint hb = code == 3 ? u8_at(pl + uint64_t(64u + l)) : 0u;
+        const float h = code == 3 ? 3.5 : 1.5;
+        [[unroll]] for (int k = 0; k < 8; ++k) q[k] = float(((c >> (2 * k)) & 3u) | (((hb >> k) & 1u) << 2)) - h;
+    } else if (code == 4 || code == 5 || code == 6) {   // S4_K / S5_K / S6_K: nibbles, 2 a byte; S5_K one more bit, S6_K two
+        // two u16 loads: a superblock is 134 / 166 / 198 bytes, so its payload is 2-byte aligned only
+        const uint w = u16_at(pl + uint64_t(4u * l)) | (u16_at(pl + uint64_t(4u * l + 2u)) << 16u);
+        const float h = sk_half(code);
+        if (code == 4) {
+            [[unroll]] for (int k = 0; k < 8; ++k) q[k] = float((w >> (4 * k)) & 15u) - h;
+        } else if (code == 5) {
+            const uint hb = u8_at(pl + uint64_t(128u + l));
+            [[unroll]] for (int k = 0; k < 8; ++k) q[k] = float(((w >> (4 * k)) & 15u) | (((hb >> k) & 1u) << 4)) - h;
+        } else {
+            const uint hb = u16_at(pl + uint64_t(128u + 2u * l));
+            [[unroll]] for (int k = 0; k < 8; ++k) q[k] = float(((w >> (4 * k)) & 15u) | (((hb >> (2 * k)) & 3u) << 4)) - h;
+        }
+    } else if (code == 8) {   // S8_K: signed bytes
+        const uint64_t a = pl + uint64_t(8u * l);
+        [[unroll]] for (int k = 0; k < 8; ++k) q[k] = float(int(int8_t(U8(a).v[k])));
+    } else if (code == 1) {   // S1.5: five trits a byte (the table holds each byte's five as signed bytes)
+        const uint pp = 8u * l, k0 = pp / 5u, o = pp - 5u * k0;
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            const uint t = o + uint(k), b = u8_at(pl + uint64_t(k0 + t / 5u)), j = t % 5u;
+            const uint word = s_tab[2u * b + (j >> 2u)];
+            q[k] = float(int(int8_t(uint8_t((word >> (8u * (j & 3u))) & 255u))));
+        }
+    } else {
+        [[unroll]] for (int k = 0; k < 8; ++k) q[k] = 0.0;
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, l = gl_SubgroupInvocationID;
+    const int ng = (p.flags & 1) != 0 ? min(gng[0], p.cap_groups) : p.cap_groups;
+    const uint rows = uint(p.rows), K = uint(p.K), nsb = K >> 8u;
+    const uint n0 = gl_WorkGroupID.x * 32u + gl_SubgroupID * uint(RW);
+    int tab = 0;   // the table in shared memory: 0 none, 7 E8P, 1 trits
+    for (int g = int(gl_WorkGroupID.y); g < ng; g += int(gl_NumWorkGroups.y)) {
+        const uint64_t blob = gblob[g];
+        const int s0 = gstart[g], s1 = gstart[g + 1];
+        if (blob == 0ul || s1 <= s0) continue;   // uniform over the workgroup
+        const uint hw = U32(blob + 4ul).v[0];
+        const int code = int(Q4S_DN != 0 ? (hw >> 8u) & 255u : hw & 255u);
+        const int sbb = sb_bytes(code);
+        if (sbb == 0) continue;
+        const int want = code == 7 ? 7 : code == 1 ? 1 : 0;
+        if (want != 0 && want != tab) {
+            barrier();
+            const uint64_t src = want == 7 ? p.e8p : p.trit;
+            for (uint i = tid; i < 512u; i += 256u) s_tab[i] = U32(src).v[i];
+            barrier();
+            tab = want;
+        }
+        const uint off = U32(blob + uint64_t(Q4S_DN != 0 ? 8u : 20u)).v[0];   // dn_off / gu_off
+        const uint64_t wbase = blob + 256ul + uint64_t(off);
+        for (int e0 = s0; e0 < s1; e0 += NE) {
+            const int cnt = min(NE, s1 - e0);
+            uint64_t xr[NE];
+            [[unroll]] for (int j = 0; j < NE; ++j) {
+                const int e = e0 + min(j, cnt - 1);
+#if Q4S_DN
+                const int src = e;
+#else
+                const int src = (p.flags & 2) != 0 ? gent[e] : e;
+#endif
+                xr[j] = p.x + uint64_t(uint(src) * K) * 4ul;
+            }
+            float acc[RW][NE];
+            [[unroll]] for (int r = 0; r < RW; ++r) [[unroll]] for (int j = 0; j < NE; ++j) acc[r][j] = 0.0;
+            for (uint i = 0u; i < nsb; ++i) {
+                vec4 xa[NE], xb[NE];
+                [[unroll]] for (int j = 0; j < NE; ++j) {
+                    const uint64_t a = xr[j] + uint64_t((i * 256u + 8u * l) * 4u);
+                    xa[j] = F32x4(a).v[0];
+                    xb[j] = F32x4(a).v[1];
+                }
+                [[unroll]] for (int r = 0; r < RW; ++r) {
+                    const uint n = min(n0 + uint(r), rows - 1u);
+                    const uint64_t bp = wbase + uint64_t(n * nsb + i) * uint64_t(sbb);
+                    const float eff = unpackHalf2x16(u16_at(bp)).x * div255(u8_at(bp + uint64_t(2u + (l >> 3u))));
+                    float q[8];
+                    unpack8(code, bp + 6ul, l, q);
+                    [[unroll]] for (int j = 0; j < NE; ++j) {
+                        const float d = q[0] * xa[j].x + q[1] * xa[j].y + q[2] * xa[j].z + q[3] * xa[j].w +
+                                        q[4] * xb[j].x + q[5] * xb[j].y + q[6] * xb[j].z + q[7] * xb[j].w;
+                        acc[r][j] = fma(eff, d, acc[r][j]);
+                    }
+                }
+            }
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint n = n0 + uint(r);
+                [[unroll]] for (int j = 0; j < NE; ++j) {
+                    const float s = subgroupAdd(acc[r][j]);
+                    if (l == 0u && n < rows && j < cnt) {
+#if Q4S_DN
+                        const int dst = (p.flags & 2) != 0 ? gent[e0 + j] : e0 + j;
+#else
+                        const int dst = e0 + j;
+#endif
+                        F32(p.y + (uint64_t(uint(dst)) * uint64_t(rows) + uint64_t(n)) * 4ul).v[0] = s;
+                    }
+                }
+            }
+        }
+    }
+}
