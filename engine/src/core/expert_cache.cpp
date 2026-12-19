@@ -1010,7 +1010,13 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
     }
     cudaStream_t fs = (cudaStream_t) 0;
     cudaError_t e = queued_fill_begin(fs);
+#if defined(STRATA_GPU_VULKAN)
+    strata::gpu::vulkan::host_source_stable(true);    // the blob stays as it is until sync_queued (this function's contract): the
+#endif                                                 // runtime may copy it into staging on its workers
     if (e == cudaSuccess) e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, fs);
+#if defined(STRATA_GPU_VULKAN)
+    strata::gpu::vulkan::host_source_stable(false);
+#endif
     if (e == cudaSuccess && n < cap) {
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), fs);
     }
@@ -1045,7 +1051,13 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         return false;
     }
     for (int i = 0; i < n; ++i) {
+#if defined(STRATA_GPU_VULKAN)
+        strata::gpu::vulkan::host_source_stable(true);   // as fill_slot_queued
+#endif
         const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice, fs);
+#if defined(STRATA_GPU_VULKAN)
+        strata::gpu::vulkan::host_source_stable(false);
+#endif
         if (e != cudaSuccess) {
             err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
             return false;

@@ -81,6 +81,10 @@ bool device_has_coopmat(bool s8, bool f16);
 // VK_VALVE_shader_mixed_float_dot_product enabled with float16 x float16 -> float32 dots; STRATA_VK_MIXDOT=0 turns it off
 bool device_has_mixed_dot2();
 const char* device_render_node();      // "/dev/dri/renderD129" (VK_EXT_physical_device_drm) or ""
+/// Host-to-device copies this thread records between on (true) and off (false) promise that their host source stays as it is until
+/// the stream is submitted (a queued expert fill's blob: ExpertCache::fill_slot_queued's contract): their CPU copies into staging
+/// may then run on worker threads (STRATA_VK_STAGE_THREADS), all done before the segment is submitted.  Nests.
+void host_source_stable(bool on);
 const char* device_vendor_name();      // VkPhysicalDeviceProperties.deviceName, verbatim
 
 // ---- dispatch -------------------------------------------------------------------------------------------
