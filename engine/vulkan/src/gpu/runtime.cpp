@@ -88,6 +88,16 @@
 #include "iq_gu_spv.h"
 #include "swiglu_q8_1_spv.h"
 #include "exp_args_spv.h"
+#if defined(STRATA_HAVE_Q4S)   // the Qwen4 .strata (Q4S) experts (src/engine/q4s.cpp): a q4_lite build only
+#include "q4s_gemv_spv.h"
+#include "q4s_gemv_dn_spv.h"
+#include "q4s_act_spv.h"
+#include "q4s_fwht_spv.h"
+#include "q4s_mm_spv.h"
+#include "q4s_mm_dn_spv.h"
+#include "q4s_mm_d2_spv.h"
+#include "q4s_mm_d2_dn_spv.h"
+#endif
 #include "rdna_gr_spv.h"
 #include "rdna_gr_up_spv.h"
 #include "sampler_split_spv.h"
@@ -639,6 +649,18 @@ constexpr ShaderEntry kShaders[] = {
     {"iq_gu", "iq_gu", iq_gu_spv, sizeof(iq_gu_spv), false, 32, 256},
     {"swiglu_q8_1", "swiglu_q8_1", swiglu_q8_1_spv, sizeof(swiglu_q8_1_spv), false, 32, 256},
     {"exp_args", "exp_args", exp_args_spv, sizeof(exp_args_spv), false, 0, 1},   // the experts' indirect dispatch arguments
+#if defined(STRATA_HAVE_Q4S)
+    // the Qwen4 .strata (Q4S) experts: subgroup sums of 32 lanes and the FWHT's 32-lane butterflies, so all PIN 32
+    {"q4s_gemv", "q4s_gemv", q4s_gemv_spv, sizeof(q4s_gemv_spv), false, 32, 256},
+    {"q4s_gemv_dn", "q4s_gemv_dn", q4s_gemv_dn_spv, sizeof(q4s_gemv_dn_spv), false, 32, 256},   // q4s_gemv.comp -DQ4S_DN=1
+    {"q4s_act", "q4s_act", q4s_act_spv, sizeof(q4s_act_spv), false, 32, 256},
+    {"q4s_fwht", "q4s_fwht", q4s_fwht_spv, sizeof(q4s_fwht_spv), false, 32, 256},   // q4s_act.comp -DQ4S_FWHT=1
+    // the prompt's Q4S experts on the FP16 matrix cores (nc_mm.comp's tile)
+    {"q4s_mm", "q4s_mm", q4s_mm_spv, sizeof(q4s_mm_spv), false, 32, 256, kNeedCmF16},
+    {"q4s_mm_dn", "q4s_mm_dn", q4s_mm_dn_spv, sizeof(q4s_mm_dn_spv), false, 32, 256, kNeedCmF16},   // q4s_mm.comp -DQ4S_DN=1
+    {"q4s_mm_d2", "q4s_mm_d2", q4s_mm_d2_spv, sizeof(q4s_mm_d2_spv), false, 32, 256},   // FP16 dot2 (VALVE): RDNA2
+    {"q4s_mm_d2_dn", "q4s_mm_d2_dn", q4s_mm_d2_dn_spv, sizeof(q4s_mm_d2_dn_spv), false, 32, 256},   // q4s_mm_d2.comp -DQ4S_DN=1
+#endif
     // HIP's RDNA hyper-connection read (rdna_gr.cu): its butterflies are 32-lane xor trees, so both PIN 32
     {"rdna_gr", "rdna_gr", rdna_gr_spv, sizeof(rdna_gr_spv), false, 32, 256},
     {"rdna_gr_up", "rdna_gr_up", rdna_gr_up_spv, sizeof(rdna_gr_up_spv), false, 32, 256},   // rdna_gr.comp -DRDNA_GR_UP=1

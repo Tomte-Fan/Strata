@@ -181,6 +181,12 @@ set(STRATA_SHADER_SOURCES
   # the prompt's GDN recurrence in chunks of 16 tokens on the FLOAT16 matrix cores (HIP's gfx12 chunked scan; gdn_chunk_prep: its T / P)
   gdn_chunk.comp
 )
+# the Qwen4 .strata (Q4S) experts' kernels (src/engine/q4s.cpp): a q4_lite build with STRATA_HAVE_Q4S only
+if(STRATA_HAVE_Q4S_BUILD)
+  list(APPEND STRATA_SHADER_SOURCES q4s_gemv.comp q4s_act.comp q4s_mm.comp q4s_mm_d2.comp)
+  set(q4s_mm_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q4s_mm_fetch.glsl")
+  set(q4s_mm_d2_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q4s_mm_fetch.glsl")
+endif()
 
 # iq_dots includes the generated codebook table and the shared dot transcription; a change to either must
 # rebuild the module.
@@ -266,6 +272,10 @@ endforeach()
 set(STRATA_DEFINE_VARIANTS "mmvq_lds\;mmvq\;-DMMVQ_LDS=1" "mmvq_multi\;mmvq\;-DMMVQ_MULTI=8" "mmvq_m1\;mmvq\;-DMMVQ_MULTI=1" "mmvq_m2\;mmvq\;-DMMVQ_MULTI=2" "mmvq_m4\;mmvq\;-DMMVQ_MULTI=4" "mmvq_m3\;mmvq\;-DMMVQ_MULTI=3" "mmvq_m5\;mmvq\;-DMMVQ_MULTI=5" "mmvq_m6\;mmvq\;-DMMVQ_MULTI=6" "df2_gemm_q4r1\;df2_gemm\;-DDF2_CFG=1"
     "df2_gemm_q8r1\;df2_gemm\;-DDF2_CFG=3" "df2_gemm_q8r2\;df2_gemm\;-DDF2_CFG=4" "df2_gemm_q8r4\;df2_gemm\;-DDF2_CFG=5" "iq_gu_ed\;iq_gu\;-DIQ_GU_ED=1" "iq_gu_gs\;iq_gu\;-DIQ_GU_GS=1" "iq_down_gs\;iq_down\;-DIQ_DOWN_GS=1" "gdn_chunk_prep\;gdn_chunk\;-DGDN_PREP=1" "qsa_prompt_attn_r16\;qsa_prompt_attn_r\;-DBL=16" "iq_down_f42\;iq_down\;-DIQ_FMT=42" "rdna_gr_up\;rdna_gr\;-DRDNA_GR_UP=1" "sampler_split_merge\;sampler_split\;-DSAMPLER_MERGE=1" "df2_small_m0\;df2_small\;-DDF2_SMALL_MODE=0" "df2_small_m1\;df2_small\;-DDF2_SMALL_MODE=1" "df2_small_m2\;df2_small\;-DDF2_SMALL_MODE=2" "df2_small_m3\;df2_small\;-DDF2_SMALL_MODE=3" "df2_small_m4\;df2_small\;-DDF2_SMALL_MODE=4" "df2_small_m5\;df2_small\;-DDF2_SMALL_MODE=5" "df2_small_m6\;df2_small\;-DDF2_SMALL_MODE=6" "df2_small_m7\;df2_small\;-DDF2_SMALL_MODE=7"
     "gr_q8_down_p1\;gr_q8\;-DGRQ8_CFG=1" "gr_q8_down_p2\;gr_q8\;-DGRQ8_CFG=2" "gr_q8_down_p4\;gr_q8\;-DGRQ8_CFG=4" "gr_q8_up_p1\;gr_q8\;-DGRQ8_CFG=17" "gr_q8_up_p2\;gr_q8\;-DGRQ8_CFG=18" "gr_q8_up_p4\;gr_q8\;-DGRQ8_CFG=20" "gr_q8_up_p8\;gr_q8\;-DGRQ8_CFG=24" "gr_q8_mid\;gr_q8\;-DGRQ8_CFG=40" "bf16_gemv_multi\;bf16_gemv\;-DBF16_MULTI=1" "kv_stream_reset\;kv_stream\;-DKV_MODE=0" "kv_stream_resolve\;kv_stream\;-DKV_MODE=1" "kv_stream_copy\;kv_stream\;-DKV_MODE=2" "wait_spin_atomic\;wait_spin\;-DWAIT_ATOMIC=1" "pf_gemm_cm256\;pf_gemm_cm\;-DCM_BN=256" "iq_mmq_big\;iq_mmq\;-DMMQ_BIG=1" "pf_gemm_big_d2\;pf_gemm_big\;-DPGB_D2=1")
+if(STRATA_HAVE_Q4S_BUILD)   # q4s_gemv.comp's down rows, q4s_act.comp's FWHT-128
+  list(APPEND STRATA_DEFINE_VARIANTS "q4s_gemv_dn\;q4s_gemv\;-DQ4S_DN=1" "q4s_fwht\;q4s_act\;-DQ4S_FWHT=1" "q4s_mm_dn\;q4s_mm\;-DQ4S_DN=1"
+       "q4s_mm_d2_dn\;q4s_mm_d2\;-DQ4S_DN=1")
+endif()
 foreach(entry ${STRATA_DEFINE_VARIANTS})
   list(GET entry 0 vname)
   list(GET entry 1 vsrc)

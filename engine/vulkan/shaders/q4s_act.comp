@@ -1,0 +1,107 @@
+// q4s_act.comp - the Qwen4 .strata (Q4S) experts' two small steps (q4s_expert.cu k_q4s_fwht128, k_q4s_grouped_act):
+//   Q4S_FWHT 1: y = FWHT128(x) per 128-float block (n128 blocks, in place allowed): a subgroup a block, 4 floats a lane
+//   Q4S_FWHT 0: act[e] = FWHT128((silu(gate[e]) * up[e]) / S_xd) for the entries of each group (gu[e] = [gate n_ff | up n_ff]);
+//               S_xd is the blob's fp16 [n_ff] at body + sxd_off when the header's flag 1 says it is there (MTP.strata has none)
+// The butterflies are q4s_expert.cu's fwht128_warp (the same adds in the same order, then the 1 / sqrt(128) scale).
+#version 460
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256) in;
+
+#ifndef Q4S_FWHT
+#define Q4S_FWHT 0
+#endif
+
+layout(push_constant) uniform P {
+    uint64_t x;     // FWHT: the input; act: gu (the gate/up products)
+    uint64_t y;     // FWHT: the output; act: the activations
+    int n;          // FWHT: blocks of 128; act: n_ff
+    int cap_groups, flags, pad;   // act: flags 1: the group count binding is live
+} p;
+
+layout(std430, binding = 1) readonly buffer GBLOB { uint64_t gblob[]; };
+layout(std430, binding = 2) readonly buffer GSTART { int gstart[]; };
+layout(std430, binding = 3) readonly buffer GNG { int gng[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer F16 { float16_t v[]; };
+
+const float kNorm128 = 0.08838834764831845;
+
+vec4 fwht128(vec4 v, uint lane) {
+    const float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+    v = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    [[unroll]] for (uint m = 1u; m <= 16u; m <<= 1u) {
+        const bool upper = (lane & m) != 0u;
+        const vec4 o = subgroupShuffleXor(v, m);
+        v = upper ? (o - v) : (v + o);
+    }
+    return v * kNorm128;
+}
+
+float expf_c(float x) {   // q4_codec.hpp q4_expf (Cephes), as the CPU rows compute it
+    if (!(x == x)) return x;
+    if (x > 88.7228) return uintBitsToFloat(0x7F800000u);
+    if (x < -87.3365) return 0.0;
+    const float z = fma(x, 1.44269504088896341, 0.5);
+    const float n = floor(z);
+    float r = fma(-n, 0.693359375, x);
+    r = fma(-n, -2.12194440e-4, r);
+    float y = 1.9875691500E-4;
+    y = fma(y, r, 1.3981999507E-3);
+    y = fma(y, r, 8.3334519073E-3);
+    y = fma(y, r, 4.1665795894E-2);
+    y = fma(y, r, 1.6666665459E-1);
+    y = fma(y, r, 5.0000001201E-1);
+    y = fma(y, r * r, r);
+    y = y + 1.0;
+    return y * uintBitsToFloat(uint(int(n) + 127) << 23u);
+}
+float silu(float x) { return x / (1.0 + expf_c(-x)); }
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+#if Q4S_FWHT
+    const uint blk = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (blk >= uint(p.n)) return;   // a whole subgroup leaves together
+    const uint64_t off = (uint64_t(blk) * 128ul + uint64_t(lane) * 4ul) * 4ul;
+    const vec4 v = F32x4(p.x + off).v[0];
+    F32x4(p.y + off).v[0] = fwht128(v, lane);
+#else
+    const int ng = (p.flags & 1) != 0 ? min(gng[0], p.cap_groups) : p.cap_groups;
+    const uint n_ff = uint(p.n), n128 = n_ff >> 7u;
+    for (int g = int(gl_WorkGroupID.x); g < ng; g += int(gl_NumWorkGroups.x)) {
+        const uint64_t blob = gblob[g];
+        const int s0 = gstart[g], s1 = gstart[g + 1];
+        if (blob == 0ul || s1 <= s0) continue;
+        const uint flags = (U32(blob + 4ul).v[0] >> 16u) & 65535u;
+        const int sxd_off = I32(blob + 16ul).v[0];
+        const bool has_sxd = (flags & 1u) != 0u && sxd_off >= 0;
+        const uint64_t sxd = blob + 256ul + uint64_t(max(sxd_off, 0));
+        for (int e = s0; e < s1; ++e) {
+            const uint64_t g_row = p.x + uint64_t(uint(e)) * uint64_t(2u * n_ff) * 4ul;
+            const uint64_t a_row = p.y + uint64_t(uint(e)) * uint64_t(n_ff) * 4ul;
+            for (uint b = gl_SubgroupID; b < n128; b += gl_NumSubgroups) {
+                const uint idx = b * 128u + lane * 4u;
+                const vec4 gt = F32x4(g_row + uint64_t(idx) * 4ul).v[0];
+                const vec4 up = F32x4(g_row + uint64_t(n_ff + idx) * 4ul).v[0];
+                vec4 v = vec4(silu(gt.x) * up.x, silu(gt.y) * up.y, silu(gt.z) * up.z, silu(gt.w) * up.w);
+                if (has_sxd) {
+                    F16 s = F16(sxd);
+                    v /= vec4(float(s.v[idx]), float(s.v[idx + 1u]), float(s.v[idx + 2u]), float(s.v[idx + 3u]));
+                }
+                F32x4(a_row + uint64_t(idx) * 4ul).v[0] = fwht128(v, lane);
+            }
+        }
+    }
+#endif
+}
