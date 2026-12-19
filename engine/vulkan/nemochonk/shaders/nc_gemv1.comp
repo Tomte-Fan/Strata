@@ -1,0 +1,115 @@
+// nc_gemv1.comp - the decode step's one-row products of the trunk (S8R: int8 W[N][K] then fp16 scales [N][K/64]; BF16: W[N][K]):
+// y[n] = W[n] . x.  One 32-lane subgroup per R consecutive rows (R and the codec are build-time: no branch between the loads), every lane
+// reads 16 bytes a row and step and the step's activations once for the R rows; the step's loads are issued before its math.
+// The subgroup's sum is a 32-lane reduction (the pipeline pins 32).  K % (32 * E) == 0 (E = 16 int8 / 8 bf16 weights a lane and step).
+// GFWHT 1: x is first rotated by the FWHT-128 of its 128-blocks (nc_fwht.comp's butterflies, in the same order) into shared memory by the
+// workgroup, and read from there (K <= 4096): the separate rotation pass before each trunk product, and its launch, are gone.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 128) in;
+#ifndef GCODE
+#define GCODE 30
+#endif
+#ifndef GR
+#define GR 4
+#endif
+#ifndef GFWHT
+#define GFWHT 0
+#endif
+#if GFWHT
+shared vec4 sx[1024];
+#define XV4(k4) sx[(k4)]
+#else
+#define XV4(k4) F32x4(p.X).v[(k4)]
+#endif
+layout(push_constant) uniform P {
+    uint64_t W, X, Y;
+    int N, K;
+} p;
+
+#if GCODE == 30
+const uint E = 16u;
+#else
+const uint E = 8u;
+#endif
+
+void main() {
+    const uint l = gl_SubgroupInvocationID;
+    const uint K = uint(p.K), N = uint(p.N);
+#if GFWHT
+    {
+        const uint tid = gl_LocalInvocationID.x, cl = tid & 15u;
+        for (uint b = tid >> 4u; b < (K >> 7u); b += gl_WorkGroupSize.x >> 4u) {
+            float v[8];
+            const uint64_t src = p.X + uint64_t((b * 128u + cl * 8u) * 4u);
+            const vec4 a = F32x4(src).v[0], c = F32x4(src).v[1];
+            v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = c.x; v[5] = c.y; v[6] = c.z; v[7] = c.w;
+            [[unroll]] for (int s = 1; s < 8; s <<= 1) {
+                [[unroll]] for (int e = 0; e < 8; ++e) {
+                    if ((e & s) == 0) { const float x0 = v[e], x1 = v[e + s]; v[e] = x0 + x1; v[e + s] = x0 - x1; }
+                }
+            }
+            [[unroll]] for (uint s = 1u; s < 16u; s <<= 1u) {
+                const bool hi = (cl & s) != 0u;
+                [[unroll]] for (int e = 0; e < 8; ++e) {
+                    const float o = subgroupShuffleXor(v[e], s);
+                    v[e] = hi ? (o - v[e]) : (v[e] + o);
+                }
+            }
+            [[unroll]] for (int e = 0; e < 8; ++e) v[e] *= 0.08838834764831845;
+            sx[(b * 128u + cl * 8u) >> 2u] = vec4(v[0], v[1], v[2], v[3]);
+            sx[((b * 128u + cl * 8u) >> 2u) + 1u] = vec4(v[4], v[5], v[6], v[7]);
+        }
+        barrier();
+    }
+#endif
+    const uint wave = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32u) + gl_SubgroupID;
+    const uint n0 = wave * uint(GR);
+    if (n0 >= N) return;   // (after the shared rotation: a whole subgroup leaves, the barrier above is behind it)
+    const uint ns = K / (32u * E);
+    float acc[GR];
+    [[unroll]] for (int r = 0; r < GR; ++r) acc[r] = 0.0;
+#if GCODE == 30
+    const uint64_t scb = p.W + uint64_t(N) * uint64_t(K);
+    for (uint s = 0u; s < ns; ++s) {
+        const uint k = s * (32u * E) + l * E;
+        uvec4 wv[GR];
+        float sv[GR];
+        [[unroll]] for (int r = 0; r < GR; ++r) {
+            wv[r] = U32x4(p.W + uint64_t((n0 + uint(r)) * K + k)).v[0];
+            sv[r] = float(F16(scb + uint64_t(((n0 + uint(r)) * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
+        }
+        const vec4 x0 = XV4((k >> 2u)), x1 = XV4((k >> 2u) + 1u), x2 = XV4((k >> 2u) + 2u), x3 = XV4((k >> 2u) + 3u);
+        [[unroll]] for (int r = 0; r < GR; ++r) {
+            float s0 = 0.0;
+            const vec4 xs[4] = vec4[4](x0, x1, x2, x3);
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const int u = int(wv[r][j]);
+                s0 += float(bitfieldExtract(u, 0, 8)) * xs[j].x + float(bitfieldExtract(u, 8, 8)) * xs[j].y +
+                      float(bitfieldExtract(u, 16, 8)) * xs[j].z + float(bitfieldExtract(u, 24, 8)) * xs[j].w;
+            }
+            acc[r] += s0 * sv[r];
+        }
+    }
+#else
+    for (uint s = 0u; s < ns; ++s) {
+        const uint k = s * (32u * E) + l * E;
+        uvec4 wv[GR];
+        [[unroll]] for (int r = 0; r < GR; ++r) wv[r] = U32x4(p.W + uint64_t(((n0 + uint(r)) * K + k) * 2u)).v[0];
+        const vec4 xa4 = XV4((k >> 2u)), xb4 = XV4((k >> 2u) + 1u);
+        const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+        [[unroll]] for (int r = 0; r < GR; ++r) {
+            float pr = 0.0;
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const uint u = wv[r][j];
+                pr += uintBitsToFloat(u << 16) * xv[2 * j] + uintBitsToFloat(u & 0xFFFF0000u) * xv[2 * j + 1];
+            }
+            acc[r] += pr;
+        }
+    }
+#endif
+    [[unroll]] for (int r = 0; r < GR; ++r) {
+        const float s = subgroupAdd(acc[r]);
+        if (l == 0u && n0 + uint(r) < N) F32(p.Y).v[n0 + uint(r)] = s;
+    }
+}

@@ -127,6 +127,59 @@ static int cmd_info(const std::string& model, bool kv) {
     return 0;
 }
 
+// --bench-pcie: the routed-expert GEMV reading 10 experts from VRAM vs from pinned RAM, and moving those 10 slabs into VRAM by the copy
+// queue (DMA) vs by the shader cores (nc_copy)
+static int bench_pcie(Engine& E) {
+    std::vector<int> g;
+    for (size_t i = 0; i < E.ents.size() && g.size() < 10; ++i) if (E.exp_dev[i] && E.exp_host[i]) g.push_back(static_cast<int>(i));
+    if (g.size() < 10) { std::fprintf(stderr, "bench-pcie: need 10 experts in VRAM and RAM\n"); return 1; }
+    size_t bytes = 0;
+    for (int i : g) bytes += E.ents[i].body_bytes;
+    float* xin = E.dalloc<float>(10 * 768);
+    float* h = E.dalloc<float>(10 * 4096);
+    float* eo = E.dalloc<float>(10 * 768);
+    E.q.memset(xin, 0, 10 * 768 * 4).wait();
+    MultiItem* it_d = E.dalloc<MultiItem>(20);
+    auto run_multi = [&](bool host, int iters) {
+        std::vector<MultiItem> it(20);
+        for (int j = 0; j < 10; ++j) {
+            const ExpertEntry& en = E.ents[g[j]];
+            const uint8_t* s = host ? E.exp_host[g[j]] : E.exp_dev[g[j]];
+            it[j] = MultiItem{addr(s), addr(xin + j * 768), addr(h + j * 4096), en.w1_code, 0};
+            it[10 + j] = MultiItem{addr(s + en.w2_off), addr(h + j * 4096), addr(eo + j * 768), en.w2_code, 0};
+        }
+        E.q.memcpy(it_d, it.data(), 20 * sizeof(MultiItem)).wait();
+        const double t0 = now_s();
+        for (int i = 0; i < iters; ++i) { gemv_multi(E.q, it_d, 10, 4096, 768); gemv_multi(E.q, it_d + 10, 10, 768, 4096); }
+        E.q.wait();
+        return (now_s() - t0) / iters;
+    };
+    run_multi(false, 5);
+    const double tv = run_multi(false, 200), th = run_multi(true, 100);
+    std::printf("expert GEMV, 10 experts (%.1f MB): from VRAM %.3f ms, from pinned RAM %.3f ms (%.1f GB/s)\n", bytes / 1e6, tv * 1e3, th * 1e3, bytes / th / 1e9);
+    // the slabs into VRAM scratch
+    std::vector<CopyEnt> ce(10);
+    uint32_t mx = 0;
+    for (int j = 0; j < 10; ++j) {
+        ce[j] = CopyEnt{addr(E.exp_host[g[j]]), addr(E.scratch[j]), E.ents[g[j]].body_bytes & ~15u, 0};
+        mx = std::max(mx, ce[j].bytes);
+    }
+    CopyEnt* ce_d = E.dalloc<CopyEnt>(10);
+    E.q.memcpy(ce_d, ce.data(), sizeof(CopyEnt) * 10).wait();
+    copy_slabs(E.q, ce_d, 10, mx);
+    E.q.wait();
+    double t0 = now_s();
+    for (int i = 0; i < 50; ++i) copy_slabs(E.q, ce_d, 10, mx);
+    E.q.wait();
+    const double tk = (now_s() - t0) / 50;
+    t0 = now_s();
+    for (int i = 0; i < 50; ++i) for (int j = 0; j < 10; ++j) E.qc.memcpy(E.scratch[j], E.exp_host[g[j]], E.ents[g[j]].body_bytes);
+    E.qc.wait();
+    const double td = (now_s() - t0) / 50;
+    std::printf("10 slabs into VRAM: nc_copy %.3f ms (%.1f GB/s), copy queue %.3f ms (%.1f GB/s)\n", tk * 1e3, bytes / tk / 1e9, td * 1e3, bytes / td / 1e9);
+    return 0;
+}
+
 // strata-nemochonk compatible entry points: --version, --info FILE [--kv], --serve (flags in any order)
 static int strata_entry(int argc, char** argv) {
     bool serve = false, info = false, kv = false;
@@ -189,7 +242,7 @@ int main(int argc, char** argv) {
     Opts o;
     std::string prompts, dump;
     int gen = 16, bench_prefill = 0, bench_decode = 0;
-    bool golden = false, golden_decode = false;
+    bool golden = false, golden_decode = false, bench_pcie_on = false;
     std::vector<int> speed_sizes;
     int speed_decode = 64;
     std::string speed_tokens;
@@ -214,12 +267,14 @@ int main(int argc, char** argv) {
         else if (a == "--speed-decode") speed_decode = std::atoi(nx().c_str());
         else if (a == "--speed-tokens") speed_tokens = nx();
         else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
+        else if (a == "--bench-pcie") bench_pcie_on = true;
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     try {
         Engine E;
         std::fprintf(stderr, "[ncvk] device %s\n", device_name().c_str());
         E.load(o);
+        if (bench_pcie_on) return bench_pcie(E);
         const int V = E.V;
         std::FILE* df = dump.empty() ? nullptr : std::fopen(dump.c_str(), "wb");
         if (!prompts.empty()) {
@@ -333,11 +388,15 @@ int main(int argc, char** argv) {
                 E.fold_counters();
                 E.n_hit = E.n_miss = 0;
                 const double d0 = now_s();
+                double rec = 0;  // host time spent recording the step (forward returns before the device is done)
                 for (int g = 0; g < speed_decode; ++g) {
+                    const double r0 = now_s();
                     E.forward(&tok, 1, nullptr, 1);
+                    rec += now_s() - r0;
                     tok = E.next_token_greedy();
                 }
                 const double d1 = now_s();
+                std::fprintf(stderr, "[ncvk] decode: %.2f ms a step, of which %.2f ms recording on the host; experts admitted %ld\n", 1e3 * (d1 - d0) / speed_decode, 1e3 * rec / speed_decode, E.n_promoted);
                 E.fold_counters();
                 std::printf("SPEED {\"prefill_tokens\": %d, \"prefill_s\": %.3f, \"prefill_tok_s\": %.1f, \"decode_tokens\": %d, \"decode_s\": %.3f, \"decode_tok_s\": %.2f, "
                             "\"prefill_expert_layer_hits\": %ld, \"prefill_expert_layer_misses\": %ld, \"decode_expert_hits\": %ld, \"decode_expert_misses\": %ld, \"misses_from_ram_tier\": %ld, \"misses_from_pack_file\": %ld, \"vram_free_gib\": %.2f}\n",

@@ -30,3 +30,19 @@
     {"nc_mm_g3", "nc_mm", nc_mm_g3_spv, sizeof(nc_mm_g3_spv), false, 32, 256, kNeedCmF16},
     {"nc_mm_g7", "nc_mm", nc_mm_g7_spv, sizeof(nc_mm_g7_spv), false, 32, 256, kNeedCmF16},
     {"nc_mm_g9", "nc_mm", nc_mm_g9_spv, sizeof(nc_mm_g9_spv), false, 32, 256, kNeedCmF16},
+    // the decode step's trunk GEMVs: 128 invocations, a 32-lane reduction per row
+    {"nc_g1_30_r4", "nc_gemv1", nc_g1_30_r4_spv, sizeof(nc_g1_30_r4_spv), false, 32, 128},
+    {"nc_g1_30_r2", "nc_gemv1", nc_g1_30_r2_spv, sizeof(nc_g1_30_r2_spv), false, 32, 128},
+    {"nc_g1_30_r1", "nc_gemv1", nc_g1_30_r1_spv, sizeof(nc_g1_30_r1_spv), false, 32, 128},
+    {"nc_g1_16_r4", "nc_gemv1", nc_g1_16_r4_spv, sizeof(nc_g1_16_r4_spv), false, 32, 128},
+    {"nc_g1_16_r2", "nc_gemv1", nc_g1_16_r2_spv, sizeof(nc_g1_16_r2_spv), false, 32, 128},
+    {"nc_g1_16_r1", "nc_gemv1", nc_g1_16_r1_spv, sizeof(nc_g1_16_r1_spv), false, 32, 128},
+    {"nc_copy", "nc_copy", nc_copy_spv, sizeof(nc_copy_spv), false, 0, 256},   // no subgroup operation
+    {"nc_multi2", "nc_multi2", nc_multi2_spv, sizeof(nc_multi2_spv), false, 32, 256},
+    // the same with the FWHT-128 of x in shared memory (16 KiB)
+    {"nc_g1f_30_r4", "nc_gemv1", nc_g1f_30_r4_spv, sizeof(nc_g1f_30_r4_spv), false, 32, 128},
+    {"nc_g1f_30_r2", "nc_gemv1", nc_g1f_30_r2_spv, sizeof(nc_g1f_30_r2_spv), false, 32, 128},
+    {"nc_g1f_30_r1", "nc_gemv1", nc_g1f_30_r1_spv, sizeof(nc_g1f_30_r1_spv), false, 32, 128},
+    {"nc_g1f_16_r4", "nc_gemv1", nc_g1f_16_r4_spv, sizeof(nc_g1f_16_r4_spv), false, 32, 128},
+    {"nc_g1f_16_r2", "nc_gemv1", nc_g1f_16_r2_spv, sizeof(nc_g1f_16_r2_spv), false, 32, 128},
+    {"nc_g1f_16_r1", "nc_gemv1", nc_g1f_16_r1_spv, sizeof(nc_g1f_16_r1_spv), false, 32, 128},

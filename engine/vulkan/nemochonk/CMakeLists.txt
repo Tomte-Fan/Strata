@@ -2,7 +2,7 @@
 # Mesa RADV, a port of the SYCL engine (engine/src/nemochonk/sycl/ncsy).  Built when STRATA_VK_NEMOCHONK is ON; the `strata` binary and
 # its runtime are not touched (this program links its own build of src/gpu/runtime.cpp, with the nc shaders registered and the 8- / 16-bit
 # storage features on).
-set(_nc_shaders nc_s8r nc_bf16m1 nc_grouped nc_fwht nc_multi nc_moe_prep nc_elem nc_norm nc_embed nc_gdp nc_dsa_attn nc_dsa_dec nc_dsa_idx nc_route)
+set(_nc_shaders nc_s8r nc_bf16m1 nc_grouped nc_fwht nc_multi nc_moe_prep nc_elem nc_norm nc_embed nc_gdp nc_dsa_attn nc_dsa_dec nc_dsa_idx nc_route nc_copy nc_multi2)
 set(_nc_gemv_codes 2 3 4 5 6 7 8 9 16 17)
 set(_nc_gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(_nc_common "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nc_common.glsl")
@@ -33,6 +33,13 @@ foreach(c 16 30)
 endforeach()
 foreach(c 3 7 9)
   _nc_shader(nc_mm_g${c} nc_mm "-DWCODE=${c};-DGROUPED=1")
+endforeach()
+# the decode step's trunk GEMVs (nc_gemv1.comp): S8R / BF16, R rows a subgroup
+foreach(c 16 30)
+  foreach(r 1 2 4)
+    _nc_shader(nc_g1_${c}_r${r} nc_gemv1 "-DGCODE=${c};-DGR=${r}")
+    _nc_shader(nc_g1f_${c}_r${r} nc_gemv1 "-DGCODE=${c};-DGR=${r};-DGFWHT=1")
+  endforeach()
 endforeach()
 add_custom_target(ncvk_shader_headers DEPENDS ${_nc_hdrs})
 

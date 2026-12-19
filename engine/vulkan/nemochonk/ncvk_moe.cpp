@@ -7,7 +7,7 @@
 
 namespace ncvk {
 
-#define GEMV_T2(tn, X, Y, M)                                                                            do {                                                                                                    const Tensor& _t = T(tn);                                                                           if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                               mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                       } while (0)
+#define GEMV_T2(tn, X, Y, M)                                                                            do {                                                                                                    const Tensor& _t = T(tn);                                                                           if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y))) { if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128)); mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M); }                                       } while (0)
 
 // Copy the slabs of `slots` (pair: scratch slot index, expert entry) from the mapped pack into pinned memory (thread pool) and enqueue the
 // pinned -> VRAM copies on the copy queue; `done` is the event of the last copy.
@@ -40,7 +40,9 @@ void Engine::moe_layer(int lid, int Tn) {
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
     double t0 = now_s();
     { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
-    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+    // a no-sync decode step routes into its layer's row of the step's history (read back by promote_step after the step)
+    int32_t* ridx = (Tn == 1 && uniform_flags && async_ok && hist_d) ? hist_d + static_cast<size_t>(slot) * 10 : idx_d;
+    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), ridx, wts, Tn, 3.16f);
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     // decode with every non-resident expert in pinned host RAM: no host round trip, the expert pointers are picked on the device (kernels read the
     // pinned slabs over PCIe); otherwise the routed ids are read back and the missing slabs are staged
@@ -58,7 +60,13 @@ void Engine::moe_layer(int lid, int Tn) {
     bool shared_done = false;
 
     if (dasync) {
-        moe_prep_items(q, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d);
+        // a missed expert goes into the step's VRAM scratch ring first (27 GB/s by nc_copy; the expert GEMV reads pinned RAM at ~14)
+        static const bool ring_on = !std::getenv("NCVK_NO_RING");
+        const MissRing ring{ring_ents, scratch[0], ring_cnt, hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(kScratch),
+                            static_cast<uint32_t>(scratch_bytes)};
+        const bool use_ring = ring_on && ring_ents && ring_cnt;
+        moe_prep_items(q, ridx, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d, use_ring ? &ring : nullptr);
+        if (use_ring) copy_slabs(q, ring_ents, 10, static_cast<uint32_t>(scratch_bytes));
         fwht128_flagged_src(q, false, zin, 0, xin10, 10, 6, f1_d);  // replicate z to the 10 rows + rotate
         static const int abl = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;  // timing experiments only (wrong output): 1 skip w1, 2 skip w2, 4 skip shared
         if (!(abl & 1)) gemv_multi(q, items_d, 10, 4096, 768);

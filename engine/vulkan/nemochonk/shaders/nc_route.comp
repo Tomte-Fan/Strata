@@ -1,5 +1,5 @@
 // nc_route.comp - mode 0: the MoE router (ncsy moe_route): logits [T][512] -> sigmoid; top-10 by (sigmoid + bias), lower index wins ties;
-// w = sigmoid[idx] / max(sum, 1e-20) * scale.  One work-group of 256 per token.
+// w = sigmoid[idx] / max(sum, 1e-20) * scale.  One subgroup per token, 8 tokens a work-group of 256 (push V = the token count).
 // mode 1: argmax of logits rows [V] (ncsy argmax_rows), lowest index wins ties, one work-group per row.
 #version 460
 #include "nc_common.glsl"
@@ -9,7 +9,6 @@ layout(push_constant) uniform P {
     float scale;
     int mode, V, pad;
 } p;
-shared float sel[512];
 shared float sv[64];
 shared int si[64];
 
@@ -44,38 +43,42 @@ void main() {
         }
         return;
     }
-    const uint64_t lg = p.logits + uint64_t(t) * 512u * 4u;
-    for (int e = tid; e < 512; e += 256) sel[e] = 1.0 / (1.0 + exp(-F32(lg).v[e])) + F32(p.bias).v[e];
-    barrier();
+    // one subgroup per token (8 tokens a workgroup), 16 scores a lane in registers; 10 rounds of a subgroup argmax, no barrier
+    const int tt = int(gl_WorkGroupID.x) * int(ns) + int(sg);
+    if (tt >= p.V) return;   // (mode 0: V = the token count)
+    const uint l = gl_SubgroupInvocationID, L = gl_SubgroupSize;
+    const uint per = 512u / L;
+    const uint64_t lg = p.logits + uint64_t(tt) * 512u * 4u;
+    float v[16];
+    [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+        const uint e = k * L + l;
+        v[k] = (k < per) ? 1.0 / (1.0 + exp(-F32(lg).v[e])) + F32(p.bias).v[e] : -3.4e38;
+    }
     float wsum = 0.0;
     int chosen[10];
     float cw[10];
     for (int j = 0; j < 10; ++j) {
         float bv = -3.0e38;
         int bi = 0x7fffffff;
-        for (int e = tid; e < 512; e += 256) {
-            const float v = sel[e];
-            if (v > bv || (v == bv && e < bi)) { bv = v; bi = e; }
+        [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+            const int e = int(k * L + l);
+            if (v[k] > bv || (v[k] == bv && e < bi)) { bv = v[k]; bi = e; }
         }
         argmax_red(bv, bi);
-        if (gl_SubgroupInvocationID == 0u) { sv[sg] = bv; si[sg] = bi; }
-        barrier();
-        float gv = -3.0e38;
-        int gi = 0x7fffffff;
-        for (uint i = 0u; i < ns; ++i) if (sv[i] > gv || (sv[i] == gv && si[i] < gi)) { gv = sv[i]; gi = si[i]; }
-        barrier();
-        chosen[j] = gi;
-        if (tid == 0) sel[gi] = -3.4e38;
-        const float sgm = 1.0 / (1.0 + exp(-F32(lg).v[gi]));
+        chosen[j] = bi;
+        if (uint(bi) % L == l) {
+            const uint kk = uint(bi) / L;
+            [[unroll]] for (uint k = 0u; k < 16u; ++k) if (k == kk) v[k] = -3.4e38;
+        }
+        const float sgm = 1.0 / (1.0 + exp(-F32(lg).v[bi]));
         cw[j] = sgm;
         wsum += sgm;
-        barrier();
     }
-    if (tid == 0) {
+    if (l == 0u) {
         const float den = max(wsum, 1e-20);
         for (int j = 0; j < 10; ++j) {
-            I32(p.idx).v[t * 10 + j] = chosen[j];
-            F32(p.w).v[t * 10 + j] = cw[j] / den * p.scale;
+            I32(p.idx).v[tt * 10 + j] = chosen[j];
+            F32(p.w).v[tt * 10 + j] = cw[j] / den * p.scale;
         }
     }
 }

@@ -50,9 +50,10 @@ static uint16_t f32_to_f16(float f) {
 Engine::Engine() {
     if (gpu::stream_create(&q.s) != gpu::kSuccess || gpu::stream_create(&qc.s) != gpu::kSuccess)
         throw std::runtime_error("no Vulkan device (stream creation failed)");
+    for (auto& e : ev_flush) if (gpu::event_create(&e) != gpu::kSuccess) throw std::runtime_error("event creation failed");
     // expert copies on a copy (SDMA) queue of their own: 27 GB/s from pinned memory there, ~10 on the compute queue (RX 7900 XTX)
     if (!std::getenv("NCVK_COPY_ON_COMPUTE")) gpu::vulkan::stream_own_queue(qc.s);
-    if (gpu::event_create(&ev_dec) != gpu::kSuccess) throw std::runtime_error("event creation failed");
+    if (gpu::event_create(&ev_dec) != gpu::kSuccess || gpu::event_create(&ev_dec) != gpu::kSuccess) throw std::runtime_error("event creation failed");
 }
 
 // S8_K superblocks [fp16 D][4 x u8 group scale][256 x int8] -> int8 [N][K] followed by fp16 group scales [N][K/64] (D * scale / 255)
@@ -189,8 +190,10 @@ void Engine::load(const Opts& op) {
     exp_dev.assign(28 * 512, nullptr);
     size_t maxbody = 0;
     for (auto& e : ents) maxbody = std::max<size_t>(maxbody, e.body_bytes);
-    scratch_bytes = maxbody;
-    for (int i = 0; i < kScratch; ++i) scratch[i] = dalloc<uint8_t>(scratch_bytes);
+    scratch_bytes = (maxbody + 255) & ~static_cast<size_t>(255);
+    // one block: the decode step's miss ring addresses the slots as base + i * scratch_bytes
+    scratch[0] = dalloc<uint8_t>(scratch_bytes * kScratch);
+    for (int i = 1; i < kScratch; ++i) scratch[i] = scratch[0] + scratch_bytes * i;
     for (int i = 0; i < kScratch; ++i) if (!(pin[i] = halloc<uint8_t>(scratch_bytes))) throw std::runtime_error("pinned staging allocation failed");
     tiles_cap = 2 * (static_cast<size_t>(CH) * 10 / 8 + 1100);
     tiles_d = dalloc<Tile>(tiles_cap);
@@ -265,9 +268,12 @@ void Engine::load(const Opts& op) {
         }
         std::fprintf(stderr, "[ncvk] RAM tier budget %.2f GiB\n", ram_budget);
         if (ram_budget > 0.1) {
-            std::vector<int> order;
-            for (size_t i = 0; i < ents.size(); ++i) if (!exp_dev[i]) order.push_back(static_cast<int>(i));
+            std::vector<int> order, res;
+            for (size_t i = 0; i < ents.size(); ++i) (exp_dev[i] ? res : order).push_back(static_cast<int>(i));
             std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
+            // then the VRAM-resident experts, coldest first: a copy in RAM is what lets the decode cache evict one (promote_step)
+            std::stable_sort(res.begin(), res.end(), [&](int a, int b) { return prior[a] < prior[b]; });
+            if (!std::getenv("NCVK_NO_PROMOTE")) order.insert(order.end(), res.begin(), res.end());
             const size_t bud = static_cast<size_t>(ram_budget * 1073741824.0);
             const size_t chunk_sz = 256u << 20;
             uint8_t* cur = nullptr;
@@ -309,10 +315,26 @@ void Engine::load(const Opts& op) {
             d.rot1 = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
             d.rot2 = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
             d.vram = exp_dev[i] ? 1 : 0;
+            d.bytes = e.body_bytes;
             h[i] = d;
         }
-        ed_d = dalloc<ExpDev>(h.size());
-        q.memcpy(ed_d, h.data(), h.size() * sizeof(ExpDev)).wait();
+        // the directory in pinned host memory: the host rewrites entries between decode steps (promote_step), the expert-prep kernel
+        // reads its 10 entries of a layer over PCIe; NCVK_NO_PROMOTE=1: a device copy, fixed residency
+        if (!std::getenv("NCVK_NO_PROMOTE")) ed_h = halloc<ExpDev>(h.size());
+        if (ed_h) {
+            std::memcpy(ed_h, h.data(), h.size() * sizeof(ExpDev));
+            ed_d = ed_h;
+            init_cache();
+        } else {
+            ed_d = dalloc<ExpDev>(h.size());
+            q.memcpy(ed_d, h.data(), h.size() * sizeof(ExpDev)).wait();
+        }
+        // the step's routed ids [moe layer][10], then the scratch slot each one was copied to (-1: none) [moe layer][10]
+        hist_d = dalloc<int32_t>(moe_lids.size() * 20);
+        hist_h = halloc<int32_t>(moe_lids.size() * 20);
+        q.memset(hist_d, 0xFF, moe_lids.size() * 20 * 4).wait();  // -1: no ring slot
+        ring_ents = dalloc<CopyEnt>(10);
+        ring_cnt = dalloc<uint32_t>(1);
         f1_d = dalloc<uint8_t>(32);
         f2_d = dalloc<uint8_t>(32);
         cnt_d = dalloc<uint32_t>(2);
@@ -391,8 +413,10 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
 #define GEMV_T(tn, X, Y, M)                                                                         \
     do {                                                                                            \
         const Tensor& _t = T(tn);                                                                   \
-        if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                       \
-        mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                   \
+        if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y))) {      \
+            if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                   \
+            mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                         \
+        }                                                                                           \
     } while (0)
 
 static const int g_abl = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;  // timing experiments only (wrong output)
@@ -594,7 +618,11 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     spread3(q, emb, cur, n, D);
     static const bool trace = std::getenv("NCVK_TRACE") != nullptr;
     if (trace) trace_state(*this, -1, n, "embed");
+    // a decode step is recorded on the host while the device runs its first blocks: the stream is submitted every few blocks (an event
+    // record submits it); otherwise the device waited for the whole step's recording (~2 ms on the rig's CPU)
+    static const int flush_every = std::getenv("NCVK_FLUSH_EVERY") ? std::atoi(std::getenv("NCVK_FLUSH_EVERY")) : 4;
     for (size_t bi = 0; bi < lids.size(); ++bi) {
+        if (n == 1 && flush_every > 0 && bi > 0 && bi % flush_every == 0) gpu::event_record(ev_flush[(bi / flush_every) % kFlushEv], q.s);
         run_block(static_cast<int>(bi), n, past);
         if (trace) trace_state(*this, lids[bi], n, "block");
     }
@@ -629,6 +657,9 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
 }
 
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {
+    if (n == 1) promote_step();
+    else hist_ready = false;  // a prompt chunk reuses the scratch slots: the last step's misses are gone from there
+    if (n == 1 && ring_cnt) q.memset(ring_cnt, 0, 4);
     int done = 0;
     while (done < n) {
         const int c = std::min(CH, n - done);
@@ -639,7 +670,13 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
     if (out) {
         out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
         q.memcpy(out->data(), logits, out->size() * 4).wait();
-    } else if (n > 1) q.wait();  // a single token is followed by the argmax / logits read (one wait per token); the counters of the no-sync MoE are folded by fold_counters()
+    }
+    if (n == 1 && hist_h && ed_h && uniform_flags) {  // the step's routed ids, read by the next step's promote_step
+        q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
+        gpu::event_record(ev_hist, q.s);
+        hist_ready = true;
+    }
+    if (!out && n > 1) q.wait();  // a single token is followed by the argmax / logits read (one wait per token); the counters of the no-sync MoE are folded by fold_counters()
 }
 
 // expert hit / lookup counters of the no-sync decode path (device side) into n_hit / n_miss
@@ -652,6 +689,85 @@ void Engine::fold_counters() {
     n_hit += static_cast<long>(c[0]);
     n_miss += static_cast<long>(c[1] - c[0]);
     n_ram_hit += static_cast<long>(c[1] - c[0]);
+}
+
+// THE DECODE EXPERT CACHE.  The VRAM pool's slots are exact-size; every expert also has a copy in pinned RAM.  In a decode step a missed
+// expert is copied from RAM into a slot of the step's VRAM scratch ring (nc_moe_prep + nc_copy) and computed from there.  After the step the
+// host reads the step's routed ids and ring slots (hist_h): a resident expert's slot is stamped with the step, a missed one is admitted into
+// the least recently used slot of its size that the step did not use, by a VRAM -> VRAM copy from its ring slot on the compute stream ahead
+// of the next step's kernels.  The directory (pinned host memory, read by nc_moe_prep) is rewritten while the device is idle.
+void Engine::init_cache() {
+    exp_slot.assign(ents.size(), -1);
+    for (size_t g = 0; g < ents.size(); ++g) {
+        if (!exp_dev[g]) continue;
+        const int s = static_cast<int>(slots.size());
+        slots.push_back(Slot{exp_dev[g], ents[g].body_bytes, static_cast<int>(g), 0});
+        exp_slot[g] = s;
+        lru[ents[g].body_bytes].insert({0, s});
+    }
+    if (gpu::event_create(&ev_hist) != gpu::kSuccess) throw std::runtime_error("event creation failed");
+    max_promote = std::getenv("NCVK_PROMOTE_MAX") ? std::atoi(std::getenv("NCVK_PROMOTE_MAX")) : kScratch;
+    std::fprintf(stderr, "[ncvk] decode expert cache: %zu slots in %zu size classes, up to %d admissions a step\n", slots.size(), lru.size(), max_promote);
+}
+
+void Engine::promote_step() {
+    if (!ed_h || !hist_ready) return;
+    const double t0 = now_s();
+    hist_ready = false;
+    gpu::event_synchronize(ev_hist);
+    ++tick_no;
+    // the last step's routing: stamp the hits, collect the misses that went through the scratch ring (their slab is in VRAM there now)
+    std::vector<std::pair<int, int>> miss;  // (expert, scratch slot)
+    const int nl = static_cast<int>(moe_lids.size());
+    for (int li = 0; li < nl; ++li)
+        for (int j = 0; j < 10; ++j) {
+            const int e = hist_h[li * 10 + j];
+            if (e < 0 || e >= 512) continue;
+            const int g = li * 512 + e;
+            const int s = exp_slot[g];
+            if (s >= 0) {
+                auto& cls = lru[slots[s].bytes];
+                cls.erase({slots[s].last, s});
+                slots[s].last = tick_no;
+                cls.insert({tick_no, s});
+            } else {
+                const int k = hist_h[nl * 10 + li * 10 + j];
+                if (k >= 0 && k < kScratch) miss.push_back({g, k});
+            }
+        }
+    // admit them: the LRU slot of the same size the step did not use; the copy runs on the compute stream ahead of the next step's kernels,
+    // so the directory can point to the slot at once (the device is idle now)
+    int admitted = 0;
+    for (const auto& mk : miss) {
+        if (admitted >= max_promote) break;
+        const int g = mk.first;
+        auto it = lru.find(ents[g].body_bytes);
+        if (it == lru.end() || it->second.empty()) continue;
+        const auto victim = *it->second.begin();
+        if (victim.first >= tick_no) continue;  // every slot of the class was used by the last step
+        const int s = victim.second;
+        Slot& sl = slots[s];
+        const int gv = sl.expert;
+        if (gv >= 0) {
+            if (!exp_host[gv]) { it->second.erase(victim); continue; }  // no RAM copy: it stays (and leaves the candidates)
+            exp_dev[gv] = nullptr;
+            exp_slot[gv] = -1;
+            ed_h[gv].ptr = addr(exp_host[gv]);
+            ed_h[gv].vram = 0;
+        }
+        it->second.erase(victim);
+        sl.expert = g;
+        sl.last = tick_no;
+        it->second.insert({tick_no, s});
+        exp_slot[g] = s;
+        exp_dev[g] = sl.ptr;
+        q.memcpy(sl.ptr, scratch[mk.second], sl.bytes);
+        ed_h[g].ptr = addr(sl.ptr);
+        ed_h[g].vram = 1;
+        ++admitted;
+    }
+    n_promoted += admitted;
+    if (o.prof) { prof.t["promote_host"] += now_s() - t0; prof.n["promote_host"] += 1; }
 }
 
 int32_t Engine::next_token_greedy() {
