@@ -527,6 +527,9 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     if backend == "metal":                                    # the Mac engine: no pictures (asked for: said, never an error); drafting is on by default there (DEFAULT_DMTP5_METAL)
         if s.vision in ("on", "gpu", "cpu", "yes"):
             out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.METAL_NO_PICTURES_WORDS[0].upper() + nemochonk_family.METAL_NO_PICTURES_WORDS[1:]}.", "It answers text only on a Mac."))
+    elif backend == "hip" and s.vision in ("on", "gpu", "cpu", "yes") and nemochonk_family.vulkan_engine():   # the AMD Vulkan engine: no pictures yet (said, never an error)
+        out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.VULKAN_NO_PICTURES_WORDS[0].upper() + nemochonk_family.VULKAN_NO_PICTURES_WORDS[1:]}.",
+                          "It answers text only on this engine; `strata components use newest` returns to the released engine."))
     if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
         out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
     if not p["fits"]:
