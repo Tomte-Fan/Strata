@@ -28,6 +28,9 @@ inline size_t mat_bytes(int code, size_t rows, size_t cols) {
     }
 }
 
+struct CopyEnt { uint64_t src, dst; uint32_t bytes, pad; };  // nc_copy.comp
+static_assert(sizeof(CopyEnt) == 24);
+
 // the device tables: addresses, as the SYCL engine's hold USM pointers
 struct Tile {        // nc_grouped.comp
     uint64_t W;
@@ -44,7 +47,7 @@ struct ExpDev {      // nc_moe_prep.comp: the device expert directory of the no-
     uint32_t w2_off;
     uint8_t w1_code, w2_code, rot1, rot2;
     uint8_t vram, pad[3];
-    uint32_t pad2;
+    uint32_t bytes;  // the slab's size (the miss copy)
 };
 static_assert(sizeof(ExpDev) == 24);
 
@@ -54,6 +57,8 @@ void init(const uint8_t* e8p_dev);
 uint64_t addr(const void* p);
 
 void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M);
+// one row, x rotated by the FWHT-128 inside the product (X is not changed); false: not taken (the caller rotates X and calls gemv)
+bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y);
 // the prompt's products on the matrix cores (nc_mm.comp), when the device has float16 cooperative matrices (and NCVK_NO_MM is unset)
 bool mm_ok();
 // dense Y[T][N] = X[T][K] . W[N][K]^T for S8R / BF16 (K % 32 == 0); false: not taken (the caller uses gemv)
@@ -66,7 +71,13 @@ void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const ui
 void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag);
 inline bool g_multi_lc = true;  // lane-contiguous expert GEMV (off when the expert slabs are not 8-byte aligned, or NCVK_OLD_MULTI)
 void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K);
-void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt);
+// ring: the step's VRAM scratch ring for the missed experts (null: the items read the RAM slabs): copy entries ents[10], slot base scr of nscr
+// slots of scr_bytes, the step's slot counter scnt, the layer's miss row (slot or -1 per routed expert)
+struct MissRing { CopyEnt* ents; uint8_t* scr; uint32_t* scnt; int32_t* miss; uint32_t nscr, scr_bytes; };
+void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
+                    const MissRing* ring = nullptr);
+// slab copies by the shader cores (nc_copy.comp): n entries of at most max_bytes each
+void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes);
 void replicate_row(Stream q, const float* x, float* y, int n, int K);
 void wide_read_rms(Stream q, const float* st, float a0, float a1, float a2, const float* nw, float* out, int T, int D, float eps);
 void rms_rows(Stream q, const float* x, const float* w, float* out, int T, int D, float eps);

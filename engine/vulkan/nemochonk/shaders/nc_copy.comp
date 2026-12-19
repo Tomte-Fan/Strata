@@ -1,0 +1,30 @@
+// nc_copy.comp - copies of whole slabs by the shader cores: entry i of a table {src, dst, bytes (a multiple of 16)} moves in 64 KiB pieces,
+// workgroup (x, y) = piece x of entry y; bytes 0 is a no-op.  The decode step's missed experts go from pinned RAM into VRAM scratch slots
+// this way (16-byte loads from every lane, four in flight an invocation), so the expert kernels then read VRAM.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+struct Ent { uint64_t src; uint64_t dst; uint bytes; uint pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Ents { Ent e[]; };
+layout(push_constant) uniform P {
+    uint64_t ents;
+} p;
+
+void main() {
+    const Ent en = Ents(p.ents).e[gl_WorkGroupID.y];
+    const uint piece = gl_WorkGroupID.x * 65536u;
+    if (piece >= en.bytes) return;
+    const uint end = min(en.bytes, piece + 65536u);
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint o = piece + tid * 16u; o < end; o += 4u * 4096u) {
+        uvec4 v[4];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint a = o + j * 4096u;
+            if (a < end) v[j] = U32x4(en.src + uint64_t(a)).v[0];
+        }
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+            const uint a = o + j * 4096u;
+            if (a < end) U32x4(en.dst + uint64_t(a)).v[0] = v[j];
+        }
+    }
+}

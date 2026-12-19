@@ -74,7 +74,32 @@ void init(const uint8_t* e8p_dev) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------
+namespace {
+// the one-row trunk GEMV (nc_gemv1.comp) when its shape fits: rows a subgroup by N (more subgroups for the small matrices)
+bool gemv1(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool fwht = false) {
+    static const bool off = std::getenv("NCVK_OLD_GEMV") != nullptr;
+    static const int force_r = std::getenv("NCVK_G1R") ? std::atoi(std::getenv("NCVK_G1R")) : 0;
+    const int E = code == C_S8R ? 16 : 8;
+    if (off || (code != C_S8R && code != C_BF16) || K % (32 * E) != 0 || (fwht && K > 4096)) return false;
+    int R = (N >= 65536 || N <= 1024) ? 1 : 2;  // RX 7900 XTX, --bench-gemv: R 2 best from 3072 to 18528 rows, R 1 for the output (262144) and N <= 1024
+    if (force_r == 1 || force_r == 2 || force_r == 4) R = force_r;
+    while (N % R) R >>= 1;
+    static vk::Pipeline pp[2][2][5] = {};
+    vk::Pipeline& p = pp[fwht][code == C_S8R][R];
+    if (!p) p = pipe(((fwht ? "nc_g1f_" : "nc_g1_") + std::to_string(code) + "_r" + std::to_string(R)).c_str());
+    struct { uint64_t W, X, Y; int32_t N, K; } pc{addr(W), addr(X), addr(Y), N, K};
+    launch(q, p, pc, cdiv(static_cast<size_t>(N / R), 4));
+    return true;
+}
+}  // namespace
+
+bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y) {
+    static const bool off = std::getenv("NCVK_NO_FUSED_FWHT") != nullptr;
+    return !off && gemv1(q, code, W, N, K, X, Y, true);
+}
+
 void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+    if (M == 1 && gemv1(q, code, W, N, K, X, Y)) return;
     if (code == C_S8R) {
         struct { uint64_t W, X, Y; int32_t N, K, M0, Mcnt, mode, R; } pc{addr(W), addr(X), addr(Y), N, K, 0, 0, 0, 1};
         PIPE(ps, "nc_s8r");
@@ -172,14 +197,36 @@ void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stri
 void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K) {
     if (nitems <= 0) return;
     if (K % 256 != 0 || N % 4 != 0) { std::fprintf(stderr, "ncvk: gemv_multi needs K %% 256 == 0 and N %% 4 == 0 (N %d K %d)\n", N, K); std::exit(1); }
-    PIPE(pm, "nc_multi");
     struct { uint64_t items, e8p, d255; int32_t nitems, N, K, pad; } pc{addr(items), g_e8p, g_d255, nitems, N, K, g_multi_lc ? 1 : 0};
+    static const bool old = std::getenv("NCVK_OLD_MULTI2") != nullptr;
+    if (!old && N % 32 == 0) {  // nc_multi2: a subgroup per 4 rows, 32 rows a workgroup
+        PIPE(pm2, "nc_multi2");
+        launch(q, pm2, pc, static_cast<uint32_t>(N / 32), static_cast<uint32_t>(nitems));
+        return;
+    }
+    PIPE(pm, "nc_multi");
     launch(q, pm, pc, cdiv(static_cast<size_t>(nitems) * (N / 4), 4));
 }
 
-void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt) {
+void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes) {
+    PIPE(pc_, "nc_copy");
+    struct { uint64_t e; } pc{addr(ents)};
+    launch(q, pc_, pc, cdiv(max_bytes, 65536), static_cast<uint32_t>(n));
+}
+
+void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
+                    const MissRing* ring) {
     PIPE(pp, "nc_moe_prep");
-    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt; } pc{addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt)};
+    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt, ents, scr, scnt, miss; uint32_t nscr, scr_bytes; } pc{
+        addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt), 0, 0, 0, 0, 0, 0};
+    if (ring) {
+        pc.ents = addr(ring->ents);
+        pc.scr = addr(ring->scr);
+        pc.scnt = addr(ring->scnt);
+        pc.miss = addr(ring->miss);
+        pc.nscr = ring->nscr;
+        pc.scr_bytes = ring->scr_bytes;
+    }
     launch(q, pp, pc, 1);
 }
 
@@ -315,8 +362,8 @@ void dsa_topk(Stream q, const float* scores, size_t stride, int32_t* sel, int T,
 // ---- MoE router, argmax ------------------------------------------------------------------------------------------------------------------
 void moe_route(Stream q, const float* logits, const float* bias, int32_t* idx, float* w, int T, float scale) {
     PIPE(pr, "nc_route");
-    struct { uint64_t logits, bias, idx, w; float scale; int32_t mode, V, pad; } pc{addr(logits), addr(bias), addr(idx), addr(w), scale, 0, 0, 0};
-    launch(q, pr, pc, static_cast<uint32_t>(T));
+    struct { uint64_t logits, bias, idx, w; float scale; int32_t mode, V, pad; } pc{addr(logits), addr(bias), addr(idx), addr(w), scale, 0, T, 0};
+    launch(q, pr, pc, cdiv(static_cast<size_t>(T), 8));
 }
 void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows) {
     PIPE(pr, "nc_route");

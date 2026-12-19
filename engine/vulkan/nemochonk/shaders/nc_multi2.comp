@@ -1,0 +1,118 @@
+// nc_multi2.comp - the routed experts of one decode token on AMD: a one-row product over up to 20 items with their own weights / codec
+// (the items nc_moe_prep.comp builds): item i: y_i[n] = W_i[n] . x_i, N and K shared by the items of one launch (N % 32 == 0, K % 256 == 0).
+// Workgroup (x, y): rows [32 x, 32 x + 32) of item y; each of its 8 subgroups (32 lanes, the pipeline pins 32) takes 4 rows.  A step is 256
+// weights of a row: lane l takes weights [8 l, 8 l + 8) - one E8P (index, sign) pair, one S3_K pair of low bytes and its high byte, or four
+// MXFP4 bytes - so a subgroup's loads of a row are one contiguous run.  The step's activations are loaded once for the 4 rows, every row's
+// loads of the step are issued before its math, and the E8P magnitudes and the u/255 table come from shared memory.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+struct Item { uint64_t W; uint64_t x; uint64_t y; int code; int pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Items { Item it[]; };
+layout(push_constant) uniform P {
+    uint64_t items, e8p, d255;
+    int nitems, N, K, pad;
+} p;
+
+shared uint s_e8p[512];
+shared float s_d255[256];
+
+const int RW = 4;   // rows a subgroup
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 512u; i += 256u) s_e8p[i] = U32(p.e8p).v[i];
+    s_d255[tid] = F32(p.d255).v[tid];
+    barrier();
+    const Item m = Items(p.items).it[gl_WorkGroupID.y];
+    const uint l = gl_SubgroupInvocationID;
+    const uint N = uint(p.N), K = uint(p.K);
+    const uint n0 = gl_WorkGroupID.x * 32u + gl_SubgroupID * uint(RW);
+    const uint nsb = K >> 8u;
+    float acc[RW];
+    [[unroll]] for (int r = 0; r < RW; ++r) acc[r] = 0.0;
+    if (m.code == C_E8P) {
+        for (uint i = 0u; i < nsb; ++i) {
+            const uint64_t xa = m.x + uint64_t((i * 256u + 8u * l) * 4u);
+            const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
+            uint w[RW], dh[RW], sc[RW];
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint64_t bp = m.W + uint64_t(((n0 + uint(r)) * nsb + i) * 70u);
+                w[r] = u16_at(bp + uint64_t(6u + 2u * l));
+                dh[r] = u16_at(bp);
+                sc[r] = u8_at(bp + uint64_t(2u + (l >> 3u)));
+            }
+            const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint idx8 = w[r] & 255u, sgn8 = w[r] >> 8u;
+                const uint mlo = s_e8p[idx8 * 2u], mhi = s_e8p[idx8 * 2u + 1u];
+                float s = 0.0;
+                [[unroll]] for (int k = 0; k < 8; ++k) {
+                    const uint mag = ((k < 4 ? mlo : mhi) >> (8 * (k & 3))) & 255u;
+                    s += float(mag) * xsign(xv[k], (sgn8 >> k) & 1u);
+                }
+                acc[r] += s * (unpackHalf2x16(dh[r]).x * s_d255[sc[r]]);
+            }
+        }
+    } else if (m.code == C_S3K) {
+        for (uint i = 0u; i < nsb; ++i) {
+            const uint64_t xa = m.x + uint64_t((i * 256u + 8u * l) * 4u);
+            const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
+            uint lo[RW], hi[RW], dh[RW], sc[RW];
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint64_t bp = m.W + uint64_t(((n0 + uint(r)) * nsb + i) * 102u);
+                lo[r] = u16_at(bp + uint64_t(6u + 2u * l));
+                hi[r] = u8_at(bp + uint64_t(70u + l));
+                dh[r] = u16_at(bp);
+                sc[r] = u8_at(bp + uint64_t(2u + (l >> 3u)));
+            }
+            const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+            const float sx = ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                float s = 0.0;
+                [[unroll]] for (int k = 0; k < 8; ++k) s += float(((lo[r] >> (2 * k)) & 3u) | (((hi[r] >> k) & 1u) << 2)) * xv[k];
+                acc[r] += (s - 3.5 * sx) * (unpackHalf2x16(dh[r]).x * s_d255[sc[r]]);
+            }
+        }
+    } else if (m.code == C_MXFP4) {
+        const uint64_t sbase = m.W + uint64_t(N) * uint64_t(K >> 1u);
+        for (uint i = 0u; i < nsb; ++i) {
+            const uint64_t xa = m.x + uint64_t((i * 256u + 8u * l) * 4u);
+            const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
+            uint q[RW], e[RW];
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint n = n0 + uint(r);
+                q[r] = U32(m.W + uint64_t(n * (K >> 1u) + i * 128u + 4u * l)).v[0];
+                e[r] = u8_at(sbase + uint64_t(n * (K >> 5u) + i * 8u + (l >> 2u)));
+            }
+            const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                float s = 0.0;
+                [[unroll]] for (int k = 0; k < 8; ++k) s += mx_half((q[r] >> (4 * k)) & 15u) * xv[k];
+                acc[r] += s * (ue8m0(e[r]) * 16384.0);
+            }
+        }
+    } else {
+        // other codecs: per element (sb_weight), 8 weights a lane and step
+        for (uint i = 0u; i < nsb; ++i) {
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint n = n0 + uint(r);
+                float s = 0.0;
+                if (m.code == C_BF16) {
+                    for (int k = 0; k < 8; ++k) s += bf16f(u16_at(m.W + uint64_t((n * K + i * 256u + 8u * l + uint(k)) * 2u))) * F32(m.x).v[i * 256u + 8u * l + uint(k)];
+                } else if (m.code == C_F32) {
+                    for (int k = 0; k < 8; ++k) s += F32(m.W).v[n * K + i * 256u + 8u * l + uint(k)] * F32(m.x).v[i * 256u + 8u * l + uint(k)];
+                } else {
+                    const uint64_t bp = m.W + uint64_t((n * nsb + i) * uint(sb_bytes(m.code)));
+                    const float eff = half_at(bp) * s_d255[u8_at(bp + uint64_t(2u + (l >> 3u)))];
+                    for (int k = 0; k < 8; ++k) s += sb_weight(m.code, bp + 6u, int(8u * l) + k, eff, p.e8p) * F32(m.x).v[i * 256u + 8u * l + uint(k)];
+                }
+                acc[r] += s;
+            }
+        }
+    }
+    [[unroll]] for (int r = 0; r < RW; ++r) {
+        const float s = subgroupAdd(acc[r]);
+        if (l == 0u) F32(m.y).v[n0 + uint(r)] = s;
+    }
+}
