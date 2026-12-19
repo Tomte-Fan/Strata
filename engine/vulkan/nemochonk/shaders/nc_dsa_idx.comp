@@ -12,7 +12,7 @@ layout(push_constant) uniform P {
     int past, k, mode, t0;
 } p;
 shared int hist[256];
-shared int scan[1024];
+shared int part[64];   // subgroup totals (32 subgroups of 32: the pipeline pins 32)
 shared int misc[8];
 
 uint skey(uint64_t sc, int j) {
@@ -57,14 +57,21 @@ void main() {
             if ((kk & pmask) == prefix) atomicAdd(hist[(kk >> shift) & 255u], 1);
         }
         barrier();
-        if (tid == 0) {
-            int cum = 0, bin = 255;
-            for (; bin >= 0; --bin) {
-                if (cum + hist[bin] >= remaining) break;
-                cum += hist[bin];
+        // the bin holding the remaining-th largest key: counts from the top bin down, summed by subgroup scans (8 subgroups of 32)
+        int hv = 0, hinc = 0;
+        if (tid < 256) {
+            hv = hist[255 - tid];
+            hinc = subgroupInclusiveAdd(hv);
+            if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) part[gl_SubgroupID] = hinc;
+        }
+        barrier();
+        if (tid < 256) {
+            for (uint i = 0u; i < gl_SubgroupID; ++i) hinc += part[i];
+            const int hexc = hinc - hv;
+            if (hexc < remaining && hinc >= remaining) {
+                misc[0] = 255 - tid;
+                misc[1] = remaining - hexc;
             }
-            misc[0] = bin;
-            misc[1] = remaining - cum;
         }
         barrier();
         const int bin = misc[0];
@@ -82,26 +89,26 @@ void main() {
         cgt += kk > thr ? 1 : 0;
         ceq += kk == thr ? 1 : 0;
     }
-    scan[tid] = cgt;
-    barrier();
-    for (int off = 1; off < 1024; off <<= 1) {
-        const int v = tid >= off ? scan[tid - off] : 0;
-        barrier();
-        scan[tid] += v;
-        barrier();
+    // exclusive scans of both counts over the 1024 segments: within each subgroup, then over the 32 subgroup totals
+    const uint sg = gl_SubgroupID, ns = gl_NumSubgroups;
+    int gx = subgroupExclusiveAdd(cgt), ex = subgroupExclusiveAdd(ceq);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+        part[sg] = gx + cgt;
+        part[32u + sg] = ex + ceq;
     }
-    const int gt_before = scan[tid] - cgt;
-    const int gt_total = scan[1023];
     barrier();
-    scan[tid] = ceq;
-    barrier();
-    for (int off = 1; off < 1024; off <<= 1) {
-        const int v = tid >= off ? scan[tid - off] : 0;
-        barrier();
-        scan[tid] += v;
-        barrier();
+    if (sg == 0u) {
+        const uint li = gl_SubgroupInvocationID;
+        const int a = li < ns ? part[li] : 0, b = li < ns ? part[32u + li] : 0;
+        const int ae = subgroupExclusiveAdd(a), be = subgroupExclusiveAdd(b);
+        const int at = subgroupAdd(a);
+        if (li < ns) { part[li] = ae; part[32u + li] = be; }
+        if (li == 0u) misc[2] = at;
     }
-    const int eq_before = scan[tid] - ceq;
+    barrier();
+    const int gt_before = gx + part[sg];
+    const int gt_total = misc[2];
+    const int eq_before = ex + part[32u + sg];
     int pg = gt_before, pe = gt_total + eq_before;
     const uint64_t o = p.sel + uint64_t(t) * uint64_t(k) * 4u;
     for (int j = j0; j < j1; ++j) {

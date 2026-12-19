@@ -30,10 +30,36 @@ layout(push_constant) uniform P {
     int N, K;
 } p;
 
+#ifndef GU
+#define GU 1
+#endif
+
 #if GCODE == 30
 const uint E = 16u;
+// 16 int8 weights (a uvec4) . x[k .. k + 16)
+float dot_s8(uvec4 w, uint k) {
+    float s0 = 0.0;
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        const vec4 x = XV4((k >> 2u) + uint(j));
+        const int u = int(w[j]);
+        s0 += float(bitfieldExtract(u, 0, 8)) * x.x + float(bitfieldExtract(u, 8, 8)) * x.y +
+              float(bitfieldExtract(u, 16, 8)) * x.z + float(bitfieldExtract(u, 24, 8)) * x.w;
+    }
+    return s0;
+}
 #else
 const uint E = 8u;
+// 8 bf16 weights (a uvec4) . x[k .. k + 8)
+float dot_bf16(uvec4 w, uint k) {
+    const vec4 xa4 = XV4((k >> 2u)), xb4 = XV4((k >> 2u) + 1u);
+    const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+    float pr = 0.0;
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        const uint u = w[j];
+        pr += uintBitsToFloat(u << 16) * xv[2 * j] + uintBitsToFloat(u & 0xFFFF0000u) * xv[2 * j + 1];
+    }
+    return pr;
+}
 #endif
 
 void main() {
@@ -77,43 +103,45 @@ void main() {
     [[unroll]] for (int r = 0; r < GR; ++r) acc[r] = 0.0;
 #if GCODE == 30
     const uint64_t scb = p.W + uint64_t(N) * uint64_t(K);
-    for (uint s = 0u; s < ns; ++s) {
-        const uint k = s * (32u * E) + l * E;
-        uvec4 wv[GR];
-        float sv[GR];
-        [[unroll]] for (int r = 0; r < GR; ++r) {
-            wv[r] = U32x4(p.W + uint64_t((n0 + uint(r)) * K + k)).v[0];
-            sv[r] = float(F16(scb + uint64_t(((n0 + uint(r)) * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
-        }
-        const vec4 x0 = XV4((k >> 2u)), x1 = XV4((k >> 2u) + 1u), x2 = XV4((k >> 2u) + 2u), x3 = XV4((k >> 2u) + 3u);
-        [[unroll]] for (int r = 0; r < GR; ++r) {
-            float s0 = 0.0;
-            const vec4 xs[4] = vec4[4](x0, x1, x2, x3);
-            [[unroll]] for (int j = 0; j < 4; ++j) {
-                const int u = int(wv[r][j]);
-                s0 += float(bitfieldExtract(u, 0, 8)) * xs[j].x + float(bitfieldExtract(u, 8, 8)) * xs[j].y +
-                      float(bitfieldExtract(u, 16, 8)) * xs[j].z + float(bitfieldExtract(u, 24, 8)) * xs[j].w;
-            }
-            acc[r] += s0 * sv[r];
-        }
-    }
-#else
-    for (uint s = 0u; s < ns; ++s) {
-        const uint k = s * (32u * E) + l * E;
-        uvec4 wv[GR];
-        [[unroll]] for (int r = 0; r < GR; ++r) wv[r] = U32x4(p.W + uint64_t(((n0 + uint(r)) * K + k) * 2u)).v[0];
-        const vec4 xa4 = XV4((k >> 2u)), xb4 = XV4((k >> 2u) + 1u);
-        const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
-        [[unroll]] for (int r = 0; r < GR; ++r) {
-            float pr = 0.0;
-            [[unroll]] for (int j = 0; j < 4; ++j) {
-                const uint u = wv[r][j];
-                pr += uintBitsToFloat(u << 16) * xv[2 * j] + uintBitsToFloat(u & 0xFFFF0000u) * xv[2 * j + 1];
-            }
-            acc[r] += pr;
-        }
-    }
 #endif
+    // GU steps' loads are issued before their math (an RX 6900 XT needs more bytes in flight than one step's per subgroup)
+    uint s = 0u;
+    for (; s + uint(GU) <= ns; s += uint(GU)) {
+        uvec4 wv[GU * GR];
+#if GCODE == 30
+        float sv[GU * GR];
+#endif
+        [[unroll]] for (int u = 0; u < GU; ++u) {
+            const uint k = (s + uint(u)) * (32u * E) + l * E;
+            [[unroll]] for (int r = 0; r < GR; ++r) {
+#if GCODE == 30
+                wv[u * GR + r] = U32x4(p.W + uint64_t((n0 + uint(r)) * K + k)).v[0];
+                sv[u * GR + r] = float(F16(scb + uint64_t(((n0 + uint(r)) * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
+#else
+                wv[u * GR + r] = U32x4(p.W + uint64_t(((n0 + uint(r)) * K + k) * 2u)).v[0];
+#endif
+            }
+        }
+        [[unroll]] for (int u = 0; u < GU; ++u) {
+            const uint k = (s + uint(u)) * (32u * E) + l * E;
+#if GCODE == 30
+            [[unroll]] for (int r = 0; r < GR; ++r) acc[r] += dot_s8(wv[u * GR + r], k) * sv[u * GR + r];
+#else
+            [[unroll]] for (int r = 0; r < GR; ++r) acc[r] += dot_bf16(wv[u * GR + r], k);
+#endif
+        }
+    }
+    for (; s < ns; ++s) {
+        const uint k = s * (32u * E) + l * E;
+        [[unroll]] for (int r = 0; r < GR; ++r) {
+#if GCODE == 30
+            const uvec4 w = U32x4(p.W + uint64_t((n0 + uint(r)) * K + k)).v[0];
+            acc[r] += dot_s8(w, k) * float(F16(scb + uint64_t(((n0 + uint(r)) * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
+#else
+            acc[r] += dot_bf16(U32x4(p.W + uint64_t(((n0 + uint(r)) * K + k) * 2u)).v[0], k);
+#endif
+        }
+    }
     [[unroll]] for (int r = 0; r < GR; ++r) {
         const float s = subgroupAdd(acc[r]);
         if (l == 0u && n0 + uint(r) < N) F32(p.Y).v[n0 + uint(r)] = s;

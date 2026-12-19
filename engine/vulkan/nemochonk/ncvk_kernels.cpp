@@ -83,12 +83,16 @@ bool gemv1(Stream q, int code, const uint8_t* W, int N, int K, const float* X, f
     static const int force_r = std::getenv("NCVK_G1R") ? std::atoi(std::getenv("NCVK_G1R")) : 0;
     const int E = code == C_S8R ? 16 : 8;
     if (off || (code != C_S8R && code != C_BF16) || K % (32 * E) != 0 || (fwht && K > 4096)) return false;
-    int R = (N >= 65536 || N <= 1024) ? 1 : 2;  // RX 7900 XTX, --bench-gemv: R 2 best from 3072 to 18528 rows, R 1 for the output (262144) and N <= 1024
+    // --bench-gemv past the Infinity Cache, RX 6900 XT and RX 7900 XTX: one row a subgroup with 4 steps of loads in flight is the best or
+    // ties at every shape of the model (S8R 4096x4096: 78 -> 57 us on the 6900, 31 -> 21 us on the XTX; BF16 4096x4096 on the 6900 2x)
+    int R = 1;
     if (force_r == 1 || force_r == 2 || force_r == 4) R = force_r;
     while (N % R) R >>= 1;
-    static vk::Pipeline pp[3][2][5] = {};
-    vk::Pipeline& p = pp[fm][code == C_S8R][R];
-    if (!p) p = pipe((std::string(fm == 2 ? "nc_g1fr_" : fm == 1 ? "nc_g1f_" : "nc_g1_") + std::to_string(code) + "_r" + std::to_string(R)).c_str());
+    static const int U = std::getenv("NCVK_G1U") ? std::atoi(std::getenv("NCVK_G1U")) : 4;
+    const bool u4 = U == 4;
+    static vk::Pipeline pp[2][3][2][5] = {};
+    vk::Pipeline& p = pp[u4][fm][code == C_S8R][R];
+    if (!p) p = pipe((std::string(fm == 2 ? "nc_g1fr_" : fm == 1 ? "nc_g1f_" : "nc_g1_") + std::to_string(code) + "_r" + std::to_string(R) + (u4 ? "_u4" : "")).c_str());
     struct { uint64_t W, X, Y; int32_t N, K; } pc{addr(W), addr(X), addr(Y), N, K};
     launch(q, p, pc, cdiv(static_cast<size_t>(N / R), 4));
     return true;
@@ -140,26 +144,33 @@ void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, fl
     }
 }
 
+// the prompt GEMMs: on the matrix cores (nc_mm), else in FP16 dot2 (nc_mm_d2: RDNA2; NCVK_NO_MM_D2=1 leaves it off), else none (the
+// tile paths: nc_grouped, nc_s8r)
+static bool mm_cm() {
+    static const bool c = vk::device_has_coopmat(false, true);
+    return c;
+}
 bool mm_ok() {
-    static const bool ok = vk::device_has_coopmat(false, true) && !std::getenv("NCVK_NO_MM");
+    static const bool ok = !std::getenv("NCVK_NO_MM") && (mm_cm() || (vk::device_has_mixed_dot2() && !std::getenv("NCVK_NO_MM_D2")));
     return ok;
 }
+#define MMPIPE(var, suffix) static const vk::Pipeline var = pipe((std::string(mm_cm() ? "nc_mm_" : "nc_mm_d2_") + (suffix)).c_str())
 namespace {
 struct PcMm { uint64_t x, w, y, tiles, ymap, e8p, d255; int32_t T, N, K, ntiles; };
 }
 bool mm_dense(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int T) {
     if (!mm_ok() || T < 16 || K % 32 != 0 || (code != C_S8R && code != C_BF16)) return false;
-    PIPE(p30, "nc_mm_d30");
-    PIPE(p16, "nc_mm_d16");
+    MMPIPE(p30, "d30");
+    MMPIPE(p16, "d16");
     PcMm pc{addr(X), addr(W), addr(Y), 0, 0, g_e8p, g_d255, T, N, K, 0};
     launch(q, code == C_S8R ? p30 : p16, pc, cdiv(static_cast<size_t>(N), 128), cdiv(static_cast<size_t>(T), 128));
     return true;
 }
 void mm_grouped(Stream q, int code, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap) {
     if (ntiles <= 0) return;
-    PIPE(p3, "nc_mm_g3");
-    PIPE(p7, "nc_mm_g7");
-    PIPE(p9, "nc_mm_g9");
+    MMPIPE(p3, "g3");
+    MMPIPE(p7, "g7");
+    MMPIPE(p9, "g9");
     PcMm pc{addr(X), 0, addr(Y), addr(tiles), ymap ? addr(ymap) : 0, g_e8p, g_d255, 0, N, K, ntiles};
     const vk::Pipeline p = code == C_E8P ? p7 : code == C_S3K ? p3 : code == C_MXFP4 ? p9 : nullptr;
     if (!p) { std::fprintf(stderr, "ncvk: mm_grouped of codec %d\n", code); std::exit(1); }
@@ -204,6 +215,14 @@ void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K) {
     struct { uint64_t items, e8p, d255; int32_t nitems, N, K, pad; } pc{addr(items), g_e8p, g_d255, nitems, N, K, g_multi_lc ? 1 : 0};
     static const bool old = std::getenv("NCVK_OLD_MULTI2") != nullptr;
     if (!old && N % 32 == 0) {  // nc_multi2: a subgroup per 4 rows, 32 rows a workgroup
+        // k split over the workgroup's 8 subgroups, 4 rows a workgroup, from K 2048 (w2: K 4096, N 768; 4096 + 64 decode, ms a step:
+        // RX 6900 XT 21.45 -> 20.1-20.6, RX 7900 XTX 11.90 -> 11.45-11.59; for w1 (K 768) it was slower).  NCVK_MULTI_KS_K sets the K.
+        static const int ks_min_k = std::getenv("NCVK_MULTI_KS_K") ? std::atoi(std::getenv("NCVK_MULTI_KS_K")) : 2048;
+        if (K >= ks_min_k) {
+            PIPE(pks, "nc_multi2_ks");
+            launch(q, pks, pc, static_cast<uint32_t>(N / 4), static_cast<uint32_t>(nitems));
+            return;
+        }
         PIPE(pm2, "nc_multi2");
         launch(q, pm2, pc, static_cast<uint32_t>(N / 32), static_cast<uint32_t>(nitems));
         return;

@@ -67,7 +67,7 @@ void Engine::moe_layer(int lid, int Tn) {
     if (dasync) {
         // a missed expert goes into the step's VRAM scratch ring first (27 GB/s by nc_copy; the expert GEMV reads pinned RAM at ~14)
         static const bool ring_on = !std::getenv("NCVK_NO_RING");
-        const MissRing ring{ring_ents, scratch[0], ring_cnt, hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(kScratch),
+        const MissRing ring{ring_ents, scratch[0], ring_cnt, hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(nring),
                             static_cast<uint32_t>(scratch_bytes)};
         const bool use_ring = ring_on && ring_ents && ring_cnt;
         moe_prep_items(q, ridx, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d, use_ring ? &ring : nullptr);
