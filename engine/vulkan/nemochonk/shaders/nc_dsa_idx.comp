@@ -1,0 +1,112 @@
+// nc_dsa_idx.comp - the DSA lightning indexer (ncsy dsa_scores / dsa_topk):
+//   mode 0 scores[t][j] = sum_h relu(qi[t][h] . IK[j]) * wi[t][h] for j < past + t + 1 (rows padded to `stride`); one cluster per key,
+//          tokens on the y grid axis.  qi [T][4][128], wi [T][4], IK [ctx][128]
+//   mode 1 top-k (k = 2048) of scores[t][0..n_t) for tokens with n_t > k: a radix select of the k-th largest key, then every key above it
+//          and the first `remaining` equal to it (lowest indices), positions by exclusive scans.  One work-group of 1024 per token.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 1024) in;
+layout(push_constant) uniform P {
+    uint64_t qi, wi, IK, scores, sel;
+    uint stride;
+    int past, k, mode, t0;
+} p;
+shared int hist[256];
+shared int scan[1024];
+shared int misc[8];
+
+uint skey(uint64_t sc, int j) {
+    const uint b = floatBitsToUint(F32(sc).v[j]);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    if (p.mode == 0) {
+        const int t = p.t0 + int(gl_WorkGroupID.y);
+        const int j = int(gl_GlobalInvocationID.x) >> 4;
+        const int l = NC_LANE;
+        if (j >= p.past + t + 1) return;
+        const uint64_t kr = p.IK + uint64_t(j) * 512u;
+        float k8[8];
+        for (int e = 0; e < 8; ++e) k8[e] = F32(kr).v[l + 16 * e];
+        const uint64_t qt = p.qi + uint64_t(t) * 2048u;
+        float tot = 0.0;
+        for (int hh = 0; hh < 4; ++hh) {
+            float d = 0.0;
+            for (int e = 0; e < 8; ++e) d += F32(qt).v[hh * 128 + l + 16 * e] * k8[e];
+            d = NC_RED16(d);
+            tot += (d > 0.0 ? d : 0.0) * F32(p.wi).v[t * 4 + hh];
+        }
+        if (l == 0) F32(p.scores + (uint64_t(t) * uint64_t(p.stride) + uint64_t(j)) * 4u).v[0] = tot;
+        return;
+    }
+    const int t = int(gl_WorkGroupID.x);
+    const int k = p.k;
+    const int n = p.past + t + 1;
+    if (n <= k) return;
+    const uint64_t sc = p.scores + uint64_t(t) * uint64_t(p.stride) * 4u;
+    uint prefix = 0u, pmask = 0u;
+    int remaining = k;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        if (tid < 256) hist[tid] = 0;
+        barrier();
+        for (int j = tid; j < n; j += 1024) {
+            const uint kk = skey(sc, j);
+            if ((kk & pmask) == prefix) atomicAdd(hist[(kk >> shift) & 255u], 1);
+        }
+        barrier();
+        if (tid == 0) {
+            int cum = 0, bin = 255;
+            for (; bin >= 0; --bin) {
+                if (cum + hist[bin] >= remaining) break;
+                cum += hist[bin];
+            }
+            misc[0] = bin;
+            misc[1] = remaining - cum;
+        }
+        barrier();
+        const int bin = misc[0];
+        remaining = misc[1];
+        prefix |= uint(bin) << shift;
+        pmask |= 0xFFu << shift;
+        barrier();
+    }
+    const uint thr = prefix;
+    const int seg = (n + 1023) / 1024;
+    const int j0 = tid * seg, j1 = min(n, j0 + seg);
+    int cgt = 0, ceq = 0;
+    for (int j = j0; j < j1; ++j) {
+        const uint kk = skey(sc, j);
+        cgt += kk > thr ? 1 : 0;
+        ceq += kk == thr ? 1 : 0;
+    }
+    scan[tid] = cgt;
+    barrier();
+    for (int off = 1; off < 1024; off <<= 1) {
+        const int v = tid >= off ? scan[tid - off] : 0;
+        barrier();
+        scan[tid] += v;
+        barrier();
+    }
+    const int gt_before = scan[tid] - cgt;
+    const int gt_total = scan[1023];
+    barrier();
+    scan[tid] = ceq;
+    barrier();
+    for (int off = 1; off < 1024; off <<= 1) {
+        const int v = tid >= off ? scan[tid - off] : 0;
+        barrier();
+        scan[tid] += v;
+        barrier();
+    }
+    const int eq_before = scan[tid] - ceq;
+    int pg = gt_before, pe = gt_total + eq_before;
+    const uint64_t o = p.sel + uint64_t(t) * uint64_t(k) * 4u;
+    for (int j = j0; j < j1; ++j) {
+        const uint kk = skey(sc, j);
+        if (kk > thr) I32(o).v[pg++] = j;
+        else if (kk == thr) { if (pe - gt_total < remaining) I32(o).v[pe] = j; ++pe; }
+    }
+}

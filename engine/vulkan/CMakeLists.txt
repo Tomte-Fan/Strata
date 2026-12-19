@@ -128,6 +128,12 @@ target_link_libraries(strata_gpu_vulkan PUBLIC strata_shaders ${Vulkan_LIBRARIES
 # order compiles on its own)
 add_dependencies(strata_gpu_vulkan strata_shader_headers)
 
+# strata-nemochonk on Vulkan (nemochonk/): the NemoChonk-Nano-95B-A7B engine, a program of its own
+option(STRATA_VK_NEMOCHONK "Build strata-nemochonk, the NemoChonk engine on Vulkan" OFF)
+if(STRATA_VK_NEMOCHONK)
+  add_subdirectory(nemochonk)
+endif()
+
 find_package(Threads REQUIRED)
 
 # ---- the quant layer (Metal's OWN-2N block, x86 tier on) ------------------------------------------------

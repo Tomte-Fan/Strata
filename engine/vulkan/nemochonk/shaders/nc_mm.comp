@@ -1,0 +1,239 @@
+// nc_mm.comp - the prompt's products on the matrix cores (VK_KHR_cooperative_matrix, 16x16x16 float16 -> float32), with the weight
+// decoded from its storage codec into shared memory on the way: no dequantized copy of any weight exists.
+//
+//   dense   (GROUPED 0): Y[T][N] = X[T][K] . W[N][K]^T                       (trunk: S8R, BF16)
+//   grouped (GROUPED 1): per tile i: Y[ymap(row0 + r)][n] = X[row0 + r] . W_i[n]   r < nrows   (routed experts: E8P, S3_K, MXFP4)
+//
+// X and Y are FP32 (X is turned into FP16 as it is staged: the activations these products take are normed or relu2-clamped, inside
+// FP16's normal range).  WCODE picks the codec at build time (one module per codec, the tiles of one launch share it).
+// The structure is pf_gemm_cm.comp's: 256 invocations = 8 subgroups of 32 (the pipeline pins 32), BM x 128 outputs a workgroup, k in
+// steps of 32 staged as rows of 32 halves in one shared buffer, the next two steps' global loads in registers.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef WCODE
+#define WCODE 30
+#endif
+#ifndef GROUPED
+#define GROUPED 0
+#endif
+
+layout(push_constant) uniform Pc {
+    uint64_t x, w, y, tiles, ymap, e8p, d255;
+    int T, N, K, ntiles;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer V2 { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer V1 { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 2) buffer H1 { uint16_t v; };
+layout(buffer_reference, std430, buffer_reference_align = 1) buffer B1 { uint8_t v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F4 { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32s { float f; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32s { int v; };
+struct Tile { uint64_t W; int code, row0, nrows, pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Tiles { Tile t[]; };
+
+#if GROUPED
+const uint BM = 64u;
+#else
+const uint BM = 128u;
+#endif
+const uint BN = 128u, BK = 32u;
+const uint RS = BK / 8u + 1u;
+const uint ROWS = BM + BN;
+const uint BUF = ROWS * RS;
+const uint SGM = BM / 64u, SGN = 8u / SGM;
+const uint WN = BN / SGN;
+const uint FM = 4u, FN = WN / 16u;
+const uint NL = ROWS * 4u / 256u;
+
+shared uvec4 sh[BUF];
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+uint bf2h(uint w) { return packHalf2x16(vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xFFFF0000u))); }
+uvec4 pack8(float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7) {
+    return uvec4(packHalf2x16(vec2(a0, a1)), packHalf2x16(vec2(a2, a3)), packHalf2x16(vec2(a4, a5)), packHalf2x16(vec2(a6, a7)));
+}
+float h2f(uint h) { return unpackHalf2x16(h).x; }
+
+// 8 weights of row n at k (k % 8 == 0) as FP16; W = the matrix base, N its rows
+uvec4 wfetch(uint64_t W, uint N, uint K, uint n, uint k) {
+#if WCODE == 16
+    const uvec4 q = V4(W + uint64_t((n * K + k) * 2u)).v;
+    return uvec4(bf2h(q.x), bf2h(q.y), bf2h(q.z), bf2h(q.w));
+#elif WCODE == 30
+    // S8R: int8 [N][K], then fp16 scales [N][K/64]
+    const uvec2 q = V2(W + uint64_t(n) * uint64_t(K) + uint64_t(k)).v;
+    const float s = h2f(uint(H1(W + uint64_t(N) * uint64_t(K) + uint64_t((n * (K >> 6u) + (k >> 6u)) * 2u)).v));
+    const ivec4 a = ivec4(bitfieldExtract(int(q.x), 0, 8), bitfieldExtract(int(q.x), 8, 8), bitfieldExtract(int(q.x), 16, 8), bitfieldExtract(int(q.x), 24, 8));
+    const ivec4 b = ivec4(bitfieldExtract(int(q.y), 0, 8), bitfieldExtract(int(q.y), 8, 8), bitfieldExtract(int(q.y), 16, 8), bitfieldExtract(int(q.y), 24, 8));
+    return pack8(float(a.x) * s, float(a.y) * s, float(a.z) * s, float(a.w) * s, float(b.x) * s, float(b.y) * s, float(b.z) * s, float(b.w) * s);
+#elif WCODE == 9
+    // MXFP4: nibbles [N][K/2], then e8m0 scales [N][K/32]
+    const uint q = V1(W + uint64_t(n) * uint64_t(K >> 1u) + uint64_t(k >> 1u)).v;
+    const uint e = uint(B1(W + uint64_t(N) * uint64_t(K >> 1u) + uint64_t(n * (K >> 5u) + (k >> 5u))).v);
+    // E2M1 codes as FP16 bit patterns times 2^-14 (mx_half), the scale 2^(e-127) times 2^14 folded into one multiply
+    const float s = ldexp(1.0, int(e) - 113);
+    float v[8];
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uint nb = (q >> (4 * j)) & 15u;
+        v[j] = float(uint16BitsToFloat16(uint16_t(((nb & 7u) << 9) | ((nb & 8u) << 12)))) * s;
+    }
+    return pack8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+#else
+    // superblock codecs: [N][K/256] blocks of sb bytes: fp16 D, u8 scales of the four 64-groups, payload at byte 6
+#if WCODE == 7
+    const uint SB = 70u;
+#else
+    const uint SB = 102u;
+#endif
+    const uint t0 = k & 255u;
+    const uint64_t bp = W + uint64_t(n * (K >> 8u) + (k >> 8u)) * uint64_t(SB);
+    const float eff = h2f(uint(H1(bp).v)) * (float(uint(B1(bp + uint64_t(2u + (t0 >> 6u))).v)) / 255.0);
+    const uint64_t pl = bp + 6u;
+    float v[8];
+#if WCODE == 7
+    // E2P lattice: per 8 weights an index byte (8 magnitudes in the table) and a sign byte
+    const uint w = uint(H1(pl + uint64_t(t0 >> 2u)).v);
+    const uint idx8 = w & 255u, sgn8 = w >> 8u;
+    const uvec2 mg = V2(pc.e8p + uint64_t(idx8 * 8u)).v;
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uint mag = ((j < 4 ? mg.x : mg.y) >> (8 * (j & 3))) & 255u;
+        v[j] = eff * (((sgn8 >> j) & 1u) != 0u ? -float(mag) : float(mag));
+    }
+#else
+    // S3_K: 2-bit lows (4 a byte), then the high bits (8 a byte) at payload + 64
+    const uint lo = uint(H1(pl + uint64_t(t0 >> 2u)).v);
+    const uint hi = uint(B1(pl + 64u + uint64_t(t0 >> 3u)).v);
+    [[unroll]] for (int j = 0; j < 8; ++j) {
+        const uint q = ((lo >> (2 * j)) & 3u) | (((hi >> j) & 1u) << 2);
+        v[j] = eff * (float(q) - 3.5);
+    }
+#endif
+    return pack8(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+#endif
+}
+
+uvec4 xfetch(uint row, uint k, uint K) {
+    const uint64_t a = pc.x + uint64_t(row) * uint64_t(K) * 4u + uint64_t(k) * 4u;
+    const vec4 p = F4(a).v, q = F4(a + 16u).v;
+    return pack8(p.x, p.y, p.z, p.w, q.x, q.y, q.z, q.w);
+}
+
+// tile state (grouped) or the dense block
+uint g_row0, g_nrows;
+uint64_t g_W;
+
+uvec4 fetch(uint r, uint c, uint k0) {
+    const uint k = k0 + c * 8u;
+    const uint K = uint(pc.K);
+    if (k >= K) return uvec4(0u);
+    if (r < BM) {
+        if (r >= g_nrows) return uvec4(0u);
+        return xfetch(g_row0 + r, k, K);
+    }
+    const uint n = gl_WorkGroupID.x * BN + (r - BM);
+    if (n >= uint(pc.N)) return uvec4(0u);
+    return wfetch(g_W, uint(pc.N), K, n, k);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint K = uint(pc.K);
+    const uint sg = gl_SubgroupID;
+    const uint wm = sg / SGN, wn = sg % SGN;
+#if GROUPED
+    const Tile tl = Tiles(pc.tiles).t[gl_WorkGroupID.y];
+    g_W = tl.W;
+    g_row0 = uint(tl.row0);
+    g_nrows = uint(tl.nrows);
+#else
+    g_W = pc.w;
+    g_row0 = gl_WorkGroupID.y * BM;
+    g_nrows = uint(min(int(BM), pc.T - int(g_row0)));
+#endif
+
+    ACC acc[FM][FN];
+    [[unroll]] for (uint i = 0u; i < FM; ++i)
+        [[unroll]] for (uint j = 0u; j < FN; ++j) acc[i][j] = ACC(0.0);
+
+    const uint ns = (K + BK - 1u) / BK;
+    uvec4 ra[NL], rb[NL];
+    [[unroll]] for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        ra[l] = fetch(idx >> 2u, idx & 3u, 0u);
+        rb[l] = fetch(idx >> 2u, idx & 3u, BK);
+    }
+    for (uint s = 0u; s < ns; ++s) {
+        if (s > 0u) barrier();
+        if ((s & 1u) == 0u) {
+            [[unroll]] for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                sh[(idx >> 2u) * RS + (idx & 3u)] = ra[l];
+                ra[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+            }
+        } else {
+            [[unroll]] for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                sh[(idx >> 2u) * RS + (idx & 3u)] = rb[l];
+                rb[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < BK / 8u; kk += 2u) {
+            MATA a[FM];
+            MATB b[FN];
+            [[unroll]] for (uint i = 0u; i < FM; ++i)
+                coopMatLoad(a[i], sh, (wm * 64u + i * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint j = 0u; j < FN; ++j)
+                coopMatLoad(b[j], sh, (BM + wn * WN + j * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < FM; ++i)
+                [[unroll]] for (uint j = 0u; j < FN; ++j) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
+        }
+    }
+    barrier();
+
+    const uint N = uint(pc.N);
+    for (uint i = 0u; i < FM; ++i)
+        for (uint j = 0u; j < FN; ++j) {
+            const uint r0 = wm * 64u + i * 16u;     // the block's first row of the tile
+            const uint n0 = gl_WorkGroupID.x * BN + wn * WN + j * 16u;
+            if (r0 >= g_nrows || n0 >= N) continue;
+#if !GROUPED
+            if (r0 + 16u <= g_nrows && n0 + 16u <= N) {
+                coopMatStore(acc[i][j], F32(pc.y).f, (g_row0 + r0) * N + n0, N, gl_CooperativeMatrixLayoutRowMajor);
+                continue;
+            }
+#endif
+            coopMatStore(acc[i][j], sh, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = gl_SubgroupInvocationID; e < 256u; e += 32u) {
+                const uint r = r0 + (e >> 4u), n = n0 + (e & 15u);
+                if (r >= g_nrows || n >= N) continue;
+                uint orow = g_row0 + r;
+#if GROUPED
+                if (pc.ymap != 0ul) orow = uint(I32s(pc.ymap + uint64_t(orow) * 4u).v);
+#endif
+                F32s(pc.y + (uint64_t(orow) * uint64_t(N) + uint64_t(n)) * 4u).f = uintBitsToFloat(sh[sg * 64u + (e >> 2u)][e & 3u]);
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+}

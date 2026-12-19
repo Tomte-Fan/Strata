@@ -1,0 +1,96 @@
+#pragma once
+// ncvk_kernels.hpp - the kernels of the NemoChonk Vulkan engine (ncvk), host side: one function per kernel of the SYCL engine
+// (engine/src/nemochonk/sycl/ncsy/ncsy_kernels.hpp), same names and arguments, a gpu::Stream in place of the sycl::queue.  Each records a
+// dispatch of a shader of nemochonk/shaders on the stream; the stream is in order, as the SYCL engine's queue.  Pointers are the runtime's
+// device (or pinned host) pointers; the shaders read them through their device addresses (gpu::vulkan::device_address).
+#include <cstddef>
+#include <cstdint>
+
+#include "strata/gpu/runtime.hpp"
+
+namespace ncvk {
+
+using Stream = strata::gpu::Stream;
+
+// codec ids (same numbers as the .strata wire format; C_S8R is the engine's own repack of S8_K)
+enum : int { C_S2K = 2, C_S3K = 3, C_S4K = 4, C_S5K = 5, C_S6K = 6, C_E8P = 7, C_S8K = 8, C_MXFP4 = 9, C_BF16 = 16, C_F32 = 17, C_S8R = 30 };
+
+inline int sb_bytes(int code) {
+    switch (code) { case 2: return 70; case 3: return 102; case 4: return 134; case 5: return 166; case 6: return 198; case 7: return 70; case 8: return 262; default: return 0; }
+}
+inline size_t mat_bytes(int code, size_t rows, size_t cols) {
+    switch (code) {
+        case C_F32: return rows * cols * 4;
+        case C_BF16: return rows * cols * 2;
+        case C_MXFP4: return rows * cols / 2 + rows * cols / 32;
+        case C_S8R: return rows * cols + rows * (cols / 64) * 2;
+        default: return rows * (cols / 256) * (size_t)sb_bytes(code);
+    }
+}
+
+// the device tables: addresses, as the SYCL engine's hold USM pointers
+struct Tile {        // nc_grouped.comp
+    uint64_t W;
+    int32_t code, row0, nrows, pad;
+};
+static_assert(sizeof(Tile) == 24);
+struct MultiItem {   // nc_multi.comp / nc_moe_prep.comp
+    uint64_t W, x, y;
+    int32_t code, pad;
+};
+static_assert(sizeof(MultiItem) == 32);
+struct ExpDev {      // nc_moe_prep.comp: the device expert directory of the no-sync decode path
+    uint64_t ptr;
+    uint32_t w2_off;
+    uint8_t w1_code, w2_code, rot1, rot2;
+    uint8_t vram, pad[3];
+    uint32_t pad2;
+};
+static_assert(sizeof(ExpDev) == 24);
+
+// one-time setup: the E8P table and the exact u/255 table live in device memory the kernels read (called by Engine::load)
+void init(const uint8_t* e8p_dev);
+// the device address of a runtime pointer (device or pinned host memory); exits with a message for anything else
+uint64_t addr(const void* p);
+
+void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M);
+// the prompt's products on the matrix cores (nc_mm.comp), when the device has float16 cooperative matrices (and NCVK_NO_MM is unset)
+bool mm_ok();
+// dense Y[T][N] = X[T][K] . W[N][K]^T for S8R / BF16 (K % 32 == 0); false: not taken (the caller uses gemv)
+bool mm_dense(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int T);
+// grouped: tiles of <= 64 rows sharing one codec (E8P, S3_K or MXFP4)
+void mm_grouped(Stream q, int code, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap);
+void gemm_grouped(Stream q, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap);
+void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask = 0xFFFFFFFFu, int blocks_per_row = 1);
+void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag);
+void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag);
+inline bool g_multi_lc = true;  // lane-contiguous expert GEMV (off when the expert slabs are not 8-byte aligned, or NCVK_OLD_MULTI)
+void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K);
+void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt);
+void replicate_row(Stream q, const float* x, float* y, int n, int K);
+void wide_read_rms(Stream q, const float* st, float a0, float a1, float a2, const float* nw, float* out, int T, int D, float eps);
+void rms_rows(Stream q, const float* x, const float* w, float* out, int T, int D, float eps);
+void layernorm_rows(Stream q, const float* x, const float* w, const float* b, float* out, int T, int D, float eps);
+void wide_write(Stream q, const float* pre, const float* upd, float* out, float w0, float w1, float w2, float g0, float g1, float g2, int T, int D);
+void relu2(Stream q, float* x, size_t n);
+void scale_inplace(Stream q, float* a, size_t n, float s);
+void add_out(Stream q, float* o, const float* a, const float* b, size_t n);
+void add_inplace(Stream q, float* a, const float* b, size_t n);
+void spread3(Stream q, const float* emb, float* st, int T, int D);
+void embed_rows(Stream q, int code, const uint8_t* W, const int32_t* ids, float* out, int T, int K);
+void gdp_conv(Stream q, const float* proj, int proj_stride, float* prev, const uint16_t* wc_bf16, float* co, int T, int C);
+void gdp_prep(Stream q, const float* co, const float* proj, int proj_stride, const float* Alog, const float* dtb, float* qn, float* kn, float* beta, float* decay, int T);
+void gdp_scan(Stream q, float* S, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T);
+void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, const float* onorm, float* u, int T);
+void dsa_attn(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int T, int past);
+void dsa_attn_decode2(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part);
+void dsa_scores(Stream q, const float* qi, const float* wi, const float* IK, float* scores, size_t stride, int T, int past);
+void dsa_topk(Stream q, const float* scores, size_t stride, int32_t* sel, int T, int past, int k);
+void moe_route(Stream q, const float* logits, const float* bias, int32_t* idx, float* w, int T, float scale);
+void moe_combine(Stream q, const float* eo, const float* w, float* zr, int T);
+void moe_combine_rms1(Stream q, const float* eo, const float* w, float* zr, const float* nw, float* zn, float eps);
+void gather_rows(Stream q, const float* src, const int32_t* rows, float* dst, int R, int K);
+void scatter_rows(Stream q, const float* src, const int32_t* pos, float* dst, int R, int K);
+void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows);
+
+}  // namespace ncvk
