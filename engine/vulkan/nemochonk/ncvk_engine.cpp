@@ -4,6 +4,7 @@
 #include "strata/gpu/vulkan.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <numeric>
 
@@ -156,14 +157,29 @@ void Engine::load(const Opts& op) {
             }
         }
     }
+    // the token embedding table stays in pinned RAM (a token reads one row of it: 4 KiB over PCIe); its VRAM goes to the expert pool.
+    // NCVK_EMBED_VRAM=1 keeps it on the card.
+    const bool embed_host = !std::getenv("NCVK_EMBED_VRAM") && tens.count("tok_embeddings.weight");
+    if (embed_host) {
+        Tensor& t = tens.at("tok_embeddings.weight");
+        uint8_t* h = halloc<uint8_t>(t.bytes);
+        if (!h) throw std::runtime_error("pinned allocation for the token embeddings failed");
+        std::memcpy(h, t.host, t.bytes);
+        t.dev = h;
+        std::fprintf(stderr, "[ncvk] token embeddings in pinned RAM (%.2f GiB)\n", t.bytes / 1073741824.0);
+    }
+    auto on_card = [&](const std::string& name, const Tensor& t) {
+        if (embed_host && name == "tok_embeddings.weight") return false;
+        return t.code != 21 || name == "sq.e8p_tables";
+    };
     size_t total = 0;
-    for (auto& kv : tens) if (kv.second.code != 21 || kv.first == "sq.e8p_tables") total += (kv.second.bytes + 255) & ~size_t(255);
+    for (auto& kv : tens) if (on_card(kv.first, kv.second)) total += (kv.second.bytes + 255) & ~size_t(255);
     uint8_t* arena = dalloc<uint8_t>(total);
     trunk_bytes = total;
     size_t cur_off = 0;
     for (auto& kv : tens) {
         Tensor& t = kv.second;
-        if (t.code == 21 && kv.first != "sq.e8p_tables") continue;
+        if (!on_card(kv.first, t)) continue;
         t.dev = arena + cur_off;
         cur_off += (t.bytes + 255) & ~size_t(255);
         std::vector<uint8_t> tmp;
@@ -192,7 +208,15 @@ void Engine::load(const Opts& op) {
     for (auto& e : ents) maxbody = std::max<size_t>(maxbody, e.body_bytes);
     scratch_bytes = (maxbody + 255) & ~static_cast<size_t>(255);
     // one block: the decode step's miss ring addresses the slots as base + i * scratch_bytes
-    scratch[0] = dalloc<uint8_t>(scratch_bytes * kScratch);
+    // a step on a 16 GiB card misses ~70 experts (RX 6900 XT, 8 GiB pool): past the ring's slots a miss is read over PCIe at half the
+    // copy's speed, so a smaller pool gets 128 slots (as HIP's scratch); NCVK_RING_SLOTS sets it
+    {
+        const char* rs = std::getenv("NCVK_RING_SLOTS");
+        const double fg0 = free_gib();
+        nring = rs ? std::max(kScratch, std::min(512, std::atoi(rs))) : (fg0 > 0 && fg0 < 14.0 ? 128 : kScratch);
+        std::fprintf(stderr, "[ncvk] decode miss ring: %d slots of %.2f MiB\n", nring, scratch_bytes / 1048576.0);
+    }
+    scratch[0] = dalloc<uint8_t>(scratch_bytes * static_cast<size_t>(nring));
     for (int i = 1; i < kScratch; ++i) scratch[i] = scratch[0] + scratch_bytes * i;
     for (int i = 0; i < kScratch; ++i) if (!(pin[i] = halloc<uint8_t>(scratch_bytes))) throw std::runtime_error("pinned staging allocation failed");
     tiles_cap = 2 * (static_cast<size_t>(CH) * 10 / 8 + 1100);
@@ -751,7 +775,7 @@ void Engine::init_cache() {
         lru[ents[g].body_bytes].insert({0, s});
     }
     if (gpu::event_create(&ev_hist) != gpu::kSuccess) throw std::runtime_error("event creation failed");
-    max_promote = std::getenv("NCVK_PROMOTE_MAX") ? std::atoi(std::getenv("NCVK_PROMOTE_MAX")) : kScratch;
+    max_promote = std::getenv("NCVK_PROMOTE_MAX") ? std::atoi(std::getenv("NCVK_PROMOTE_MAX")) : nring;
     std::fprintf(stderr, "[ncvk] decode expert cache: %zu slots in %zu size classes, up to %d admissions a step\n", slots.size(), lru.size(), max_promote);
 }
 
@@ -777,7 +801,7 @@ void Engine::promote_step() {
                 cls.insert({tick_no, s});
             } else {
                 const int k = hist_h[nl * 10 + li * 10 + j];
-                if (k >= 0 && k < kScratch) miss.push_back({g, k});
+                if (k >= 0 && k < nring) miss.push_back({g, k});
             }
         }
     // admit them: the LRU slot of the same size the step did not use; the copy runs on the compute stream ahead of the next step's kernels,
@@ -806,7 +830,7 @@ void Engine::promote_step() {
         it->second.insert({tick_no, s});
         exp_slot[g] = s;
         exp_dev[g] = sl.ptr;
-        q.memcpy(sl.ptr, scratch[mk.second], sl.bytes);
+        q.memcpy(sl.ptr, scratch[0] + static_cast<size_t>(mk.second) * scratch_bytes, sl.bytes);
         ed_h[g].ptr = addr(sl.ptr);
         ed_h[g].vram = 1;
         ++admitted;
