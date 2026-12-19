@@ -419,7 +419,16 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
         }                                                                                           \
     } while (0)
 
-static const int g_abl = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;  // timing experiments only (wrong output)
+// relu2(X) and then GEMV_T: one product when the rotation is done inside it (X keeps its values then)
+#define GEMV_TR(tn, X, Y, M)                                                                        \
+    do {                                                                                            \
+        const Tensor& _t = T(tn);                                                                   \
+        if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y, true))) { \
+            relu2(q, X, static_cast<size_t>(M) * _t.cols);                                          \
+            GEMV_T(tn, X, Y, M);                                                                    \
+        }                                                                                           \
+    } while (0)
+
 
 void Engine::gdp_layer(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
@@ -477,8 +486,7 @@ void Engine::dsa_layer(int lid, int Tn) {
 void Engine::dense_ffn(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".ffn.ffn.";
     GEMV_T(pf + "w1.weight", xb, hbuf, Tn);
-    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "w1.weight").rows);
-    GEMV_T(pf + "w2.weight", hbuf, uf, Tn);
+    GEMV_TR(pf + "w2.weight", hbuf, uf, Tn);
 }
 
 void Engine::moe_layer_simple(int lid, int Tn) {
@@ -558,6 +566,34 @@ void Engine::moe_layer_simple(int lid, int Tn) {
     tick("moe_shared", t0);
 }
 
+void Engine::state_flush() {
+    if (!pw.on) return;
+    pw.on = false;
+    wide_write(q, pw.pre, pw.upd, pw.out, pw.w[0], pw.w[1], pw.w[2], pw.g[0], pw.g[1], pw.g[2], 1, D);
+}
+
+void Engine::state_write(const float* pre, const float* upd, float* out, const float w[3], const float g[3], int Tn) {
+    static const bool fuse = !std::getenv("NCVK_NO_FUSED_STATE") && D <= 4096 && D % 256 == 0;
+    state_flush();
+    if (Tn == 1 && fuse) {
+        pw.pre = pre; pw.upd = upd; pw.out = out;
+        for (int s = 0; s < 3; ++s) { pw.w[s] = w[s]; pw.g[s] = g[s]; }
+        pw.on = true;
+        return;
+    }
+    wide_write(q, pre, upd, out, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+}
+
+void Engine::state_read_rms(const float* st, const float a[3], const float* nw, float* out, int Tn) {
+    if (pw.on && pw.out == st && Tn == 1) {
+        pw.on = false;
+        if (wide_write_rms(q, pw.pre, pw.upd, pw.out, pw.w, pw.g, a[0], a[1], a[2], nw, out, 1, D, 1e-5f)) return;
+        pw.on = true;
+    }
+    state_flush();
+    wide_read_rms(q, st, a[0], a[1], a[2], nw, out, Tn, D, 1e-5f);
+}
+
 void Engine::run_block(int bi, int Tn, int) {
     const int lid = lids[bi];
     const std::string pf = "layers." + std::to_string(lid) + ".";
@@ -568,17 +604,17 @@ void Engine::run_block(int bi, int Tn, int) {
         float a[3], w[3], g[3];
         coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
         t0 = now_s();
-        if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, pre, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn, D, 1e-5f);
+        state_read_rms(pre, a, reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn);
         if (has(pf + "attention.w_gdp_in.weight")) { gdp_layer(lid, Tn); tick("gdp", t0); }
         else { dsa_layer(lid, Tn); tick("dsa", t0); }
-        if (!(Tn == 1 && (g_abl & 32))) wide_write(q, pre, um, st_m, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+        state_write(pre, um, st_m, w, g, Tn);
         mid = st_m;
     }
     if (has(pf + "ffn_norm.weight")) {
         float a[3], w[3], g[3];
         coeffs(*this, pf + "ffn_connection.reader.read_logit", pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", a, w, g);
         t0 = now_s();
-        if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, mid, a[0], a[1], a[2], reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn, D, 1e-5f);
+        state_read_rms(mid, a, reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn);
         if (has(pf + "ffn.ffn.w1.weight")) {
             dense_ffn(lid, Tn);
             tick("dense", t0);
@@ -586,14 +622,18 @@ void Engine::run_block(int bi, int Tn, int) {
             float sa[3], sw[3], sg[3];
             for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
             (void)sw; (void)sg;
-            if (!(Tn == 1 && (g_abl & 32))) wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn, D, 1e-5f);
+            // the shortcut reader reads `pre` and writes xa: beside the norm before it in a decode step, when that one does not write
+            // `pre` (it writes the new state into `mid`: only a block with an attention sublayer has mid != pre)
+            static const bool ovl = !std::getenv("NCVK_NO_OVERLAP");
+            if (Tn == 1 && ovl && !pw.on && mid != pre) no_barrier_next(q.s);
+            state_read_rms(pre, sa, reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn);
             moe_layer(lid, Tn);
         }
         if (mid == cur) {  // dense-only block: write into the other buffer
-            if (!(Tn == 1 && (g_abl & 32))) wide_write(q, mid, uf, alt, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+            state_write(mid, uf, alt, w, g, Tn);
             std::swap(cur, alt);
         } else {  // `pre` (= cur) is no longer needed once the shortcut reader ran
-            if (!(Tn == 1 && (g_abl & 32))) wide_write(q, mid, uf, cur, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+            state_write(mid, uf, cur, w, g, Tn);
         }
     } else {
         // M-only block: the new state is `mid`
@@ -624,10 +664,11 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     for (size_t bi = 0; bi < lids.size(); ++bi) {
         if (n == 1 && flush_every > 0 && bi > 0 && bi % flush_every == 0) gpu::event_record(ev_flush[(bi / flush_every) % kFlushEv], q.s);
         run_block(static_cast<int>(bi), n, past);
-        if (trace) trace_state(*this, lids[bi], n, "block");
+        if (trace) { state_flush(); trace_state(*this, lids[bi], n, "block"); }
     }
     past += n;
     if (all_cb) {
+        state_flush();
         // logits of every position of this chunk, 32 rows at a time (golden / KL runs)
         float a[3];
         for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
@@ -648,12 +689,16 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         float a[3];
         for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
         const int r0 = n - nlog;
-        wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
+        if (n == 1) state_read_rms(cur, a, reinterpret_cast<const float*>(T("norm.weight").dev), hfin, 1);
+        else wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
         const Tensor& to = T("output.weight");
-        if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
-        mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nlog);
+        if (!(to.fwht && nlog == 1 && gemv_fwht(q, to.code, to.dev, to.rows, to.cols, hfin, logits))) {
+            if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
+            mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nlog);
+        }
         tick("lm_head", t0);
     }
+    state_flush();  // (a prompt chunk with no logits)
 }
 
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {
