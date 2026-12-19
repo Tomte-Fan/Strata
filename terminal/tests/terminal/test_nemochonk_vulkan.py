@@ -1,0 +1,142 @@
+"""NemoChonk-Nano-95B-A7B on the AMD Vulkan engine (engine/vulkan/nemochonk: `strata-nemochonk` added with `strata components add-build ... --backend vulkan`): the same --serve line
+protocol and flags as the HIP engine, but no pictures yet (INFO images=0).  A start on it plans no Vision shard: the launcher resolves pictures to off and says so when they were asked for,
+setup fetches no Vision shard and writes no picture keys.  The HIP engine's rules are unchanged."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from sparse_sized import sparse_sized
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import setup as strata_setup
+from strata_cli.launch import runner as R, settings as S
+from strata_control import nemochonk_family as F
+
+
+def ns(**kw):
+    base = dict(yes=True, build=False, model=None, gguf_dir=None, models_dir=None, backend=None, context=None, vision=None, kv=None, tier=None, mtp=None, effort=None, parallel=None,
+                rope_scaling=None, rope_scale=None, resident_budget_gib=None, low_ram=None, vram_budget_gib=None, cpu_coexec=None, host=None, api_key=None, browser=None, gpu=None, gpus=None,
+                custom_label=None, data_dir=None, port=None, family=None)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+class Engine(unittest.TestCase):
+    def test_vulkan_engine_reads_the_package_a_start_resolves(self):
+        from strata_control import engine_component as ec, shape_engine
+        with tempfile.TemporaryDirectory() as td:
+            comps = Path(td)
+            self.assertFalse(F.vulkan_engine(comps))
+            engines = shape_engine.root(F.SHAPE, comps) / "engine"
+
+            def package(name: str, backend: str, local: bool) -> None:
+                folder = engines / name
+                folder.mkdir(parents=True)
+                (folder / F.EXE).write_bytes(b"x")
+                (folder / ec.MANIFEST).write_text(json.dumps({
+                    "schema_version": 2, "id": F.COMPONENT, "name": F.COMPONENT, "shape": F.SHAPE, "version": name.split("-")[0], "platform": ec.host_platform(),
+                    "backend": backend, "archs": ["spirv"] if backend == "vulkan" else ["gfx1100"], "min_driver": {}, "build_id": "t", "min_runtime": None, "entrypoint": F.EXE,
+                    "files": [{"path": F.EXE, "sha256": "0" * 64, "bytes": 1}], "signature": None, "local": local}), encoding="utf-8")
+
+            package("0.1.85-vk-local", "vulkan", True)
+            self.assertFalse(F.vulkan_engine(comps))                                                   # a local build nobody chose is not used
+            (shape_engine.root(F.SHAPE, comps) / ".updates").mkdir(parents=True)
+            (shape_engine.root(F.SHAPE, comps) / ec.UPDATE_STATE).write_text(json.dumps({"engine": {"pinned": "0.1.85-vk-local"}}), encoding="utf-8")
+            self.assertTrue(F.vulkan_engine(comps))                                                    # chosen (add-build pins it)
+            package("0.1.86-hip", "hip", False)
+            self.assertTrue(F.vulkan_engine(comps))                                                    # the pin wins over a newer released engine
+            (shape_engine.root(F.SHAPE, comps) / ec.UPDATE_STATE).write_text(json.dumps({"engine": {}}), encoding="utf-8")
+            self.assertFalse(F.vulkan_engine(comps))                                                   # `use newest`: the released HIP engine
+
+
+class Launch(unittest.TestCase):
+    def test_the_picture_choice_resolves_to_off_on_the_vulkan_engine(self):
+        for asked in ("on", None):
+            with self.subTest(asked=asked):
+                r = object.__new__(R.Runner)
+                r.s = S.LaunchSettings(family="nemochonk", vision=asked)
+                with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=False), mock.patch.object(F, "vulkan_engine", return_value=True), \
+                        mock.patch.object(R.Runner, "is_native_strata_family", return_value=True), mock.patch.object(R, "pick_row", return_value=None), \
+                        mock.patch.object(R.Runner, "catalog", new_callable=mock.PropertyMock, return_value=mock.Mock()):
+                    self.assertEqual(r.resolved_vision(), "off")
+                    self.assertEqual(r.vision_word(), "no")
+
+    def test_the_hip_engine_keeps_its_pictures(self):
+        r = object.__new__(R.Runner)
+        r.s = S.LaunchSettings(family="nemochonk", vision="on")
+        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=False), mock.patch.object(F, "vulkan_engine", return_value=False), \
+                mock.patch.object(R.Runner, "nemochonk_vision_device", return_value="cpu"):
+            self.assertEqual(r.resolved_vision(), "cpu")
+
+    def test_the_notices_say_it_when_pictures_were_asked_for(self):
+        s = S.LaunchSettings(family="nemochonk", model="Compact", vision="on")
+        with mock.patch.object(F, "vulkan_engine", return_value=True), mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+            text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=24.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 24.0}]))
+            self.assertIn("Pictures are not on the AMD Vulkan engine yet", text)
+            off = S.LaunchSettings(family="nemochonk", model="Compact", vision="off")
+            text = " | ".join(n.text for n in S.check_nemochonk(off, vram_gb=24.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 24.0}]))
+            self.assertNotIn("Vulkan", text)
+        with mock.patch.object(F, "vulkan_engine", return_value=False), mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+            text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=24.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 24.0}]))
+            self.assertNotIn("Vulkan", text)                                                           # the HIP engine reads pictures: nothing said
+
+
+class Install(unittest.TestCase):
+    def run_install(self, a, home_dir, vulkan: bool):
+        engine_dir = home_dir / "engine-nemochonk"
+        engine_dir.mkdir(exist_ok=True)
+        exe = engine_dir / F.EXE
+        exe.write_bytes(b"stub")
+        gpu = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "vram_gb": 24.0, "count": 1}
+        with mock.patch.object(strata_setup, "home", return_value=home_dir), mock.patch.object(strata_setup, "pip_install"), \
+                mock.patch.object(strata_setup, "nemochonk_backend", return_value="hip"), mock.patch.object(F, "vulkan_engine", return_value=vulkan), \
+                mock.patch.object(strata_setup, "engine_step", return_value=(None, engine_dir, {"version": "1", "component": "strata-nemochonk"}, [], gpu, "none")), \
+                mock.patch.object(strata_setup, "engine_exe", return_value=str(exe)), mock.patch.object(strata_setup, "data_folder_for", return_value=(home_dir / "data", False)), \
+                mock.patch.object(strata_setup, "free_gb", return_value=900.0), mock.patch.object(strata_setup, "hy4_pc", return_value=(24.0, 128.0, False)), \
+                mock.patch.object(strata_setup, "verify_sha256"), mock.patch.object(strata_setup, "done", return_value=True), \
+                mock.patch.object(strata_setup, "download", side_effect=AssertionError("nothing is fetched in this test")), \
+                mock.patch("builtins.input", side_effect=AssertionError("no input with --yes")):
+            return strata_setup.install_nemochonk(a, F.FAMILY, gpu, True, [], None, [], 8080, 128.0, None)
+
+    def prepare(self, home_dir, vision_file: bool):
+        folder = home_dir / "models" / F.FAMILY
+        (folder / "tokenizer").mkdir(parents=True)
+        with open(folder / F.MODEL_FILES["Compact"], "wb") as f:
+            sparse_sized(f, F.FILES[F.MODEL_FILES["Compact"]][0])
+        if vision_file:
+            with open(folder / F.VISION_FILE, "wb") as f:
+                sparse_sized(f, F.FILES[F.VISION_FILE][0])
+        for n in F.TOKENIZER_NEEDED:
+            (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
+        return folder
+
+    def test_the_vulkan_engine_gets_no_picture_keys_and_hip_keeps_them(self):
+        for vulkan in (True, False):
+            with self.subTest(vulkan=vulkan), tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+                home_dir = Path(td)
+                folder = self.prepare(home_dir, vision_file=True)                                      # the Vision shard is already here: HIP uses it without a download
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp="off")
+                self.assertEqual(self.run_install(a, home_dir, vulkan), 0)
+                cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg["backend"], "hip")                                                # the run config's word for an AMD card; the folder tells the engines apart
+                if vulkan:
+                    self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
+                    for key in (F.VISION_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY):
+                        self.assertNotIn(key, cfg)
+                else:
+                    self.assertIn(F.VISION_CONFIG_KEY, cfg)
+
+
+if __name__ == "__main__":
+    unittest.main()

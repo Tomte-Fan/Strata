@@ -1932,6 +1932,8 @@ class Runner:
             s.vision = ("on" if images else "off") if self.is_native_strata_family() else self.catalog.picture_default(images)
         if self.is_nemochonk() and self.nemochonk_on_mac():
             s.vision = "off"                                                # the frozen Mac engine reads no pictures: "pictures are not on the Mac yet"
+        elif self.is_nemochonk() and self.nemochonk_on_vulkan():
+            s.vision = "off"                                                # the AMD Vulkan engine reads no pictures yet (nemochonk_family.VULKAN_NO_PICTURES_WORDS): no Vision shard is fetched
         elif self.is_nemochonk() and s.vision in ("on", "yes"):
             s.vision = self.nemochonk_vision_device()                      # the owner rule: a card under 24 GB reads pictures on the processor, 24 GB or more (and a unified-memory PC) on the card
         return s.vision
@@ -1982,6 +1984,14 @@ class Runner:
             return nemochonk_fit.drafts_here(backend, lead, unified)
         except Exception:                                                   # noqa: BLE001 - not knowing the card: the person's word
             return True
+
+    def nemochonk_on_vulkan(self) -> bool:
+        """The NemoChonk engine in use here is the AMD Vulkan engine (nemochonk_family.vulkan_engine): no pictures."""
+        try:
+            from strata_control import nemochonk_family
+            return nemochonk_family.vulkan_engine()
+        except Exception:                                                   # noqa: BLE001
+            return False
 
     def nemochonk_vision_device(self) -> str:
         """"cpu" or "gpu" for the picture reader of this computer (strata_control/nemochonk_fit.vision_device)."""
