@@ -127,9 +127,12 @@ strata components add-build engine/vulkan/build-q4 --backend vulkan
 ```
 
 `add-build` asks the build which model it was made for (`strata --geometry`) and keeps it as the engine for
-Qwen4-35B-A3B. The engine for the other models stays as it is. `strata launch` then offers Qwen4 as the GGUF builds
-(UD-Q4_K_XL first), not Strata's own Compact, Balanced and Ultra files, which this engine cannot read. From the command
-line: `strata launch --family qwen4-35b-a3b --model UD-Q4_K_XL`.
+Qwen4-35B-A3B. The engine for the other models stays as it is. It also asks whether the build reads Strata's own
+Compact, Balanced and Ultra files (`strata --expert-support 150,150,2048,512`). A build from this release does, and
+`strata launch` then offers Qwen4 as it does with the HIP engine: the `.strata` files first, Compact by default, then
+the GGUF builds. A build without them (configured with `-DSTRATA_Q4S=OFF`, or an older one) is offered the GGUF builds
+only (UD-Q4_K_XL first). From the command line: `strata launch --family qwen4-35b-a3b --model Compact` or
+`--model UD-Q4_K_XL`.
 Drafting Auto uses DFlash2 on this engine, with window 6 on RX 9000 cards and 8 on RX 7000 and RX 6000 cards (the
 fastest windows in the table above, except that on the RX 9070 XT window 6 was faster than 4 over six chat prompts and the 961-token
 prompt on 2026-12-19: 132.3-133.6 tok/s against 129.6-131.3, mean of the seven). Setup downloads the drafter (0.79 GB) with the model. With several requests at
@@ -154,6 +157,34 @@ faster: 138.2 tok/s with DFlash2 at window 6 (Vulkan's best on UD-Q4_K_XL: 131.3
 RX 6900 XT (one round each of a short chat prompt and a 961-token prompt, 256 tokens), Vulkan with UD-Q4_K_XL was ahead
 of HIP 0.1.85 with Compact in every prompt and every decode measured, except decode without a drafter on the RX 7900
 XTX: 88.3-88.5 against HIP's 79.2-89.9 tok/s.
+
+### Qwen4-35B-A3B from Strata's Compact file
+
+Since 2026-12-19 the Qwen4 build reads Strata's `.strata` files, with the same kernels' work split as HIP: the prompt's
+experts in tiles on the matrix cores (RX 7000 and 9000) or with the FP16 dot instruction (RX 6000), decode on their own
+kernels. Measured on 2026-12-19 against the released HIP engine 0.1.85 (its package for each card), the same Compact
+files and arguments. Prompt time in ms, the whole prompt including the refill of the expert slots it lends:
+
+| Prompt, ms | RX 9070 XT, Vulkan / HIP | RX 7900 XTX | RX 6900 XT |
+|---|---|---|---|
+| 961 tokens | 350-365 / 430-432 | 331 / 599-611 | 669-676 / 1,352-1,355 |
+| 3,965 tokens | 1,321-1,328 / 1,377-1,379 | 986-1,013 / 1,396 | 2,314-2,340 / 4,179-4,231 |
+| 16K tokens | 4,296 / 4,626 | 3,917 / 4,813 | 8,784 / 15,873 |
+
+Decode of 256 tokens, mean tok/s over six chat prompts (RX 6900 XT: over four; the first two ran on a cold page cache
+for both engines):
+
+| tok/s | Vulkan DFlash2 | Vulkan MTP `--spec 4` | HIP DFlash2 | HIP MTP |
+|---|---|---|---|---|
+| RX 9070 XT | 155.3 (window 6), 159.6 (8) | 137.1 | 138.2 (window 6) | 120.6 (`--spec 4`) |
+| RX 7900 XTX | 176.2 (window 8) | 152.0 | 153.3 (window 5) | 140.1 (`--spec 4`) |
+| RX 6900 XT | 134.5 (window 8) | 106.4 | 95.7 (window 6) | 83.2 (`--spec 3`) |
+
+So Compact is faster than UD-Q4_K_XL on this engine too (the RX 9070 XT's DFlash2 at window 6: 155.3 against 130.0
+tok/s), and every prompt and decode above is faster than with HIP. The answers are not HIP's bit for bit. After 22
+prompts of 100 to 3,900 tokens, the next-token distribution differs from HIP's by a mean KL divergence of 0.21, with the
+same top token in 19 of 22. HIP against itself, with the prompt in 512-token pieces, differs by 0.32 (8 prompts). Only
+the Compact file was tested; Balanced and Ultra were not.
 
 ### NemoChonk-Nano-95B-A7B
 
@@ -266,6 +297,12 @@ Every one of these is a measurement or rollback switch; the defaults are the mea
 | `STRATA_PREFILL_RING=512` | RX 7000 and 9000: the prompt's 512-slot expert ring (the default is 384) |
 | `STRATA_VK_STAGE_PIECE_MIB=0` | a large copy to or from ordinary (unpinned) memory in one piece, not 8 MiB pieces |
 | `STRATA_VK_FILL_SDMA=0` | the expert cache's refills on the compute queue, not the copy engines |
+| `STRATA_VK_STAGE_PACK_MIB=0` | each small upload in a staging buffer of its own, not shared ones of 8 MiB. The refill of the slots a 3,965-token Qwen4 Compact prompt lends then takes 468 ms on an RX 9070 XT, not 177-196 (2026-12-19) |
+| `STRATA_VK_STAGE_FLUSH_MIB=N` | a long run of uploads (that refill) is handed to the card every N MiB (default 128; `=0`: at the end). On the RX 9070 XT: 8 MiB 263 ms, 32 177, 128 144-145, at the end 177 |
+| `STRATA_VK_STAGE_THREADS=N` | the copies of the refill into staging memory on N worker threads (default 4; `=0`: on the engine's own thread, 157-158 ms instead of 144-145) |
+| `STRATA_VK_STAGE_UP_CACHED=1`, `=0` | uploads staged in cached memory on every card, or on none (default: RX 9000 only, where a 3,965-token Compact prompt took 1,380 ms, not 1,469) |
+| `STRATA_VK_Q4S_MM=0` | Qwen4 Compact: the prompt's experts on the decode kernels, not in tiles (the 961-token prompt on an RX 9070 XT: 905-918 ms, not 436) |
+| `STRATA_VK_Q4S_MM_CHECK=N` | Qwen4 Compact: for the first N expert calls of a prompt, the tiles against the decode kernels (a diagnostic: prints how far apart they are) |
 | `STRATA_VK_GEMM_CM=0`, `STRATA_VK_GEMM_CM_BF16=0` | the prompt's dense products (all, or the BF16 ones) on the plain kernel |
 | `STRATA_VK_PROMPT_ATTN=0` | the prompt's attention through the decode kernels |
 | `STRATA_VK_PA_CM=0` | RX 7000 and 9000: the prompt's attention on the plain kernel, not the matrix cores (the default for Qwen4; `=1` uses the matrix cores for Flash-Next too, which measured no faster there) |
@@ -339,9 +376,11 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
   (Strata says so). For one conversation at a time leave `--parallel` out: Auto then uses DFlash2, about 12% faster
   than the MTP on the RX 7900 XTX (table above). Speed with several requests was not measured.
 - Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL), Qwen4-35B-A3B (Unsloth's
-  UD-Q4_K_XL and UD-IQ4_XS, ISTA-DASLab's GSQ-RCO-Q3_K_XL and GSQ-RCO-IQ2_S) and NemoChonk-Nano-95B-A7B (Compact).
+  UD-Q4_K_XL and UD-IQ4_XS, ISTA-DASLab's GSQ-RCO-Q3_K_XL and GSQ-RCO-IQ2_S, Strata's Compact) and NemoChonk-Nano-95B-A7B
+  (Compact).
   Other models were not tested.
-- Qwen4-35B-A3B runs from the GGUF builds only: the engine cannot read Strata's Compact, Balanced and Ultra files.
+- Qwen4-35B-A3B: of Strata's own files only Compact was tested (Balanced and Ultra were not); there are no card tests
+  for its kernels yet.
 - NemoChonk-Nano-95B-A7B: no pictures and no DMTP-5 drafting yet.
 - KV formats: FP16 and int8 everywhere; q4_0 and the mixed K8V4 run the older attention kernels in the prompt.
 - RX 6900 XT prompts are 7% slower than with the HIP engine (no matrix cores; the plain kernels and the CPU-sorted
