@@ -261,6 +261,29 @@ METAL_EXE = "strata-nemochonk-metal"
 METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"
 METAL_NO_DRAFTING_WORDS = "drafting is off (--mtp on turns it on; it needs the 1 GiB DMTP5 file)"
 METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
+#: The AMD Vulkan engine (engine/vulkan/nemochonk, `strata-nemochonk` added with `strata components add-build ... --backend vulkan`): the same --serve line protocol and flags as the HIP
+#: engine; it reads NO pictures yet (INFO images=0: serve answers a picture with a 400) and has no DMTP-5 drafting (off by default everywhere but the Mac).  On it, a start plans no Vision shard.
+VULKAN_NO_PICTURES_WORDS = "pictures are not on the AMD Vulkan engine yet"
+
+
+def vulkan_engine(components=None) -> bool:
+    """Is the NemoChonk engine in use here the AMD Vulkan engine?  The package a start resolves: the chosen one (the pin; add-build pins it), else the newest released one (a local build is
+    used only when chosen).  False when none is installed; never raises (as qwen4_family.vulkan_engine)."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return False
+        pin = ec.pinned_folder(shape_engine.root(SHAPE, components))
+        picked = next((item for item in have if item.root.name == pin), None) if pin else None
+        if picked is None:
+            released = [item for item in have if not item.local]
+            if not released:
+                return False
+            picked = released[-1]
+        return str(picked.backend or "").lower() == "vulkan"
+    except Exception:                                        # noqa: BLE001
+        return False
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
 #: offer NemoChonk on a computer only where its backend is True here; anywhere else the model is listed as "no engine here yet", never recommended, never downloaded.  rc0235 flips a value from the frozen
 #: notes (one edit); STRATA_NEMOCHONK_BACKENDS=all (or a list: cuda,hip) lifts it for a developer's run and for tests.
