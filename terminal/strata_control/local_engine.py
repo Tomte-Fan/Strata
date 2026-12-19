@@ -117,6 +117,28 @@ def _shape_of(exe: Path, folder: Path) -> str | None:
     return named
 
 
+# The .strata tiers' expert codec (Q4S, ggml type 150 for gate/up and down) at the sizes of the shapes that have tiers: `strata --expert-support` says whether a build reads them
+_STRATA_TIER_PROBE = {"q4_lite": "150,150,2048,512"}
+
+
+def _reads_strata(exe: Path, folder: Path, shape: str | None) -> bool:
+    """Does this build of `shape` read the shape's .strata tiers (`strata --expert-support`, exit 0 and "supported")?  False for a shape without tiers, and for a build that says no or cannot
+    answer.  Recorded in the manifest of an AMD Vulkan build (qwen4_family.vulkan_engine_reads_strata): the released engines of the other families read the tiers already."""
+    probe = _STRATA_TIER_PROBE.get(shape or "")
+    if not probe:
+        return False
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+    env[var] = str(folder) + os.pathsep + env.get(var, "")
+    try:
+        done = subprocess.run([str(exe), "--expert-support", probe], capture_output=True, text=True, errors="replace", timeout=ADD_TIMEOUT_S, env=env,
+                              cwd=str(folder), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and ((done.stdout or "").strip().splitlines() or [""])[0].strip() == "supported"
+
+
 def _build_record(folder: Path) -> dict:
     try:
         data = json.loads((folder / "BUILD.json").read_text(encoding="utf-8-sig"))
@@ -201,6 +223,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         component_id, base = shape_engine.component_id(shape), shape_engine.root(shape, Path(root))
     else:
         component_id, base = ec.COMPONENT_ID, Path(root)
+    reads_strata = family == "vulkan" and _reads_strata(exe, folder, shape)
     name = f"{version}-{target}-{family}{LOCAL_SUFFIX}"
     engines = ec.engine_dir(base)
     final = engines / name
@@ -217,7 +240,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         manifest = {"schema_version": 2, "id": component_id, "name": component_id, **({"shape": shape} if shape else {}), "version": version, "platform": target,
                     "backend": family, "archs": archs, "min_driver": {}, "build_id": "local:" + str(build.get("source") or "unknown"),
                     "min_runtime": None, "entrypoint": exe.name, "files": entries, "signature": None, "local": True,
-                    "notes": "built on this computer (strata components add-build); not signed by Strata"}
+                    "notes": "built on this computer (strata components add-build); not signed by Strata", **({"reads_strata": True, "features": ["strata_on_main"]} if reads_strata else {})}       # strata_on_main: its `strata` runs the tiers on the main route, as a released q4_lite package does (qwen4_family.tier_engine_ready)
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         component = ec.read_manifest(staging, component_id)
         ec.verify(component, full=True)

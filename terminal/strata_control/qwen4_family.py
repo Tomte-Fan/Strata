@@ -368,22 +368,37 @@ def kq_backends(build, components=None) -> tuple:
     return out
 
 
-def vulkan_engine(components=None) -> bool:
-    """Is the Qwen4 engine in use here the AMD Vulkan engine (engine/vulkan, a q4_lite build added with `strata components add-build`)?  The package a start resolves: the chosen one (the pin),
-    else the newest released one (a local build is used only when chosen).  That engine runs the GGUF builds; it does not read the .strata tiers.  False when none is installed; never raises."""
+def _engine_in_use(components=None):
+    """The Qwen4 engine package a start resolves: the chosen one (the pin), else the newest released one (a local build is used only when chosen); None when none is installed.  Never raises."""
     try:
         from strata_control import engine_component as ec, shape_engine
         have = shape_engine.installed(SHAPE, components)
         if not have:
-            return False
+            return None
         pin = ec.pinned_folder(shape_engine.root(SHAPE, components))
         picked = next((item for item in have if item.root.name == pin), None) if pin else None
         if picked is None:
             released = [item for item in have if not item.local]
-            if not released:
-                return False
-            picked = released[-1]
-        return str(picked.backend or "").lower() == "vulkan"
+            picked = released[-1] if released else None
+        return picked
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def vulkan_engine(components=None) -> bool:
+    """Is the Qwen4 engine in use here the AMD Vulkan engine (engine/vulkan, a q4_lite build added with `strata components add-build`)?  The package a start resolves (_engine_in_use).  That engine runs
+    the GGUF builds, and the .strata tiers only when vulkan_engine_reads_strata says so.  False when none is installed; never raises."""
+    picked = _engine_in_use(components)
+    return picked is not None and str(picked.backend or "").lower() == "vulkan"
+
+
+def vulkan_engine_reads_strata(components=None) -> bool:
+    """Does the AMD Vulkan engine in use here read the .strata tiers' experts?  add-build asks the program (`strata --expert-support 150,150,2048,512`: the Q4S codec at this model's sizes) and
+    records the answer in the package's manifest ("reads_strata"); a build without the Q4S route (configured without STRATA_Q4S, or from before 0.2.35) answers no.  Never raises."""
+    picked = _engine_in_use(components)
+    try:
+        return (picked is not None and str(picked.backend or "").lower() == "vulkan"
+                and (picked.raw or {}).get("reads_strata") is True)
     except Exception:                                        # noqa: BLE001
         return False
 
@@ -394,8 +409,8 @@ def offered_builds(backend=None, components=None, ram_gb=None, *, env: dict | No
     if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
     tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend, env=env, components=components), backend, components))
-    if str(backend or "").lower() in ("hip", "vulkan") and vulkan_engine(components):
-        tiers = ()                                             # the AMD Vulkan engine runs the GGUF builds only (no .strata reader): UD-Q4_K_XL first
+    if str(backend or "").lower() in ("hip", "vulkan") and vulkan_engine(components) and not vulkan_engine_reads_strata(components):
+        tiers = ()                                             # an AMD Vulkan engine without the .strata reader runs the GGUF builds only: UD-Q4_K_XL first
     if str(backend or "").lower() == "sycl":
         if intel_tier_hidden(backend):
             tiers = ()                                         # an Intel card the tiers were never run on (Arc A-series): the UD builds only (intel_tier_hidden says why)
