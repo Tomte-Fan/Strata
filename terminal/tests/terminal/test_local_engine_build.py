@@ -202,6 +202,38 @@ class ShapeBuild(UpdaterCase):
         self.assertNotIn("shape", out)
         self.assertTrue((self.components / "engine" / out["folder"]).is_dir())
 
+    def test_a_strata_nemochonk_build_is_the_nemochonk_engine(self):
+        """A build folder whose program is strata-nemochonk (no `strata`) is the engine of NemoChonk-Nano-95B-A7B, in that shape's folder, switched there."""
+        from tests.terminal.launch_support import run_cli
+        from strata_control import shape_engine
+        self.install_current()
+        strata_before = ec.resolve(self.components, backend=self.family["backend"]).root.name
+        folder = self.build("nc", "x")
+        (folder / "strata").unlink()
+        exe = folder / "strata-nemochonk"
+        exe.write_text("#!/bin/sh\necho 'strata-nemochonk 0.1.85 (built here)'\n", encoding="utf-8")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        code, out, err = run_cli(["components", "add-build", str(folder), "--components-dir", str(self.components), "--output", "json"])
+        self.assertEqual(code, 0, err + out)
+        added = json.loads(out)["added"]
+        self.assertEqual(added["shape"], "nemochonk")
+        pkg = ec.read_manifest(shape_engine.root("nemochonk", self.components) / "engine" / added["folder"], "strata-nemochonk")
+        self.assertEqual((pkg.id, pkg.shape, pkg.version, pkg.entrypoint), ("strata-nemochonk", "nemochonk", "0.1.85", "strata-nemochonk"))
+        self.assertEqual(ec.pinned_folder(shape_engine.root("nemochonk", self.components)), added["folder"])
+        self.assertEqual(ec.resolve(self.components, backend=self.family["backend"]).root.name, strata_before, "the Strata engine in use is unchanged")
+
+    def test_a_strata_nemochonk_that_does_not_name_itself_is_refused(self):
+        self.install_current()
+        folder = self.build("nc2", "x")
+        (folder / "strata").unlink()
+        exe = folder / "strata-nemochonk"
+        exe.write_text("#!/bin/sh\necho 'strata 0.1.85'\n", encoding="utf-8")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        with self.assertRaises(local_engine.AddBuildError):
+            local_engine.add_build(self.components, folder, detected=self.family["backend"])
+        self.assertFalse((self.components / "shapes").exists() and any((self.components / "shapes").rglob("*-local")), "nothing written")
+
+
 @unittest.skipUnless(POSIX and ec.host_platform() == "linux-x86_64", "the Vulkan engine is a Linux x86-64 family")
 class VulkanBuild(UpdaterCase):
     """The AMD Vulkan engine (engine/vulkan) on a PC whose cards need a hip engine: it is added (its family's make is hip), used once chosen and

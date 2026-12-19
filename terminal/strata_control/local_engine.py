@@ -39,11 +39,26 @@ class AddBuildError(ValueError):
         self.exit_code = exit_code
 
 
+#: engines of their own name: a model shape whose engine is a program apart (strata_control/shape_engine.py CUSTOM_SHAPES), found in a build folder when it has no `strata`.
+#: Its `--version` line must start with the program's name (as shape_engine._test_start asks of an installed one).
+_SHAPE_PROGRAMS = (("strata-nemochonk", "nemochonk"),)
+
+
 def _entrypoint(folder: Path) -> Path:
+    ext = ".exe" if os.name == "nt" else ""
     for name in ("strata.exe", "strata") if os.name == "nt" else ("strata",):
         if (folder / name).is_file():
             return folder / name
-    raise AddBuildError(f"{folder} has no engine program (strata{'.exe' if os.name == 'nt' else ''}): give the folder `./setup --build` wrote it to", 2)
+    for program, _shape in _SHAPE_PROGRAMS:
+        if (folder / (program + ext)).is_file():
+            return folder / (program + ext)
+    raise AddBuildError(f"{folder} has no engine program (strata{ext}): give the folder `./setup --build` wrote it to", 2)
+
+
+def _program_shape(exe: Path) -> str | None:
+    """The shape of a build whose program has the shape's own name (strata-nemochonk: NemoChonk-Nano-95B-A7B), None for `strata`."""
+    stem = exe.name[:-4] if exe.name.lower().endswith(".exe") else exe.name
+    return next((shape for program, shape in _SHAPE_PROGRAMS if stem == program), None)
 
 
 def _version_of(exe: Path, folder: Path) -> str:
@@ -69,6 +84,9 @@ def _version_of(exe: Path, folder: Path) -> str:
             why = f"`--version` failed: {tail[0][:200]}"
         raise AddBuildError(f"the engine does not run on this computer: {why}. It was not added.", 5)
     text = f"{done.stdout}\n{done.stderr}"
+    named = _program_shape(exe)
+    if named and not text.strip().lower().startswith(exe.name.lower().removesuffix(".exe")):
+        raise AddBuildError(f"{exe.name} did not name itself in its `--version` answer, so it was not added", 5)
     m = re.search(r"\b(\d+\.\d+\.\d+(?:\.\d+)?)\b", text)
     if not m:
         raise AddBuildError("the engine answered `--version` without a version number, so it was not added", 5)
@@ -199,7 +217,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         archs = ["spirv"]                                # SPIR-V: compiled by the driver (RADV) for the card it runs on
     if not archs and family != "cpu":
         raise AddBuildError("the build does not say which cards it has code for (no archs in BUILD.json), and this PC's cards could not be read", 2)
-    shape = _shape_of(exe, folder)                       # a build of another model geometry (q4_lite: Qwen4-35B-A3B) is the engine of that shape, in its own folder
+    shape = _program_shape(exe) or _shape_of(exe, folder)   # a build of another model geometry (q4_lite: Qwen4-35B-A3B) is the engine of that shape, in its own folder
     if shape:
         from strata_control import shape_engine
         component_id, base = shape_engine.component_id(shape), shape_engine.root(shape, Path(root))
