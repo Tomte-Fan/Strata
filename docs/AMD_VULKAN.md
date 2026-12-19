@@ -138,6 +138,57 @@ Checked on 2026-12-17 on the RX 9070 XT: `strata launch --family qwen4-35b-a3b -
 model and the drafter and served it with DFlash2. The same chat request (300 new tokens, twice) decoded at 138.8-142.9
 tok/s through the server, and at 114.6-120.2 tok/s with `--drafting mtp`.
 
+Measured again on 2026-12-19 against the released HIP engine 0.1.85 (Strata 0.2.35), six short chat prompts of 256 new
+tokens each, mean tok/s. On the RX 9070 XT both engines read the same UD-Q4_K_XL file:
+
+| RX 9070 XT, UD-Q4_K_XL on both | Vulkan | HIP 0.1.85 |
+|---|---|---|
+| DFlash2, window 6 | 130.0 | 129.6 |
+| DFlash2, window 8 | 131.7 | 133.6 |
+| MTP, `--spec 4` | 118.8 | 118.0 |
+
+So on the same file the two engines are within 1.5% of each other there. HIP reads its own Compact `.strata` build
+faster: 138.2 tok/s with DFlash2 at window 6 (Vulkan's best on UD-Q4_K_XL: 131.3, window 8). Each engine's Auto
+(Vulkan: DFlash2 at window 4; HIP: the MTP at `--spec 4` on Compact) gave 126.6 and 120.4. On the RX 7900 XTX and the
+RX 6900 XT (one round each of a short chat prompt and a 961-token prompt, 256 tokens), Vulkan with UD-Q4_K_XL was ahead
+of HIP 0.1.85 with Compact in every prompt and every decode measured, except decode without a drafter on the RX 7900
+XTX: 88.3-88.5 against HIP's 79.2-89.9 tok/s.
+
+### NemoChonk-Nano-95B-A7B
+
+NemoChonk has an engine program of its own, `strata-nemochonk`, as on the other backends. Build it with the switch
+below and add its folder the same way:
+
+```sh
+cmake -S engine/vulkan -B engine/vulkan/build-nc -G Ninja -DSTRATA_VK_NEMOCHONK=ON
+ninja -C engine/vulkan/build-nc strata-nemochonk
+strata components add-build engine/vulkan/build-nc/nemochonk --backend vulkan
+```
+
+`add-build` keeps it as the engine for NemoChonk-Nano-95B-A7B only. `strata launch --family nemochonk` then runs the
+model on it. It reads Strata's `.strata` files (Compact and Ultra) and speaks the same server protocol as the HIP
+engine. It reads no pictures yet, so `strata launch` turns pictures off on it and downloads no picture reader. It has no
+DMTP-5 drafting (off by default in Strata 0.2.35 on every computer but a Mac). It keeps 0.6 GiB of the card's memory
+free beside its expert cache (`--reserve-gib X` changes that).
+
+Measured on 2026-12-19 with the Compact file against the released HIP engine 0.1.85 (the package for each card), one
+engine at a time, a 32K context:
+
+| Vulkan / HIP 0.1.85 | RX 7900 XTX | RX 6900 XT |
+|---|---|---|
+| 4,096-token prompt, tok/s | 1,972-1,974 / 1,547 | 967-969 / 380 |
+| decode after it (64 tokens), tok/s | 85.3-86.8 / 75.2-75.3 | 49.6-49.7 / 48.8 |
+| chat, 8 prompts of 200 tokens, mean tok/s | 92.6-92.9 / 76.3-76.7 | 51.2-51.4 / 49.9 |
+| through the server, 4 prompts of 256 tokens, tok/s | 92.2-92.8 / 77.4-77.5 | 49.8 / 49.7 |
+
+The server row is `strata launch` from a 0.2.35 package, the four prompts twice; the first three rows are the engines'
+own benchmarks, two runs each. The RX 6900 XT reads the prompt with the FP16 dot instruction, as for Qwen4 above. On the
+RX 9070 XT (no HIP NemoChonk engine for it on Linux) the Vulkan engine read the 4,096-token prompt at 1,384-1,430 tok/s
+and decoded at 56.3-56.4 tok/s. Its next-token predictions were compared position by position with the HIP engine's (run
+on the RX 7900 XTX): the top token agreed in 99.3-99.4% of 6,739 prompt positions and in 99.0% of 1,739 decode
+positions on each of the three cards, the KL divergence under 0.001. The first three rows of the table were measured
+with a 1.0 GiB reserve, the server row with 0.6. Only the Compact file and one card at a time were tested.
+
 How it gets there, so the numbers can be checked:
 
 - **Matrix cores.** On RX 7000 and 9000 cards the prompt's products run on the cards' matrix cores through
@@ -286,8 +337,11 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
   has no per-request drafters. So Auto uses the MTP with `--parallel`, and `--drafting dflash2 --parallel N` does too
   (Strata says so). For one conversation at a time leave `--parallel` out: Auto then uses DFlash2, about 12% faster
   than the MTP on the RX 7900 XTX (table above). Speed with several requests was not measured.
-- Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL) and Qwen4-35B-A3B (Unsloth's
-  UD-Q4_K_XL and UD-IQ4_XS, ISTA-DASLab's GSQ-RCO-Q3_K_XL and GSQ-RCO-IQ2_S). Other models were not tested.
+- Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL), Qwen4-35B-A3B (Unsloth's
+  UD-Q4_K_XL and UD-IQ4_XS, ISTA-DASLab's GSQ-RCO-Q3_K_XL and GSQ-RCO-IQ2_S) and NemoChonk-Nano-95B-A7B (Compact).
+  Other models were not tested.
+- Qwen4-35B-A3B runs from the GGUF builds only: the engine cannot read Strata's Compact, Balanced and Ultra files.
+- NemoChonk-Nano-95B-A7B: no pictures and no DMTP-5 drafting yet.
 - KV formats: FP16 and int8 everywhere; q4_0 and the mixed K8V4 run the older attention kernels in the prompt.
 - RX 6900 XT prompts are 7% slower than with the HIP engine (no matrix cores; the plain kernels and the CPU-sorted
   path).
