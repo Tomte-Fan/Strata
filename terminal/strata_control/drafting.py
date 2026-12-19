@@ -1047,9 +1047,11 @@ def qwen4_hip_df2_window(archs: Any) -> int | None:
 #:   gfx12  RX 9070 XT: chat 129.3-131.5 / 115.8-118.7 / 129.7, 961 tokens 147.9-148.1 / 125.4-125.7 / 130.7-131.2; MTP 114.5-115.3 / 110.0-110.2, 122.6-123.4 / 131.1
 #:   gfx11  RX 7900 XTX: chat 151.6-154.3 / 153.9 / 154.8-155.2, 961 tokens 159.7-160.6 / 162.6-163.2 / 164.2-164.5; MTP 138.9-139.0 / 146.1-146.6, 149.4-149.5 / 152.2-152.5
 #:   gfx103 RX 6900 XT: chat 97.2-97.6 / 99.1-99.2 / 101.2-102.2, 961 tokens 105.3-105.4 / 99.9-100.0 / 105.8-105.9; MTP 91.3-91.6 / 88.8-89.0, 94.2-94.3 / 101.8-101.9
+#: gfx12 again on 2026-12-19 over six chat prompts and the 961-token prompt (256 tokens each, two rounds, means of the seven): window 4 129.6 / 131.3, 6 132.3 / 133.6,
+#: 8 131.2 / 131.9 (the six chats 126.5-128.5 / 129.9-131.5 / 132.3-133.1; 961 tokens 147.7-148.3 / 146.3-146.5 / 124.4-124.5), so 6, as the HIP engine's window there.
 #: The HIP engine's rules (QWEN4_HIP_DF2_CLASSES: by name only, its own windows) are unchanged.
 QWEN4_VULKAN_DF2_CLASSES = {
-    "gfx12": (("gfx1200", "gfx1201"), 4),
+    "gfx12": (("gfx1200", "gfx1201"), 6),
     "gfx11": (("gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151"), 8),
     "gfx103": (("gfx1030", "gfx1031", "gfx1032"), 8),
 }

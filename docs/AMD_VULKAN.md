@@ -130,8 +130,9 @@ strata components add-build engine/vulkan/build-q4 --backend vulkan
 Qwen4-35B-A3B. The engine for the other models stays as it is. `strata launch` then offers Qwen4 as the GGUF builds
 (UD-Q4_K_XL first), not Strata's own Compact, Balanced and Ultra files, which this engine cannot read. From the command
 line: `strata launch --family qwen4-35b-a3b --model UD-Q4_K_XL`.
-Drafting Auto uses DFlash2 on this engine, with window 4 on RX 9000 cards and 8 on RX 7000 and RX 6000 cards (the
-fastest windows in the table above). Setup downloads the drafter (0.79 GB) with the model. With several requests at
+Drafting Auto uses DFlash2 on this engine, with window 6 on RX 9000 cards and 8 on RX 7000 and RX 6000 cards (the
+fastest windows in the table above, except that on the RX 9070 XT window 6 was faster than 4 over six chat prompts and the 961-token
+prompt on 2026-12-19: 132.3-133.6 tok/s against 129.6-131.3, mean of the seven). Setup downloads the drafter (0.79 GB) with the model. With several requests at
 once, Auto uses the MTP. With the HIP engine nothing changes: Auto is the MTP there.
 
 Checked on 2026-12-17 on the RX 9070 XT: `strata launch --family qwen4-35b-a3b --model UD-Q4_K_XL` installed the
@@ -149,7 +150,7 @@ tokens each, mean tok/s. On the RX 9070 XT both engines read the same UD-Q4_K_XL
 
 So on the same file the two engines are within 1.5% of each other there. HIP reads its own Compact `.strata` build
 faster: 138.2 tok/s with DFlash2 at window 6 (Vulkan's best on UD-Q4_K_XL: 131.3, window 8). Each engine's Auto
-(Vulkan: DFlash2 at window 4; HIP: the MTP at `--spec 4` on Compact) gave 126.6 and 120.4. On the RX 7900 XTX and the
+(Vulkan's was DFlash2 at window 4 then, now 6; HIP: the MTP at `--spec 4` on Compact) gave 126.6 and 120.4. On the RX 7900 XTX and the
 RX 6900 XT (one round each of a short chat prompt and a 961-token prompt, 256 tokens), Vulkan with UD-Q4_K_XL was ahead
 of HIP 0.1.85 with Compact in every prompt and every decode measured, except decode without a drafter on the RX 7900
 XTX: 88.3-88.5 against HIP's 79.2-89.9 tok/s.
