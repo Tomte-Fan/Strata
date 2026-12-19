@@ -17,6 +17,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <set>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -228,6 +229,24 @@ public:
     uint32_t* cnt_d = nullptr;
     bool async_ok = false;
     void fold_counters();
+    // decode expert cache (promote_step in ncvk_engine.cpp)
+    struct Slot { uint8_t* ptr; uint32_t bytes; int expert; uint64_t last; };
+    std::vector<Slot> slots;
+    std::vector<int> exp_slot;                                       // per expert: its slot, or -1
+    std::map<uint32_t, std::set<std::pair<uint64_t, int>>> lru;      // per slot size: (last step used, slot)
+    ExpDev* ed_h = nullptr;                                          // the directory in pinned host memory (null: device copy, no cache)
+    int32_t *hist_d = nullptr, *hist_h = nullptr;                    // the decode step's routed ids [moe layer][10], then their scratch slots
+    CopyEnt* ring_ents = nullptr;                                    // the miss ring (MissRing): the layer's copy entries and the step's counter
+    uint32_t* ring_cnt = nullptr;
+    bool hist_ready = false;
+    uint64_t tick_no = 0;
+    int max_promote = 32;
+    long n_promoted = 0;
+    gpu::Event ev_hist = nullptr;
+    static constexpr int kFlushEv = 48;
+    gpu::Event ev_flush[kFlushEv] = {};  // the decode step's mid-step submits (one event per submit point of the step)
+    void init_cache();
+    void promote_step();
     size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
     int n_ram = 0;
     std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
