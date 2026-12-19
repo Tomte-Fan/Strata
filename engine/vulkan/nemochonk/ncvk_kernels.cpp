@@ -76,7 +76,9 @@ void init(const uint8_t* e8p_dev) {
 // ---------------------------------------------------------------------------------------------------------------------------------------------
 namespace {
 // the one-row trunk GEMV (nc_gemv1.comp) when its shape fits: rows a subgroup by N (more subgroups for the small matrices)
-bool gemv1(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool fwht = false) {
+// fm: 0 plain, 1 x rotated (FWHT-128) in the product, 2 relu2 then rotated
+bool gemv1(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int fm = 0) {
+    const bool fwht = fm != 0;
     static const bool off = std::getenv("NCVK_OLD_GEMV") != nullptr;
     static const int force_r = std::getenv("NCVK_G1R") ? std::atoi(std::getenv("NCVK_G1R")) : 0;
     const int E = code == C_S8R ? 16 : 8;
@@ -84,18 +86,20 @@ bool gemv1(Stream q, int code, const uint8_t* W, int N, int K, const float* X, f
     int R = (N >= 65536 || N <= 1024) ? 1 : 2;  // RX 7900 XTX, --bench-gemv: R 2 best from 3072 to 18528 rows, R 1 for the output (262144) and N <= 1024
     if (force_r == 1 || force_r == 2 || force_r == 4) R = force_r;
     while (N % R) R >>= 1;
-    static vk::Pipeline pp[2][2][5] = {};
-    vk::Pipeline& p = pp[fwht][code == C_S8R][R];
-    if (!p) p = pipe(((fwht ? "nc_g1f_" : "nc_g1_") + std::to_string(code) + "_r" + std::to_string(R)).c_str());
+    static vk::Pipeline pp[3][2][5] = {};
+    vk::Pipeline& p = pp[fm][code == C_S8R][R];
+    if (!p) p = pipe((std::string(fm == 2 ? "nc_g1fr_" : fm == 1 ? "nc_g1f_" : "nc_g1_") + std::to_string(code) + "_r" + std::to_string(R)).c_str());
     struct { uint64_t W, X, Y; int32_t N, K; } pc{addr(W), addr(X), addr(Y), N, K};
     launch(q, p, pc, cdiv(static_cast<size_t>(N / R), 4));
     return true;
 }
 }  // namespace
 
-bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y) {
+bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool relu2_first) {
     static const bool off = std::getenv("NCVK_NO_FUSED_FWHT") != nullptr;
-    return !off && gemv1(q, code, W, N, K, X, Y, true);
+    static const bool off_relu = std::getenv("NCVK_NO_FUSED_RELU") != nullptr;
+    if (relu2_first && off_relu) return false;
+    return !off && gemv1(q, code, W, N, K, X, Y, relu2_first ? 2 : 1);
 }
 
 void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
@@ -259,12 +263,20 @@ void moe_combine(Stream q, const float* eo, const float* w, float* zr, int T) { 
 
 // ---- norms -------------------------------------------------------------------------------------------------------------------------------
 namespace {
-struct PcNorm { uint64_t x, w, b, out, out2; float a0, a1, a2, eps; int32_t D, mode; };
+struct PcNorm { uint64_t x, w, b, out, out2; float a0, a1, a2, eps; int32_t D, mode; float w0 = 0, w1 = 0, w2 = 0, g0 = 0, g1 = 0, g2 = 0; };
 }
 void wide_read_rms(Stream q, const float* st, float a0, float a1, float a2, const float* nw, float* out, int T, int D, float eps) {
     PIPE(pn, "nc_norm");
     PcNorm pc{addr(st), addr(nw), 0, addr(out), 0, a0, a1, a2, eps, D, 0};
     launch(q, pn, pc, static_cast<uint32_t>(T));
+}
+bool wide_write_rms(Stream q, const float* pre, const float* upd, float* st_out, const float w[3], const float g[3], float a0, float a1, float a2, const float* nw,
+                    float* out, int T, int D, float eps) {
+    if (D > 4096 || D % 256 != 0) return false;
+    PIPE(pn, "nc_norm");
+    PcNorm pc{addr(pre), addr(nw), addr(upd), addr(out), addr(st_out), a0, a1, a2, eps, D, 4, w[0], w[1], w[2], g[0], g[1], g[2]};
+    launch(q, pn, pc, static_cast<uint32_t>(T));
+    return true;
 }
 void rms_rows(Stream q, const float* x, const float* w, float* out, int T, int D, float eps) {
     PIPE(pn, "nc_norm");

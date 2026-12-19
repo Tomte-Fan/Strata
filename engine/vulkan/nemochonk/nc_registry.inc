@@ -46,3 +46,10 @@
     {"nc_g1f_16_r4", "nc_gemv1", nc_g1f_16_r4_spv, sizeof(nc_g1f_16_r4_spv), false, 32, 128},
     {"nc_g1f_16_r2", "nc_gemv1", nc_g1f_16_r2_spv, sizeof(nc_g1f_16_r2_spv), false, 32, 128},
     {"nc_g1f_16_r1", "nc_gemv1", nc_g1f_16_r1_spv, sizeof(nc_g1f_16_r1_spv), false, 32, 128},
+    // the same with relu2 of x before the rotation
+    {"nc_g1fr_30_r4", "nc_gemv1", nc_g1fr_30_r4_spv, sizeof(nc_g1fr_30_r4_spv), false, 32, 128},
+    {"nc_g1fr_30_r2", "nc_gemv1", nc_g1fr_30_r2_spv, sizeof(nc_g1fr_30_r2_spv), false, 32, 128},
+    {"nc_g1fr_30_r1", "nc_gemv1", nc_g1fr_30_r1_spv, sizeof(nc_g1fr_30_r1_spv), false, 32, 128},
+    {"nc_g1fr_16_r4", "nc_gemv1", nc_g1fr_16_r4_spv, sizeof(nc_g1fr_16_r4_spv), false, 32, 128},
+    {"nc_g1fr_16_r2", "nc_gemv1", nc_g1fr_16_r2_spv, sizeof(nc_g1fr_16_r2_spv), false, 32, 128},
+    {"nc_g1fr_16_r1", "nc_gemv1", nc_g1fr_16_r1_spv, sizeof(nc_g1fr_16_r1_spv), false, 32, 128},

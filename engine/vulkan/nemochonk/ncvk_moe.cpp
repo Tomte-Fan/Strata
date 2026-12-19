@@ -8,6 +8,8 @@
 namespace ncvk {
 
 #define GEMV_T2(tn, X, Y, M)                                                                            do {                                                                                                    const Tensor& _t = T(tn);                                                                           if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y))) { if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128)); mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M); }                                       } while (0)
+// relu2(X) and then GEMV_T2: one product when the rotation is done inside it (X keeps its values then)
+#define GEMV_TR2(tn, X, Y, M) do { const Tensor& _t = T(tn); if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y, true))) { relu2(q, X, static_cast<size_t>(M) * _t.cols); GEMV_T2(tn, X, Y, M); } } while (0)
 
 // Copy the slabs of `slots` (pair: scratch slot index, expert entry) from the mapped pack into pinned memory (thread pool) and enqueue the
 // pinned -> VRAM copies on the copy queue; `done` is the event of the last copy.
@@ -39,11 +41,15 @@ void Engine::moe_layer(int lid, int Tn) {
     int slot = 0;
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
     double t0 = now_s();
+    // decode: independent products run side by side (no barrier between them; NCVK_NO_OVERLAP=1 keeps every barrier)
+    static const bool overlap = !std::getenv("NCVK_NO_OVERLAP");
+    const bool ovl = overlap && Tn == 1;
     { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
+    if (ovl) no_barrier_next(q.s);  // the down projection reads xa too and writes zin: beside the gate
+    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     // a no-sync decode step routes into its layer's row of the step's history (read back by promote_step after the step)
     int32_t* ridx = (Tn == 1 && uniform_flags && async_ok && hist_d) ? hist_d + static_cast<size_t>(slot) * 10 : idx_d;
     moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), ridx, wts, Tn, 3.16f);
-    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     // decode with every non-resident expert in pinned host RAM: no host round trip, the expert pointers are picked on the device (kernels read the
     // pinned slabs over PCIe); otherwise the routed ids are read back and the missing slabs are staged
     const bool dasync = Tn == 1 && uniform_flags && async_ok;
@@ -54,8 +60,7 @@ void Engine::moe_layer(int lid, int Tn) {
 
     auto shared_expert = [&]() {
         GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
-        relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
-        GEMV_T2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+        GEMV_TR2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
     };
     bool shared_done = false;
 
@@ -67,13 +72,25 @@ void Engine::moe_layer(int lid, int Tn) {
         const bool use_ring = ring_on && ring_ents && ring_cnt;
         moe_prep_items(q, ridx, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d, use_ring ? &ring : nullptr);
         if (use_ring) copy_slabs(q, ring_ents, 10, static_cast<uint32_t>(scratch_bytes));
+        // beside the PCIe copy (only after it: the copy's barrier is the one that orders them after nc_moe_prep): the shared expert's
+        // first product (xb -> hbuf) and the rotation of the routed input (zin -> xin10)
+        const bool side = ovl && use_ring;
+        if (side) {
+            no_barrier_next(q.s);
+            GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
+            no_barrier_next(q.s);
+        }
         fwht128_flagged_src(q, false, zin, 0, xin10, 10, 6, f1_d);  // replicate z to the 10 rows + rotate
-        static const int abl = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;  // timing experiments only (wrong output): 1 skip w1, 2 skip w2, 4 skip shared
-        if (!(abl & 1)) gemv_multi(q, items_d, 10, 4096, 768);
-        if (!(abl & 4)) shared_expert();
+        gemv_multi(q, items_d, 10, 4096, 768);
+        if (side) {  // the shared expert's second product (hbuf -> us) beside the routed experts' first (-> h10)
+            no_barrier_next(q.s);
+            GEMV_TR2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+        } else {
+            shared_expert();
+        }
         shared_done = true;
         fwht128_flagged_src(q, true, h10, 4096, h10, 10, 32, f2_d);  // relu2 + rotate, in place
-        if (!(abl & 2)) gemv_multi(q, items_d + 10, 10, 768, 4096);
+        gemv_multi(q, items_d + 10, 10, 768, 4096);
     } else if (Tn == 1 && uniform_flags) {
         // ---- decode: hits first, misses streamed on the copy queue while the hits and the shared expert compute ----
         const ExpertEntry* en[10];

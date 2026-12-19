@@ -55,6 +55,11 @@ bool host_gpu_coherent(const void* p);   // pinned host memory the GPU reads unc
 /// CPU raises only after GPU work on another stream completes, which a spin would hold behind it on the one queue.
 void host_wait_only(const void* word);
 bool stream_own_queue(Stream s);   // runtime.cpp: the stream submits to a second queue (see there for the rule)
+#if defined(STRATA_VK_NEMOCHONK)
+// The next command recorded on s gets no barrier before it: it may run beside the command before it, so it must not
+// read what that one writes, nor write what it reads or writes (strata-nemochonk's independent decode products).
+void stream_skip_next_barrier(Stream s);
+#endif
 // runtime.cpp: from now on keep the card out of runtime suspend only while *busy is true (a server's request flag,
 // set at READY) and for 60 s after (STRATA_VK_IDLE_SUSPEND_S); before this call it is kept up throughout.
 // STRATA_VK_KEEP_AWAKE=1 keeps it up anyway.

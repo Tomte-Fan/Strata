@@ -3,6 +3,8 @@
 //   mode 1 rms_rows:      out[t] = x[t] * rsqrt(mean(x^2) + eps) * w   (w optional)
 //   mode 2 layernorm_rows: out[t] = (x[t] - mu) / sqrt(var + eps) * w + b
 //   mode 3 moe_combine_rms1 (decode): zr[d] = sum_j wts[j] eo[j][d] (d < 768) and zn = rmsnorm(zr) * w; one work-group
+//   mode 4 wide_write_rms: the state update of nc_elem mode 5 and then mode 0 on the new state, one row a work-group (D <= 4096,
+//          D % 256 == 0): out2[t][s] = g[s] x[t][s] + w[s] b[t] (b = the sublayer's output [T][D]), out[t] = rmsnorm(sum_s a[s] out2[t][s]) * nw
 #version 460
 #include "nc_common.glsl"
 layout(local_size_x = 256) in;
@@ -10,6 +12,7 @@ layout(push_constant) uniform P {
     uint64_t x, w, b, out_, out2;
     float a0, a1, a2, eps;
     int D, mode;
+    float w0, w1, w2, g0, g1, g2;
 } p;
 shared float red[32];
 
@@ -38,6 +41,32 @@ void main() {
         for (int d = tid; d < D; d += 256) {
             const float m = p.a0 * F32(s0).v[d] + p.a1 * F32(s0).v[D + d] + p.a2 * F32(s0).v[2 * D + d];
             F32(p.out_).v[uint(t) * uint(D) + uint(d)] = m * inv * (p.w != 0ul ? F32(p.w).v[d] : 1.0);
+        }
+    } else if (p.mode == 4) {
+        const uint64_t s0 = p.x + uint64_t(t) * 3u * uint64_t(D) * 4u;
+        const uint64_t o0 = p.out2 + uint64_t(t) * 3u * uint64_t(D) * 4u;
+        const uint64_t ub = p.b + uint64_t(t) * uint64_t(D) * 4u;
+        float mv[16];
+        float ss = 0.0;
+        [[unroll]] for (int k = 0; k < 16; ++k) {
+            const int d = tid + 256 * k;
+            mv[k] = 0.0;
+            if (d < D) {
+                const float u = F32(ub).v[d];
+                const float n0 = p.g0 * F32(s0).v[d] + p.w0 * u;
+                const float n1 = p.g1 * F32(s0).v[D + d] + p.w1 * u;
+                const float n2 = p.g2 * F32(s0).v[2 * D + d] + p.w2 * u;
+                F32(o0).v[d] = n0;
+                F32(o0).v[D + d] = n1;
+                F32(o0).v[2 * D + d] = n2;
+                mv[k] = p.a0 * n0 + p.a1 * n1 + p.a2 * n2;
+                ss += mv[k] * mv[k];
+            }
+        }
+        const float inv = inversesqrt(group_sum(ss, 0) / float(D) + p.eps);
+        [[unroll]] for (int k = 0; k < 16; ++k) {
+            const int d = tid + 256 * k;
+            if (d < D) F32(p.out_).v[uint(t) * uint(D) + uint(d)] = mv[k] * inv * (p.w != 0ul ? F32(p.w).v[d] : 1.0);
         }
     } else if (p.mode == 1) {
         const uint64_t xr = p.x + uint64_t(t) * uint64_t(D) * 4u;
