@@ -1014,6 +1014,7 @@ struct StreamImpl {
     uint64_t cap_gen = 0;                          // the owner's capture number (an event of an older one is stale)
     std::vector<StreamImpl*> joined;               // the owner's: streams that joined its capture
     std::vector<impl::StagedChunk*> pend_chunks;   // H2D staging awaiting the next submit
+    std::atomic<int> mc_pending{0};                // staging copies of this segment still running on the copy workers
     impl::StagedChunk* up_pack = nullptr;          // the open segment's shared upload chunk (small staged uploads; in pend_chunks)
     uint64_t up_used = 0;                          // bytes of up_pack taken
     uint64_t up_pending = 0;                       // staged upload bytes recorded since the last submit
@@ -3121,6 +3122,72 @@ uint64_t stage_pack_bytes() {
     return v;
 }
 
+// THE COPY WORKERS.  A queued expert fill's source stays as it is until its stream is submitted (host_source_stable), so the CPU's
+// copy into staging need not run on the recording thread: one thread copied ~7.5 GB/s and the refill of the 1,289 slots a
+// 3,965-token prompt lent took 177-196 ms (RX 9070 XT, Qwen4 Compact .strata; HIP 90, ROCm DMAs a pageable source by locking its
+// pages).  STRATA_VK_STAGE_THREADS (4) workers take pieces of up to 512 KiB; 0: on the recording thread.  submit_stream waits for a
+// segment's pieces before it submits.  With 128 MiB submit steps the refill went 157.6-158.2 -> 143.5-145.2 ms (2 and 8 workers the same).
+thread_local int t_stable_src = 0;
+struct CopyWorkers {
+    struct Job { char* dst; const char* src; size_t n; std::atomic<int>* pending; };
+    std::mutex m;
+    std::condition_variable cv, done;
+    std::deque<Job> q;
+    std::vector<std::thread> th;
+    static int count() {
+        static const int v = [] {
+            const char* e = std::getenv("STRATA_VK_STAGE_THREADS");
+            const int n = e ? std::atoi(e) : 4;
+            return n < 0 ? 0 : (n > 16 ? 16 : n);
+        }();
+        return v;
+    }
+    void start() {   // under m
+        for (int i = int(th.size()); i < count(); ++i)
+            th.emplace_back([this] {
+                for (;;) {
+                    Job j{};
+                    {
+                        std::unique_lock<std::mutex> lk(m);
+                        cv.wait(lk, [this] { return !q.empty(); });
+                        j = q.front();
+                        q.pop_front();
+                    }
+                    std::memcpy(j.dst, j.src, j.n);
+                    if (j.pending->fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        std::lock_guard<std::mutex> lk(m);
+                        done.notify_all();
+                    }
+                }
+            }).detach();
+    }
+    void copy(StreamImpl* s, char* dst, const char* src, size_t n) {
+        constexpr size_t kPiece = 512u << 10;
+        {
+            std::lock_guard<std::mutex> lk(m);
+            if (th.empty()) start();
+            for (size_t o = 0; o < n; o += kPiece) {
+                s->mc_pending.fetch_add(1, std::memory_order_relaxed);
+                q.push_back(Job{dst + o, src + o, std::min(kPiece, n - o), &s->mc_pending});
+            }
+        }
+        cv.notify_all();
+    }
+    void wait(StreamImpl* s) {
+        if (s->mc_pending.load(std::memory_order_acquire) == 0) return;
+        std::unique_lock<std::mutex> lk(m);
+        done.wait(lk, [s] { return s->mc_pending.load(std::memory_order_acquire) == 0; });
+    }
+};
+CopyWorkers& copy_workers() { static CopyWorkers* w = new CopyWorkers(); return *w; }   // never destroyed: detached threads use it
+// the CPU's side of a staged upload: on a copy worker for a stable source of 64 KiB or more, else here
+void stage_upload(StreamImpl* s, void* dst, const void* src, uint64_t bytes) {
+    if (t_stable_src > 0 && bytes >= (64u << 10) && CopyWorkers::count() > 0)
+        copy_workers().copy(s, static_cast<char*>(dst), static_cast<const char*>(src), (size_t) bytes);
+    else
+        std::memcpy(dst, src, bytes);
+}
+
 bool record_staged_copy(StreamImpl* s, const DevAlloc* dev, uint64_t dev_off, const void* host, uint64_t bytes,
                         bool to_device) {
     const auto t0 = CopyStats::on() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -3134,7 +3201,7 @@ bool record_staged_copy(StreamImpl* s, const DevAlloc* dev, uint64_t dev_off, co
             at = 0;
         }
         VkCommandBuffer cb = begin_write(s);
-        std::memcpy(static_cast<char*>(s->up_pack->mapped) + at, host, bytes);
+        stage_upload(s, static_cast<char*>(s->up_pack->mapped) + at, host, bytes);
         const VkBufferCopy cpy{at, dev_off, bytes};
         vkCmdCopyBuffer(cb, s->up_pack->buf, dev->buf, 1, &cpy);
         s->up_used = at + bytes;
@@ -3152,7 +3219,7 @@ bool record_staged_copy(StreamImpl* s, const DevAlloc* dev, uint64_t dev_off, co
     if (alloc_staging(sc, std::max<uint64_t>(bytes, 4), !to_device) != kSuccess) { delete sc; return false; }
     VkCommandBuffer cb = begin_write(s);
     if (to_device) {
-        std::memcpy(sc->mapped, host, bytes);
+        stage_upload(s, sc->mapped, host, bytes);
         const VkBufferCopy cpy{0, dev_off, bytes};
         vkCmdCopyBuffer(cb, sc->buf, dev->buf, 1, &cpy);
         s->pend_chunks.push_back(sc);
@@ -3320,6 +3387,7 @@ void retire_locked() {
 void submit_stream(StreamImpl* s, bool force = false) {
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     if (s->capturing) return;   // captured operations never touch the queue
+    copy_workers().wait(s);     // the segment's staging copies (stage_upload) are in place before the GPU reads them
     bool submit_failed = false;   // set when the recording could not be closed; the caller checks g_rt.device_lost
     if (!s->cb && s->pend_chunks.empty() && s->pend_d2h.empty() && s->ev_sigs.empty() && s->ev_waits.empty() && !force) {
         retire_locked();
@@ -3642,12 +3710,13 @@ Error exec_rec_inner(StreamImpl* s, const Rec& r) {
                 done += n;
                 if (pieces && done < r.bytes) submit_stream(s);
             }
-            // A long queued batch of uploads (the lent slots' refill) is submitted every STRATA_VK_STAGE_FLUSH_MIB (32) of
+            // A long queued batch of uploads (the lent slots' refill) is submitted every STRATA_VK_STAGE_FLUSH_MIB (128) of
             // staged bytes, so its chunks retire and come back to the pool while the CPU fills the next ones; held to the
-            // end, every chunk of the batch was a fresh allocation.  0: submitted when the stream is.
+            // end, every chunk of the batch was a fresh allocation.  0: submitted when the stream is.  The 9070's refill of
+            // 1,289 slots (1.46 GB): steps of 8 MiB 263 ms, 32 177, 64 157, 128 144-145, 256 143-144, 512 143, none 177.
             static const uint64_t flush = [] {
                 const char* e = std::getenv("STRATA_VK_STAGE_FLUSH_MIB");
-                const long long m = e ? std::atoll(e) : 32;
+                const long long m = e ? std::atoll(e) : 128;
                 return m > 0 ? (uint64_t) m << 20 : 0ull;
             }();
             if (to_dev && flush != 0 && s->up_pending >= flush && !s->persist && !s->capturing) submit_stream(s);
@@ -3828,6 +3897,7 @@ const PipelineInfo* pipeline_by_name(const char* family) {
 
 bool device_has_hw_dot4() { return impl::g_rt.has_hw_dot4; }
 bool device_has_mixed_dot2() { return impl::g_ready && impl::g_rt.mixdot; }
+void host_source_stable(bool on) { impl::t_stable_src += on ? 1 : (impl::t_stable_src > 0 ? -1 : 0); }
 bool device_has_coopmat(bool s8, bool f16) { return impl::g_ready && (!s8 || impl::g_rt.cm_s8) && (!f16 || impl::g_rt.cm_f16) && impl::g_rt.cm; }
 namespace {
 std::mutex g_hwo_mu;
