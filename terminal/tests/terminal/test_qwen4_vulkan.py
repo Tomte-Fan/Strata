@@ -119,13 +119,20 @@ class Auto(unittest.TestCase):
 
 class Builds(unittest.TestCase):
     def test_the_vulkan_engine_is_offered_the_gguf_builds_only(self):
-        with mock.patch.object(F, "vulkan_engine", return_value=True):
+        with mock.patch.object(F, "vulkan_engine", return_value=True), mock.patch.object(F, "vulkan_engine_reads_strata", return_value=False):
             offered = F.offered_builds("hip")
             self.assertFalse(set(offered) & set(F.BUILDS))
             self.assertEqual(offered[0], F.GGUF_BUILD)
             self.assertEqual(F.default_build_for("hip"), F.GGUF_BUILD)
         with mock.patch.object(F, "vulkan_engine", return_value=False):
             self.assertTrue(set(F.offered_builds("hip")) & set(F.BUILDS))                            # the HIP engine: the tiers, as before
+
+    def test_a_vulkan_engine_that_reads_strata_is_offered_the_tiers(self):
+        """A Vulkan build with the Q4S route (add-build recorded "reads_strata") is offered what the HIP engine is: the tiers first, Compact the default."""
+        with mock.patch.object(F, "vulkan_engine", return_value=False):
+            hip = F.offered_builds("hip"), F.default_build_for("hip")
+        with mock.patch.object(F, "vulkan_engine", return_value=True), mock.patch.object(F, "vulkan_engine_reads_strata", return_value=True):
+            self.assertEqual((F.offered_builds("hip"), F.default_build_for("hip")), hip)
 
     def test_vulkan_engine_reads_the_package_a_start_resolves(self):
         from strata_control import engine_component as ec, shape_engine
@@ -152,6 +159,9 @@ class Builds(unittest.TestCase):
             self.assertTrue(F.vulkan_engine(comps))                                                    # the pin wins over a newer released engine
             (shape_engine.root(F.SHAPE, comps) / ec.UPDATE_STATE).write_text(json.dumps({"engine": {}}), encoding="utf-8")
             self.assertFalse(F.vulkan_engine(comps))                                                   # `use newest`: the released HIP engine
+            self.assertFalse(F.vulkan_engine_reads_strata(comps))                                      # ... which is no Vulkan engine
+            (shape_engine.root(F.SHAPE, comps) / ec.UPDATE_STATE).write_text(json.dumps({"engine": {"pinned": "0.1.83-vk-local"}}), encoding="utf-8")
+            self.assertFalse(F.vulkan_engine_reads_strata(comps))                                      # a Vulkan build that did not say it reads them
 
 
 class ServerStart(unittest.TestCase):
