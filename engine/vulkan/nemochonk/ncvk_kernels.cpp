@@ -1,0 +1,327 @@
+// ncvk_kernels.cpp - see ncvk_kernels.hpp.  Grids are the SYCL engine's: a SYCL nd_range of G work-items in groups of L is G / L
+// work-groups here (the shaders' local sizes are the SYCL groups' sizes), and a SYCL range of n elements is a grid-stride loop.
+#include "ncvk_kernels.hpp"
+
+#include "strata/gpu/vulkan.hpp"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace ncvk {
+namespace {
+
+namespace vk = strata::gpu::vulkan;
+
+vk::Pipeline pipe(const char* name) {
+    for (int i = 0; i < vk::shader_count(); ++i) {
+        if (std::strcmp(vk::shader_info(i).name, name) != 0) continue;
+        std::string err;
+        vk::Pipeline p = vk::pipeline_module(i, err);
+        if (!p) {
+            std::fprintf(stderr, "ncvk: shader %s: %s\n", name, err.c_str());
+            std::exit(1);
+        }
+        return p;
+    }
+    std::fprintf(stderr, "ncvk: shader '%s' is not in the embedded set\n", name);
+    std::exit(1);
+}
+
+#define PIPE(var, name) static const vk::Pipeline var = pipe(name)
+
+template <class PC>
+void launch(Stream q, vk::Pipeline p, const PC& pc, uint32_t gx, uint32_t gy = 1) {
+    static_assert(sizeof(PC) <= 128, "push constants are at most 128 bytes");
+    if (gx == 0 || gy == 0) return;
+    const strata::gpu::Error e = vk::dispatch(q, p, &pc, sizeof(PC), nullptr, 0, vk::Grid{gx, gy, 1}, vk::Grid{0, 1, 1});
+    if (e != strata::gpu::kSuccess) {
+        std::fprintf(stderr, "ncvk: dispatch failed (%s)\n", strata::gpu::error_string(e));
+        std::exit(1);
+    }
+}
+
+uint32_t cdiv(size_t a, size_t b) { return static_cast<uint32_t>((a + b - 1) / b); }
+// work-groups of a grid-stride kernel over n elements (local size L): enough to fill the card, at most 65535
+uint32_t stride_groups(size_t n, uint32_t L) { return static_cast<uint32_t>(std::max<size_t>(1, std::min<size_t>(cdiv(n, L), 8192))); }
+
+uint8_t* g_div255 = nullptr;   // device: 256 floats, (float)((double)u / 255)
+uint64_t g_e8p = 0, g_d255 = 0;
+
+}  // namespace
+
+uint64_t addr(const void* p) {
+    uint64_t a = 0, room = 0;
+    if (p == nullptr) return 0;
+    if (vk::device_address(p, &a)) return a;
+    if (vk::host_device_address(p, &a, &room)) return a;
+    std::fprintf(stderr, "ncvk: %p is neither device memory nor pinned host memory with a device address\n", p);
+    std::exit(1);
+}
+
+void init(const uint8_t* e8p_dev) {
+    if (!g_div255) {
+        float t[256];
+        for (int i = 0; i < 256; ++i) t[i] = static_cast<float>(static_cast<double>(i) / 255.0);
+        if (strata::gpu::malloc_device(&g_div255, sizeof t) != strata::gpu::kSuccess) { std::fprintf(stderr, "ncvk: allocation failed\n"); std::exit(1); }
+        strata::gpu::memcpy_sync(g_div255, t, sizeof t, strata::gpu::kHostToDevice);
+        g_d255 = addr(g_div255);
+    }
+    g_e8p = addr(e8p_dev);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------
+void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+    if (code == C_S8R) {
+        struct { uint64_t W, X, Y; int32_t N, K, M0, Mcnt, mode, R; } pc{addr(W), addr(X), addr(Y), N, K, 0, 0, 0, 1};
+        PIPE(ps, "nc_s8r");
+        if (M == 1) {
+            pc.R = N % 4 == 0 ? 4 : 1;
+            launch(q, ps, pc, cdiv(static_cast<size_t>(N / pc.R), 4));
+            return;
+        }
+        pc.mode = 1;
+        for (int m0 = 0; m0 < M; m0 += 8) {
+            pc.M0 = m0;
+            pc.Mcnt = std::min(8, M - m0);
+            launch(q, ps, pc, cdiv(static_cast<size_t>(N), 4));
+        }
+        return;
+    }
+    if (code == C_BF16 && M == 1 && K % 128 == 0) {
+        struct { uint64_t W, X, Y; int32_t N, K, R, pad; } pc{addr(W), addr(X), addr(Y), N, K, N % 4 == 0 ? 4 : 1, 0};
+        PIPE(pb, "nc_bf16m1");
+        launch(q, pb, pc, cdiv(static_cast<size_t>(N / pc.R), 4));
+        return;
+    }
+    static vk::Pipeline pg[32] = {};
+    if (code < 0 || code >= 32 || !(code == C_BF16 || code == C_F32 || code == C_MXFP4 || (code >= 2 && code <= 8))) {
+        std::fprintf(stderr, "ncvk: gemv of codec %d is not supported\n", code);
+        std::exit(1);
+    }
+    if (!pg[code]) pg[code] = pipe(("nc_gemv_" + std::to_string(code)).c_str());
+    struct { uint64_t W, X, Y, e8p, d255; int32_t N, K, M0, Mcnt; } pc{addr(W), addr(X), addr(Y), g_e8p, g_d255, N, K, 0, 0};
+    for (int m0 = 0; m0 < M; m0 += 8) {
+        pc.M0 = m0;
+        pc.Mcnt = std::min(8, M - m0);
+        launch(q, pg[code], pc, cdiv(static_cast<size_t>(N), 4));
+    }
+}
+
+bool mm_ok() {
+    static const bool ok = vk::device_has_coopmat(false, true) && !std::getenv("NCVK_NO_MM");
+    return ok;
+}
+namespace {
+struct PcMm { uint64_t x, w, y, tiles, ymap, e8p, d255; int32_t T, N, K, ntiles; };
+}
+bool mm_dense(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int T) {
+    if (!mm_ok() || T < 16 || K % 32 != 0 || (code != C_S8R && code != C_BF16)) return false;
+    PIPE(p30, "nc_mm_d30");
+    PIPE(p16, "nc_mm_d16");
+    PcMm pc{addr(X), addr(W), addr(Y), 0, 0, g_e8p, g_d255, T, N, K, 0};
+    launch(q, code == C_S8R ? p30 : p16, pc, cdiv(static_cast<size_t>(N), 128), cdiv(static_cast<size_t>(T), 128));
+    return true;
+}
+void mm_grouped(Stream q, int code, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap) {
+    if (ntiles <= 0) return;
+    PIPE(p3, "nc_mm_g3");
+    PIPE(p7, "nc_mm_g7");
+    PIPE(p9, "nc_mm_g9");
+    PcMm pc{addr(X), 0, addr(Y), addr(tiles), ymap ? addr(ymap) : 0, g_e8p, g_d255, 0, N, K, ntiles};
+    const vk::Pipeline p = code == C_E8P ? p7 : code == C_S3K ? p3 : code == C_MXFP4 ? p9 : nullptr;
+    if (!p) { std::fprintf(stderr, "ncvk: mm_grouped of codec %d\n", code); std::exit(1); }
+    for (int t0 = 0; t0 < ntiles; t0 += 65535) {
+        pc.tiles = addr(tiles + t0);
+        pc.ntiles = std::min(65535, ntiles - t0);
+        launch(q, p, pc, cdiv(static_cast<size_t>(N), 128), static_cast<uint32_t>(pc.ntiles));
+    }
+}
+
+void gemm_grouped(Stream q, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap) {
+    if (ntiles <= 0) return;
+    struct { uint64_t tiles, X, Y, ymap, e8p, d255; int32_t ntiles, N, K, pad; } pc{addr(tiles), addr(X), addr(Y), addr(ymap), g_e8p, g_d255, ntiles, N, K, 0};
+    PIPE(pp, "nc_grouped");
+    launch(q, pp, pc, cdiv(static_cast<size_t>(ntiles) * N, 4));
+}
+
+namespace {
+struct PcFwht { uint64_t X, src, flag; uint32_t nblocks, row_mask; int32_t blocks_per_row, mode, relu2, src_stride; };
+}
+void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask, int blocks_per_row) {
+    PIPE(pf, "nc_fwht");
+    PcFwht pc{addr(X), 0, 0, static_cast<uint32_t>(nblocks), row_mask, blocks_per_row, 0, 0, 0};
+    launch(q, pf, pc, cdiv(nblocks, 4));
+}
+void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag) {
+    PIPE(pf, "nc_fwht");
+    const size_t nb = static_cast<size_t>(nrows) * blocks_per_row;
+    PcFwht pc{addr(X), 0, addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 1, 0, 0};
+    launch(q, pf, pc, cdiv(nb, 4));
+}
+void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag) {
+    PIPE(pf, "nc_fwht");
+    const size_t nb = static_cast<size_t>(nrows) * blocks_per_row;
+    PcFwht pc{addr(X), addr(src), addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 2, relu2 ? 1 : 0, static_cast<int32_t>(src_stride)};
+    launch(q, pf, pc, cdiv(nb, 4));
+}
+
+void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K) {
+    if (nitems <= 0) return;
+    if (K % 256 != 0 || N % 4 != 0) { std::fprintf(stderr, "ncvk: gemv_multi needs K %% 256 == 0 and N %% 4 == 0 (N %d K %d)\n", N, K); std::exit(1); }
+    PIPE(pm, "nc_multi");
+    struct { uint64_t items, e8p, d255; int32_t nitems, N, K, pad; } pc{addr(items), g_e8p, g_d255, nitems, N, K, g_multi_lc ? 1 : 0};
+    launch(q, pm, pc, cdiv(static_cast<size_t>(nitems) * (N / 4), 4));
+}
+
+void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt) {
+    PIPE(pp, "nc_moe_prep");
+    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt; } pc{addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt)};
+    launch(q, pp, pc, 1);
+}
+
+// ---- elementwise -------------------------------------------------------------------------------------------------------------------------
+namespace {
+struct PcElem { uint64_t a, b, c; float w0, w1, w2, g0, g1, g2, s; uint32_t n; int32_t K, mode; };
+void elem(Stream q, int mode, size_t n, const void* a, const void* b, const void* c, int K = 1, float s = 0.f, const float* w = nullptr, const float* g = nullptr) {
+    PIPE(pe, "nc_elem");
+    if (n == 0) return;
+    if (n >= (1ull << 32)) { std::fprintf(stderr, "ncvk: elementwise pass over %zu elements\n", n); std::exit(1); }
+    PcElem pc{addr(a), addr(b), addr(c), w ? w[0] : 0.f, w ? w[1] : 0.f, w ? w[2] : 0.f, g ? g[0] : 0.f, g ? g[1] : 0.f, g ? g[2] : 0.f, s,
+              static_cast<uint32_t>(n), K, mode};
+    launch(q, pe, pc, stride_groups(n, 256));
+}
+}  // namespace
+
+void relu2(Stream q, float* x, size_t n) { elem(q, 0, n, x, nullptr, nullptr); }
+void scale_inplace(Stream q, float* a, size_t n, float s) { elem(q, 1, n, a, nullptr, nullptr, 1, s); }
+void add_out(Stream q, float* o, const float* a, const float* b, size_t n) { elem(q, 2, n, a, b, o); }
+void add_inplace(Stream q, float* a, const float* b, size_t n) { elem(q, 3, n, a, b, nullptr); }
+void spread3(Stream q, const float* emb, float* st, int T, int D) { elem(q, 4, static_cast<size_t>(T) * D, emb, st, nullptr, D); }
+void wide_write(Stream q, const float* pre, const float* upd, float* out, float w0, float w1, float w2, float g0, float g1, float g2, int T, int D) {
+    const float w[3] = {w0, w1, w2}, g[3] = {g0, g1, g2};
+    elem(q, 5, static_cast<size_t>(T) * D, pre, upd, out, D, 0.f, w, g);
+}
+void replicate_row(Stream q, const float* x, float* y, int n, int K) { elem(q, 6, static_cast<size_t>(n) * K, x, y, nullptr, K); }
+void gather_rows(Stream q, const float* src, const int32_t* rows, float* dst, int R, int K) { elem(q, 7, static_cast<size_t>(R) * K, src, rows, dst, K); }
+void scatter_rows(Stream q, const float* src, const int32_t* pos, float* dst, int R, int K) { elem(q, 8, static_cast<size_t>(R) * K, src, pos, dst, K); }
+void moe_combine(Stream q, const float* eo, const float* w, float* zr, int T) { elem(q, 9, static_cast<size_t>(T) * 768, eo, w, zr, 768); }
+
+// ---- norms -------------------------------------------------------------------------------------------------------------------------------
+namespace {
+struct PcNorm { uint64_t x, w, b, out, out2; float a0, a1, a2, eps; int32_t D, mode; };
+}
+void wide_read_rms(Stream q, const float* st, float a0, float a1, float a2, const float* nw, float* out, int T, int D, float eps) {
+    PIPE(pn, "nc_norm");
+    PcNorm pc{addr(st), addr(nw), 0, addr(out), 0, a0, a1, a2, eps, D, 0};
+    launch(q, pn, pc, static_cast<uint32_t>(T));
+}
+void rms_rows(Stream q, const float* x, const float* w, float* out, int T, int D, float eps) {
+    PIPE(pn, "nc_norm");
+    PcNorm pc{addr(x), addr(w), 0, addr(out), 0, 0, 0, 0, eps, D, 1};
+    launch(q, pn, pc, static_cast<uint32_t>(T));
+}
+void layernorm_rows(Stream q, const float* x, const float* w, const float* b, float* out, int T, int D, float eps) {
+    PIPE(pn, "nc_norm");
+    PcNorm pc{addr(x), addr(w), addr(b), addr(out), 0, 0, 0, 0, eps, D, 2};
+    launch(q, pn, pc, static_cast<uint32_t>(T));
+}
+void moe_combine_rms1(Stream q, const float* eo, const float* w, float* zr, const float* nw, float* zn, float eps) {
+    PIPE(pn, "nc_norm");
+    PcNorm pc{addr(eo), addr(nw), addr(w), addr(zr), addr(zn), 0, 0, 0, eps, 768, 3};
+    launch(q, pn, pc, 1);
+}
+
+void embed_rows(Stream q, int code, const uint8_t* W, const int32_t* ids, float* out, int T, int K) {
+    PIPE(pe, "nc_embed");
+    const size_t n = static_cast<size_t>(T) * K;
+    struct { uint64_t W, ids, out, e8p, d255; uint32_t n; int32_t K, code, pad; } pc{addr(W), addr(ids), addr(out), g_e8p, g_d255, static_cast<uint32_t>(n), K, code, 0};
+    launch(q, pe, pc, stride_groups(n, 256));
+}
+
+// ---- GDP ---------------------------------------------------------------------------------------------------------------------------------
+namespace {
+struct PcGdp { uint64_t proj, prev, wc, co, Alog, dtb, qn, kn, beta, decay, S, out; int32_t T, C, proj_stride, mode; };
+}
+void gdp_conv(Stream q, const float* proj, int proj_stride, float* prev, const uint16_t* wc_bf16, float* co, int T, int C) {
+    PIPE(pg, "nc_gdp");
+    PcGdp pc{addr(proj), addr(prev), addr(wc_bf16), addr(co), 0, 0, 0, 0, 0, 0, 0, 0, T, C, proj_stride, 0};
+    if (T == 1) { launch(q, pg, pc, stride_groups(static_cast<size_t>(C), 64)); return; }
+    pc.mode = 1;
+    launch(q, pg, pc, stride_groups(static_cast<size_t>(T) * C, 64));
+    pc.mode = 2;
+    launch(q, pg, pc, stride_groups(static_cast<size_t>(C), 64));
+}
+void gdp_prep(Stream q, const float* co, const float* proj, int proj_stride, const float* Alog, const float* dtb, float* qn, float* kn, float* beta, float* decay, int T) {
+    PIPE(pg, "nc_gdp");
+    PcGdp pc{addr(proj), 0, 0, addr(co), addr(Alog), addr(dtb), addr(qn), addr(kn), addr(beta), addr(decay), 0, 0, T, 0, proj_stride, 3};
+    if (T == 1) { launch(q, pg, pc, cdiv(96 + 6, 4)); return; }
+    pc.mode = 4;
+    launch(q, pg, pc, cdiv(static_cast<size_t>(T) * 96, 4));
+    pc.mode = 5;
+    launch(q, pg, pc, stride_groups(static_cast<size_t>(T) * 72, 64));
+}
+void gdp_scan(Stream q, float* S, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T) {
+    PIPE(pg, "nc_gdp");
+    PcGdp pc{0, 0, 0, addr(co), 0, 0, addr(qn), addr(kn), addr(beta), addr(decay), addr(S), addr(out), T, 0, 0, 6};
+    launch(q, pg, pc, 24 * 64 / 4);
+}
+void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, const float* onorm, float* u, int T) {
+    PIPE(pg, "nc_gdp");
+    PcGdp pc{addr(proj), 0, addr(onorm), 0, 0, 0, 0, 0, 0, 0, addr(out), addr(u), T, 0, proj_stride, 7};
+    launch(q, pg, pc, cdiv(static_cast<size_t>(T) * 24, 4));
+}
+
+// ---- DSA ---------------------------------------------------------------------------------------------------------------------------------
+void dsa_attn(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int T, int past) {
+    PIPE(pa, "nc_dsa_attn");
+    struct { uint64_t q, K, V, sel, out; int32_t topk, past, a, b; } pc{addr(qv), addr(K), addr(V), addr(sel), addr(out), topk, past, 0, 0};
+    launch(q, pa, pc, static_cast<uint32_t>(T) * 16);
+}
+void dsa_attn_decode2(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {
+    PIPE(pd, "nc_dsa_dec");
+    const int n = past + 1;
+    const bool use_sel = n > topk;
+    const int S = use_sel ? topk : n;
+    const int ng1 = (S + 127) / 128, ng3 = (S + 63) / 64;
+    struct { uint64_t q, K, V, sel, sc, part, out; int32_t S, use_sel, mode, nchunks; } pc{addr(qv), addr(K), addr(V), addr(sel), addr(sc), addr(part), addr(out), S, use_sel ? 1 : 0, 0, ng3};
+    launch(q, pd, pc, static_cast<uint32_t>(ng1));
+    pc.mode = 1;
+    launch(q, pd, pc, 16);
+    pc.mode = 2;
+    launch(q, pd, pc, static_cast<uint32_t>(ng3));
+    pc.mode = 3;
+    launch(q, pd, pc, 16);
+}
+void dsa_scores(Stream q, const float* qi, const float* wi, const float* IK, float* scores, size_t stride, int T, int past) {
+    PIPE(pi, "nc_dsa_idx");
+    const int nmax = past + T;
+    struct { uint64_t qi, wi, IK, scores, sel; uint32_t stride; int32_t past, k, mode, t0; } pc{addr(qi), addr(wi), addr(IK), addr(scores), 0, static_cast<uint32_t>(stride), past, 0, 0, 0};
+    const uint32_t gx = cdiv(static_cast<size_t>(nmax) * 16, 1024);
+    for (int t0 = 0; t0 < T; t0 += 65535) {
+        pc.t0 = t0;
+        launch(q, pi, pc, gx, static_cast<uint32_t>(std::min(65535, T - t0)));
+    }
+}
+void dsa_topk(Stream q, const float* scores, size_t stride, int32_t* sel, int T, int past, int k) {
+    PIPE(pi, "nc_dsa_idx");
+    struct { uint64_t qi, wi, IK, scores, sel; uint32_t stride; int32_t past, k, mode, t0; } pc{0, 0, 0, addr(scores), addr(sel), static_cast<uint32_t>(stride), past, k, 1, 0};
+    launch(q, pi, pc, static_cast<uint32_t>(T));
+}
+
+// ---- MoE router, argmax ------------------------------------------------------------------------------------------------------------------
+void moe_route(Stream q, const float* logits, const float* bias, int32_t* idx, float* w, int T, float scale) {
+    PIPE(pr, "nc_route");
+    struct { uint64_t logits, bias, idx, w; float scale; int32_t mode, V, pad; } pc{addr(logits), addr(bias), addr(idx), addr(w), scale, 0, 0, 0};
+    launch(q, pr, pc, static_cast<uint32_t>(T));
+}
+void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows) {
+    PIPE(pr, "nc_route");
+    struct { uint64_t logits, bias, idx, w; float scale; int32_t mode, V, pad; } pc{addr(logits), 0, addr(out), 0, 0.f, 1, V, 0};
+    launch(q, pr, pc, static_cast<uint32_t>(rows));
+}
+
+}  // namespace ncvk

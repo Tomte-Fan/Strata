@@ -1,0 +1,70 @@
+// nc_dsa_attn.comp - sparse MQA attention of a prompt chunk (ncsy dsa_attn): NoPE, 16 query heads share one 256-wide K and V per token;
+// token t sees n = past + t + 1 keys (all of them when n <= topk, else the topk listed in sel[t]).  One work-group of 256 per (token, head):
+// 16 clusters score 16 keys at a time into shared memory, a softmax, then thread d accumulates output dimension d.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t q, K, V, sel, out_;
+    int topk, past, use_sel_ok, pad;
+} p;
+shared float sc[2048];
+shared float red[32];
+
+void main() {
+    const int grp = int(gl_WorkGroupID.x);
+    const int t = grp >> 4, hh = grp & 15;
+    const int tid = int(gl_LocalInvocationID.x);
+    const int l = tid & 15, sgid = tid >> 4;
+    const int topk = p.topk;
+    const int n = p.past + t + 1;
+    const bool use_sel = n > topk;
+    const int S = use_sel ? topk : n;
+    const uint64_t qh = p.q + (uint64_t(t) * 16u + uint64_t(hh)) * 1024u;
+    const uint64_t selt = p.sel + uint64_t(t) * uint64_t(topk) * 4u;
+    float qr[16];
+    for (int e = 0; e < 16; ++e) qr[e] = F32(qh).v[l + 16 * e];
+    float mx = -3.0e38;
+    for (int j = sgid; j < S; j += 16) {
+        const int key = use_sel ? I32(selt).v[j] : j;
+        const uint64_t kr = p.K + uint64_t(key) * 1024u;
+        float d = 0.0;
+        for (int e = 0; e < 16; ++e) d += qr[e] * F32(kr).v[l + 16 * e];
+        d = NC_RED16(d) * 0.0625;
+        if (l == 0) sc[j] = d;
+        mx = max(mx, d);
+    }
+    if (l == 0) red[sgid] = mx;
+    barrier();
+    float gm = -3.0e38;
+    for (int i = 0; i < 16; ++i) gm = max(gm, red[i]);
+    barrier();
+    float sum = 0.0;
+    for (int j = tid; j < S; j += 256) {
+        const float e = exp(sc[j] - gm);
+        sc[j] = e;
+        sum += e;
+    }
+    sum = NC_RED16(sum);
+    if (l == 0) red[16 + sgid] = sum;
+    barrier();
+    float tot = 0.0;
+    for (int i = 0; i < 16; ++i) tot += red[16 + i];
+    const float inv = 1.0 / tot;
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    int j = 0;
+    for (; j + 3 < S; j += 4) {
+        const int k0 = use_sel ? I32(selt).v[j] : j;
+        const int k1 = use_sel ? I32(selt).v[j + 1] : j + 1;
+        const int k2 = use_sel ? I32(selt).v[j + 2] : j + 2;
+        const int k3 = use_sel ? I32(selt).v[j + 3] : j + 3;
+        const float v0 = F32(p.V).v[uint(k0) * 256u + uint(tid)], v1 = F32(p.V).v[uint(k1) * 256u + uint(tid)];
+        const float v2 = F32(p.V).v[uint(k2) * 256u + uint(tid)], v3 = F32(p.V).v[uint(k3) * 256u + uint(tid)];
+        a0 += sc[j] * v0; a1 += sc[j + 1] * v1; a2 += sc[j + 2] * v2; a3 += sc[j + 3] * v3;
+    }
+    for (; j < S; ++j) {
+        const int key = use_sel ? I32(selt).v[j] : j;
+        a0 += sc[j] * F32(p.V).v[uint(key) * 256u + uint(tid)];
+    }
+    F32(p.out_).v[(uint(t) * 16u + uint(hh)) * 256u + uint(tid)] = ((a0 + a1) + (a2 + a3)) * inv;
+}

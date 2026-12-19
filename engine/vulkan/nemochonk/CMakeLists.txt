@@ -1,0 +1,62 @@
+# engine/vulkan/nemochonk/CMakeLists.txt - strata-nemochonk on Vulkan (ncvk): the NemoChonk-Nano-95B-A7B engine for AMD Radeon cards under
+# Mesa RADV, a port of the SYCL engine (engine/src/nemochonk/sycl/ncsy).  Built when STRATA_VK_NEMOCHONK is ON; the `strata` binary and
+# its runtime are not touched (this program links its own build of src/gpu/runtime.cpp, with the nc shaders registered and the 8- / 16-bit
+# storage features on).
+set(_nc_shaders nc_s8r nc_bf16m1 nc_grouped nc_fwht nc_multi nc_moe_prep nc_elem nc_norm nc_embed nc_gdp nc_dsa_attn nc_dsa_dec nc_dsa_idx nc_route)
+set(_nc_gemv_codes 2 3 4 5 6 7 8 9 16 17)
+set(_nc_gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(_nc_common "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nc_common.glsl")
+set(_nc_hdrs "")
+function(_nc_shader oname src defs)
+  set(spv "${_nc_gen}/${oname}.spv")
+  set(hdr "${_nc_gen}/${oname}_spv.h")
+  add_custom_command(
+    OUTPUT ${spv} ${hdr}
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${_nc_gen}"
+    COMMAND ${GLSLC} ${defs} "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${src}.comp" -O --target-env=vulkan1.2 -o "${spv}"
+    COMMAND ${CMAKE_COMMAND} -DSPV=${spv} -DHDR=${hdr} -DNAME=${oname} -DSPIRVDIS=${SPIRV_DIS}
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/../shaders/embed_spv.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/shaders/${src}.comp" ${_nc_common}
+    COMMENT "glslc nemochonk/${src}.comp (${oname})"
+    VERBATIM)
+  set(_nc_hdrs ${_nc_hdrs} ${hdr} PARENT_SCOPE)
+endfunction()
+foreach(s ${_nc_shaders})
+  _nc_shader(${s} ${s} "")
+endforeach()
+foreach(c ${_nc_gemv_codes})
+  _nc_shader(nc_gemv_${c} nc_gemv "-DCODE=${c}")
+endforeach()
+# the matrix-core products of the prompt (nc_mm.comp): dense S8R / BF16, grouped experts E8P / S3_K / MXFP4
+foreach(c 16 30)
+  _nc_shader(nc_mm_d${c} nc_mm "-DWCODE=${c};-DGROUPED=0")
+endforeach()
+foreach(c 3 7 9)
+  _nc_shader(nc_mm_g${c} nc_mm "-DWCODE=${c};-DGROUPED=1")
+endforeach()
+add_custom_target(ncvk_shader_headers DEPENDS ${_nc_hdrs})
+
+find_package(Threads REQUIRED)
+# the runtime again, with the nc shaders in its registry
+add_library(strata_gpu_vulkan_nc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/../src/gpu/runtime.cpp)
+target_include_directories(strata_gpu_vulkan_nc BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../vulkan_compat)
+target_include_directories(strata_gpu_vulkan_nc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include ${STRATA_ROOT}/include ${Vulkan_INCLUDE_DIRS})
+target_include_directories(strata_gpu_vulkan_nc PRIVATE ${_nc_gen} ${CMAKE_CURRENT_SOURCE_DIR})
+target_compile_definitions(strata_gpu_vulkan_nc PUBLIC STRATA_GPU_VULKAN=1 PRIVATE STRATA_VK_NEMOCHONK=1)
+target_link_libraries(strata_gpu_vulkan_nc PUBLIC strata_shaders ${Vulkan_LIBRARIES} Threads::Threads ${CMAKE_DL_LIBS})
+add_dependencies(strata_gpu_vulkan_nc strata_shader_headers ncvk_shader_headers)
+
+# the bundled zstd decoder (the pack manifest, Section 0, is a zstd frame)
+set(_zd "${STRATA_ROOT}/third_party/zstd-dec")
+add_library(ncvk_zstd STATIC
+  ${_zd}/common/debug.c ${_zd}/common/entropy_common.c ${_zd}/common/error_private.c ${_zd}/common/fse_decompress.c
+  ${_zd}/common/xxhash.c ${_zd}/common/zstd_common.c ${_zd}/decompress/huf_decompress.c ${_zd}/decompress/zstd_ddict.c
+  ${_zd}/decompress/zstd_decompress.c ${_zd}/decompress/zstd_decompress_block.c)
+target_include_directories(ncvk_zstd PUBLIC ${_zd} ${_zd}/common ${_zd}/decompress)
+target_compile_definitions(ncvk_zstd PRIVATE ZSTD_DISABLE_ASM=1)
+
+add_executable(strata-nemochonk ncvk_main.cpp ncvk_engine.cpp ncvk_moe.cpp ncvk_kernels.cpp ncvk_serve.cpp
+               ${STRATA_ROOT}/src/nemochonk/ncx/ncx_pack.cpp)
+target_include_directories(strata-nemochonk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${STRATA_ROOT}/src/nemochonk/ncx)
+target_link_libraries(strata-nemochonk PRIVATE strata_gpu_vulkan_nc ncvk_zstd)
+set_target_properties(strata-nemochonk PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
