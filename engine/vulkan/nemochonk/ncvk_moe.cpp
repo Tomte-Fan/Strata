@@ -81,11 +81,15 @@ void Engine::moe_layer(int lid, int Tn) {
         //   then           | the missed experts' w2
         // RX 9070 XT on PCIe 4.0 x16, ~55 misses a step (~6.5 ms of copies in a ~16.5 ms step), 8 chats x 200: 62.0 -> 66.1-66.5 tok/s;
         // RX 7900 XTX 91.8-92.6 -> 96.2-96.5; RX 6900 XT 52.4-52.9 -> 56.5-56.6 (2026-12-20, the same tokens).  NCVK_HITS_FIRST=0: the order below.
-        const MissRing ring{ring_ents, scratch[0], ring_cnt, hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(nring),
-                            static_cast<uint32_t>(scratch_bytes)};
+        const MissRing ring{ring_ents, scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt,
+                            hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(ring_slots()), static_cast<uint32_t>(scratch_bytes)};
         const uint32_t sb = static_cast<uint32_t>(scratch_bytes);
         moe_prep_items(q, ridx, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d, &ring, zin);
         copy_slabs(q, ring_ents, 10, sb);
+        if (promo_pipe && slot + 1 < static_cast<int>(moe_lids.size())) {  // the next MoE layer's admissions (VRAM -> VRAM) beside the PCIe copy
+            no_barrier_next(q.s);
+            copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * 10, 10, sb);
+        }
         no_barrier_next(q.s);
         GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
         no_barrier_next(q.s);
@@ -106,8 +110,8 @@ void Engine::moe_layer(int lid, int Tn) {
         shared_done = true;
     } else if (dasync) {
         // a missed expert goes into the step's VRAM scratch ring first (27 GB/s by nc_copy; the expert GEMV reads pinned RAM at ~14)
-        const MissRing ring{ring_ents, scratch[0], ring_cnt, hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(nring),
-                            static_cast<uint32_t>(scratch_bytes)};
+        const MissRing ring{ring_ents, scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt,
+                            hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(ring_slots()), static_cast<uint32_t>(scratch_bytes)};
         const bool use_ring = ring_on && ring_ents && ring_cnt;
         moe_prep_items(q, ridx, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d, use_ring ? &ring : nullptr);
         if (use_ring) copy_slabs(q, ring_ents, 30, static_cast<uint32_t>(scratch_bytes));  // the three parts of every slab

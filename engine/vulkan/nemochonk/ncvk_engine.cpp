@@ -219,11 +219,15 @@ void Engine::load(const Opts& op) {
     scratch_bytes = (maxbody + 255) & ~static_cast<size_t>(255);
     // one block: the decode step's miss ring addresses the slots as base + i * scratch_bytes
     // a step on a 16 GiB card misses ~70 experts (RX 6900 XT, 8 GiB pool): past the ring's slots a miss is read over PCIe at half the
-    // copy's speed, so a smaller pool gets 128 slots (as HIP's scratch); NCVK_RING_SLOTS sets it
+    // copy's speed, so a smaller pool gets 128 slots (as HIP's scratch); NCVK_RING_SLOTS sets it.  With the pipelined admissions a step
+    // takes half of the ring: 192 slots there, 128 on a bigger card (RX 9070 XT, 8 chats x 200: 66.3-66.5 with 128 and no pipeline,
+    // 66.8 with 192 and the pipeline, 63.8 with 128 and the pipeline)
     {
         const char* rs = std::getenv("NCVK_RING_SLOTS");
         const double fg0 = free_gib();
-        nring = rs ? std::max(kScratch, std::min(512, std::atoi(rs))) : (fg0 > 0 && fg0 < 14.0 ? 128 : kScratch);
+        pipe_wanted = promo_pipe_wanted(fg0);
+        nring = rs ? std::max(kScratch, std::min(512, std::atoi(rs)))
+                   : (fg0 > 0 && fg0 < 14.0 ? (pipe_wanted ? 192 : 128) : (pipe_wanted ? 128 : kScratch));
         std::fprintf(stderr, "[ncvk] decode miss ring: %d slots of %.2f MiB\n", nring, scratch_bytes / 1048576.0);
     }
     scratch[0] = dalloc<uint8_t>(scratch_bytes * static_cast<size_t>(nring));
@@ -371,6 +375,8 @@ void Engine::load(const Opts& op) {
         ring_cnt = dalloc<uint32_t>(1);
         f1_d = dalloc<uint8_t>(32);
         f2_d = dalloc<uint8_t>(32);
+        promo_pipe = ed_h && nring >= 32 && pipe_wanted;
+        if (promo_pipe) promo_h = halloc<CopyEnt>(moe_lids.size() * 10);
         ones_d = dalloc<uint8_t>(32);
         q.memset(ones_d, 1, 32).wait();
         cnt_d = dalloc<uint32_t>(2);
@@ -737,9 +743,32 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     state_flush();  // (a prompt chunk with no logits)
 }
 
+// The pipelined admissions: on by default where they were measured faster, a card with matrix cores and less than 14 GiB free after the
+// fixed part (a big share of misses: the RX 9070 XT); NCVK_PROMO_PIPE=1 / 0 turns them on / off anywhere.  Only with the hits-first order on
+// every decode layer, which issues them (moe_layer).  Compact, 2026-12-20, off -> on, the same tokens: RX 9070 XT 8 chats x 200 66.3 ->
+// 66.8-66.9 tok/s, decode after a 4096-token prompt 62.1 -> 62.8-62.9, server 65.1-65.9 -> 65.7-66.4; RX 7900 XTX server 96.2-98.2 ->
+// 95.3-97.0 (its bigger cache misses less: the larger ring costs more than it hides); RX 6900 XT chat 56.5-56.6 -> 56.5-56.6
+bool promo_pipe_wanted(double free_gib_after_fixed) {
+    auto env_is = [](const char* n, char c) { const char* e = std::getenv(n); return e && e[0] == c; };
+    if (env_is("NCVK_HITS_FIRST", '0') || std::getenv("NCVK_NO_RING") || std::getenv("NCVK_NO_OVERLAP") || std::getenv("NCVK_SIMPLE_MOE") ||
+        std::getenv("NCVK_NO_PROMOTE") || std::getenv("NCVK_NO_ASYNC"))
+        return false;
+    if (env_is("NCVK_PROMO_PIPE", '0')) return false;
+    if (env_is("NCVK_PROMO_PIPE", '1')) return true;
+    return strata::gpu::vulkan::device_has_coopmat(false, true) && free_gib_after_fixed > 0 && free_gib_after_fixed < 14.0;
+}
+
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {
-    if (n == 1) promote_step();
-    else hist_ready = false;  // a prompt chunk reuses the scratch slots: the last step's misses are gone from there
+    if (n == 1) {
+        if (promo_h) std::memset(promo_h, 0, moe_lids.size() * 10 * sizeof(CopyEnt));
+        promote_step();  // (reads the last step's half of the ring)
+        if (promo_pipe) {
+            ring_half ^= 1;
+            copy_slabs(q, promo_h, 10, static_cast<uint32_t>(scratch_bytes));  // MoE layer 0's admissions (the others: moe_layer)
+        }
+    } else {
+        hist_ready = false;  // a prompt chunk reuses the scratch slots: the last step's misses are gone from there
+    }
     if (n == 1 && ring_cnt) q.memset(ring_cnt, 0, 4);
     int done = 0;
     while (done < n) {
@@ -842,7 +871,16 @@ void Engine::promote_step() {
         it->second.insert({tick_no, s});
         exp_slot[g] = s;
         exp_dev[g] = sl.ptr;
-        q.memcpy(sl.ptr, scratch[0] + static_cast<size_t>(mk.second) * scratch_bytes, sl.bytes);
+        const uint8_t* src = scratch[0] + static_cast<size_t>(ring_base() + mk.second) * scratch_bytes;
+        if (promo_pipe) {
+            CopyEnt* row = promo_h + static_cast<size_t>(g / 512) * 10;
+            int c = 0;
+            while (c < 10 && row[c].bytes) ++c;
+            if (c < 10) row[c] = CopyEnt{addr(src), addr(sl.ptr), static_cast<uint32_t>((sl.bytes + 15) & ~static_cast<size_t>(15)), 0};
+            else q.memcpy(sl.ptr, src, sl.bytes);  // (a layer has at most 10 misses a step: not reached)
+        } else {
+            q.memcpy(sl.ptr, src, sl.bytes);
+        }
         ed_h[g].ptr = addr(sl.ptr);
         ed_h[g].vram = 1;
         ++admitted;

@@ -184,6 +184,8 @@ struct Pool {
     }
 };
 
+bool promo_pipe_wanted(double free_gib_after_fixed);  // ncvk_engine.cpp: the pipelined admissions are wanted (Engine::promo_pipe)
+
 class Engine {
 public:
     DevQueue q;   // compute stream (in order)
@@ -244,6 +246,15 @@ public:
     CopyEnt* ring_ents = nullptr;                                    // the miss ring (MissRing): the layer's copy entries and the step's counter
     uint32_t* ring_cnt = nullptr;
     bool hist_ready = false;
+    // PIPELINED ADMISSIONS (hits-first decode, NCVK_PROMO_PIPE=0: off): a step's misses take one half of the miss ring, alternating, and the
+    // copies that admit the last step's misses into the cache (from the other half) run in the step itself: MoE layer i's beside layer
+    // i - 1's PCIe copy (promo_h[i]), layer 0's before the step, instead of all of them before the step
+    bool pipe_wanted = false;           // promo_pipe_wanted() at the ring's setup
+    bool promo_pipe = false;
+    int ring_half = 0;                  // the half the current (or last) decode step took
+    CopyEnt* promo_h = nullptr;         // [moe layer][10] admission copies of the step (pinned; bytes 0: none)
+    int ring_base() const { return promo_pipe ? ring_half * (nring / 2) : 0; }
+    int ring_slots() const { return promo_pipe ? nring / 2 : nring; }
     uint64_t tick_no = 0;
     int max_promote = 32;
     long n_promoted = 0;
