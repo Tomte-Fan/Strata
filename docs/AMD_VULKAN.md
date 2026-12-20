@@ -201,7 +201,9 @@ strata components add-build engine/vulkan/build-nc/nemochonk --backend vulkan
 model on it. It reads Strata's `.strata` files (Compact and Ultra) and speaks the same server protocol as the HIP
 engine. It reads no pictures yet, so `strata launch` turns pictures off on it and downloads no picture reader. It has no
 DMTP-5 drafting (off by default in Strata 0.2.35 on every computer but a Mac). It keeps 0.6 GiB of the card's memory
-free beside its expert cache (`--reserve-gib X` changes that).
+free beside its expert cache (`--reserve-gib X` changes that). It reads a prompt 2,048 tokens at a time, or 1,024 on a
+card with less than 14 GiB free once the model's fixed part is loaded, such as the 16 GB RX 6900 XT and RX 9070 XT: the
+smaller buffers leave room for more experts on the card (`--chunk N` sets it).
 
 Measured on 2026-12-19 with the Compact file against the released HIP engine 0.1.85 (the package for each card), one
 engine at a time, a 32K context:
@@ -211,7 +213,7 @@ engine at a time, a 32K context:
 | 4,096-token prompt, tok/s | 1,972-1,974 / 1,547 | 967-969 / 380 |
 | decode after it (64 tokens), tok/s | 85.3-86.8 / 75.2-75.3 | 49.6-49.7 / 48.8 |
 | chat, 8 prompts of 200 tokens, mean tok/s | 92.6-92.9 / 76.3-76.7 | 51.2-51.4 / 49.9 |
-| through the server, 4 prompts of 256 tokens, tok/s | 92.2-92.8 / 77.4-77.5 | 49.8 / 49.7 |
+| through the server, 4 prompts of 256 tokens, tok/s | 92.2-92.8 / 77.4-77.5 | 51.7-51.9 / 49.7-49.8 |
 
 The server row is `strata launch` from a 0.2.35 package, the four prompts twice; the first three rows are the engines'
 own benchmarks, two runs each. The RX 6900 XT reads the prompt with the FP16 dot instruction, as for Qwen4 above. On the
@@ -219,7 +221,10 @@ RX 9070 XT (no HIP NemoChonk engine for it on Linux) the Vulkan engine read the 
 and decoded at 56.3-56.4 tok/s. Its next-token predictions were compared position by position with the HIP engine's (run
 on the RX 7900 XTX): the top token agreed in 99.3-99.4% of 6,739 prompt positions and in 99.0% of 1,739 decode
 positions on each of the three cards, the KL divergence under 0.001. The first three rows of the table were measured
-with a 1.0 GiB reserve, the server row with 0.6. Only the Compact file and one card at a time were tested.
+with a 1.0 GiB reserve, the server row with 0.6. The RX 6900 XT's server row was measured again on 2026-12-20 with the
+1,024-token chunk: with 2,048 it kept 3,123 experts on the card and served 49.6 tok/s, with 1,024 it keeps 3,509 and
+serves 51.7-51.9 (HIP 0.1.85 keeps 3,274; the same session). In the engine's own benchmark the smaller chunk read the
+4,096-token prompt at 971 tok/s instead of 1,200. Only the Compact file and one card at a time were tested.
 
 How it gets there, so the numbers can be checked:
 

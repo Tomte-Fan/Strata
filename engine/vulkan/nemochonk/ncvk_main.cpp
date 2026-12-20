@@ -194,7 +194,6 @@ static int strata_entry(int argc, char** argv) {
     }
     std::string model;
     Opts o;
-    o.chunk = 2048;
     ServeOpts so;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -221,7 +220,7 @@ static int strata_entry(int argc, char** argv) {
     if (info && !serve) return cmd_info(model, kv);
     if (!serve) { std::fprintf(stderr, "strata-nemochonk: no command (use --serve --model PACK, --info FILE [--kv], --version)\n"); return 1; }
     if (model.empty()) { std::fprintf(stderr, "strata-nemochonk: --serve needs --model PACK\n"); return 1; }
-    if (o.chunk < 64 || o.chunk > 8192) o.chunk = 2048;
+    if (o.chunk != 0 && (o.chunk < 64 || o.chunk > 8192)) o.chunk = 0;
     o.pack = model;
     try {
         Engine E;
@@ -243,6 +242,7 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     Opts o;
+    o.chunk = 1024;  // the dev runs: 1024 rows unless --chunk (serve chooses at load)
     std::string prompts, dump;
     int gen = 16, bench_prefill = 0, bench_decode = 0;
     bool golden = false, golden_decode = false, bench_pcie_on = false;
