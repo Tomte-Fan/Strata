@@ -51,6 +51,14 @@ class Decide(unittest.TestCase):
         self.assertEqual(R.decide(dict(CFG), cards, None, environ={}), ("keep", None, None))                   # package not readable
 
 
+    def test_a_vulkan_package_runs_on_every_amd_card(self):
+        """The AMD Vulkan engine's package says "spirv": GPU 0 is one it runs on (2026-12-20: every start on an RX 7900 XTX + RX 6900 XT stopped)."""
+        for cards in ({0: "gfx1100", 1: "gfx1030"}, {0: "gfx1100", 1: "gfx1201", 2: "gfx1030"}):
+            with self.subTest(cards=cards):
+                self.assertEqual(R.decide(dict(CFG), cards, [R.ANY_AMD_CARD], environ={}), ("keep", None, None))
+        self.assertEqual(R.repair_at_start("/no/such/config.json", dict(CFG), cards={0: "gfx1100", 1: "gfx1030"}, built=["spirv"], environ={}), False)
+
+
 class CardOrder(unittest.TestCase):
     def test_linux_reads_the_kfd_order(self):
         self.assertEqual(R.card_archs(platform="linux", kfd={0: "gfx1100", 1: "gfx1031"}), {0: "gfx1100", 1: "gfx1031"})
