@@ -1959,7 +1959,7 @@ class Runner:
         its own path (DEFAULT_DMTP5_METAL, derive_config's metal branch); not knowing the card is off."""
         from strata_control import nemochonk_family, nemochonk_fit
         try:
-            if self.nemochonk_on_mac():
+            if self.nemochonk_on_mac() or self.nemochonk_on_vulkan():        # the AMD Vulkan engine has no DMTP-5 (nemochonk_family.VULKAN_NO_DRAFTING_WORDS)
                 return False
             backend, gpus, unified, ram = self._nemochonk_here(base)
             if backend == "metal":
@@ -1979,6 +1979,8 @@ class Runner:
         try:
             if self.nemochonk_on_mac():
                 return True
+            if self.nemochonk_on_vulkan():
+                return False
             backend, gpus, unified, _ram = self._nemochonk_here(base)
             lead = max(gpus, key=lambda g: float(g.get("vram_gb") or 0.0), default=None)
             return nemochonk_fit.drafts_here(backend, lead, unified)

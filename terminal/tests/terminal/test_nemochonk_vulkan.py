@@ -137,6 +137,25 @@ class Install(unittest.TestCase):
                 else:
                     self.assertIn(F.VISION_CONFIG_KEY, cfg)
 
+    def test_the_vulkan_engine_never_drafts(self):
+        """0.2.36 drafts with DMTP-5 by default on RDNA4 and on `--mtp on`; the Vulkan engine has no DMTP-5: no DMTP5 file is fetched (download fails this test) and no --dmtp5 flag is written."""
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+            home_dir = Path(td)
+            self.prepare(home_dir, vision_file=False)
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="no", mtp="on")
+            self.assertEqual(self.run_install(a, home_dir, True), 0)
+            cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+            self.assertNotIn("--dmtp5", cfg["args"])
+
+
+class LaunchDrafting(unittest.TestCase):
+    def test_no_dmtp5_by_default_or_on_request_on_the_vulkan_engine(self):
+        runner = R.Runner.__new__(R.Runner)
+        with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=False), mock.patch.object(R.Runner, "nemochonk_on_vulkan", return_value=True), \
+                mock.patch.object(R.Runner, "_nemochonk_here", side_effect=AssertionError("the card is not asked on the Vulkan engine")):
+            self.assertFalse(runner.nemochonk_dmtp5_default({}))
+            self.assertFalse(runner.nemochonk_drafts_here({}))
+
 
 if __name__ == "__main__":
     unittest.main()
