@@ -211,20 +211,21 @@ same engine built from main (1503ce9f3) for gfx1201, run with the system's ROCm.
 
 | Vulkan / HIP | RX 7900 XTX | RX 6900 XT | RX 9070 XT |
 |---|---|---|---|
-| 4,096-token prompt, tok/s | 1,978-1,982 / 1,552-1,566 | 970-975 / 380-381 | 1,396-1,439 / 537-625 |
-| decode after it (64 tokens), tok/s | 91.8-92.2 / 75.3-75.4 | 54.3 / 48.8 | 62.0-62.2 / 62.2 |
-| chat, 8 prompts of 200 tokens, mean tok/s | 96.5-96.6 / 76.1-76.3 | 56.5-56.6 / 49.8 | 66.3 / 65.1-65.2 |
-| through the server, 4 prompts of 256 tokens, tok/s | 96.9-98.5 / 77.2-77.4 | 56.0-56.2 / 49.7-49.8 | 64.9-65.9 / 63.7-64.3 |
+| 4,096-token prompt, tok/s | 1,978-1,982 / 1,552-1,566 | 970-975 / 380-381 | 1,410-1,415 / 568-625 |
+| decode after it (64 tokens), tok/s | 91.8-92.2 / 75.3-75.4 | 54.3 / 48.8 | 62.8 / 62.2 |
+| chat, 8 prompts of 200 tokens, mean tok/s | 96.5-96.6 / 76.1-76.3 | 56.5-56.6 / 49.8 | 66.9 / 65.1-65.2 |
+| through the server, 4 prompts of 256 tokens, tok/s | 96.9-98.5 / 77.2-77.4 | 56.0-56.2 / 49.7-49.8 | 65.7-66.4 / 63.7-64.3 |
 
 The first three rows are the engines' own benchmarks, two runs each. The server row is `strata launch` from a 0.2.35
-package, the four prompts twice in each of two starts (three for the RX 9070 XT's Vulkan engine); the RX 9070 XT's HIP
-build was added with `strata components add-build`. The RX 6900 XT reads the prompt with the FP16 dot instruction, as
-for Qwen4 above. The RX 6900 XT and RX 9070 XT read the prompt 1,024 tokens at a time, the RX 7900 XTX 2,048. On the RX
-9070 XT, 2,048 would read the 4,096-token prompt at 1,802-1,808 tok/s but keep 3,084 experts on the card instead of
-3,472, and chat fell to 63.3 tok/s. The next-token predictions were compared position by position with the HIP engine's
-(run on the RX 7900 XTX): the top token agreed in 99.0% of 1,739 decode positions on the RX 7900 XTX and the RX 6900 XT,
-the KL divergence under 0.001; in the prompt, measured on 2026-12-19, in 99.3-99.4% of 6,739 positions on each of the
-three cards. Only the Compact file and one card at a time were tested.
+package, the four prompts twice in each of two starts; the RX 9070 XT's HIP build was added with `strata components
+add-build`. The RX 6900 XT reads the prompt with the FP16 dot instruction, as for Qwen4 above. The RX 6900 XT and RX
+9070 XT read the prompt 1,024 tokens at a time, the RX 7900 XTX 2,048. On the RX 9070 XT, 2,048 reads the 4,096-token
+prompt at 1,792-1,810 tok/s but keeps 3,009 experts on the card instead of 3,394, and the decode after it falls to
+60.4-60.5 tok/s. The next-token predictions were compared position by position with the HIP engine's (run on the RX 7900
+XTX): the top token agreed in 99.0% of 1,739 decode positions on the RX 7900 XTX and the RX 6900 XT, the KL divergence
+under 0.001; in the prompt, measured on 2026-12-19, in 99.3-99.4% of 6,739 positions on each of the three cards. Every
+change of 2026-12-20 gave the same tokens as the build before it on each card. Only the Compact file and one card at a
+time were tested.
 
 Decode, where it differs from the HIP engine: a missed expert is copied over PCIe into a slot on the card (a 16 GB
 card misses about 55-70 of a step's 280), and that copy is most of a step on a PCIe 4.0 card. The Vulkan engine copies
@@ -233,6 +234,13 @@ what does not need it: the shared expert and the experts already on the card fir
 while their second part comes in. Chat, 8 prompts of 200 tokens, against the order before (2026-12-20, the same
 tokens): RX 9070 XT 62.0 -> 66.1-66.5 tok/s, RX 7900 XTX 91.8-92.6 -> 96.2-96.5, RX 6900 XT 52.4-52.9 -> 56.5-56.6.
 `NCVK_HITS_FIRST=0` turns it off.
+
+On the RX 9070 XT the copies that move a step's missed experts into the card's cache also run during the next step,
+beside its PCIe copies, instead of before it (~0.45 ms a step). Against the build without it (2026-12-20, the same
+tokens): chat 66.3 -> 66.8-66.9 tok/s, decode after a 4,096-token prompt 62.0-62.1 -> 62.8-62.9, through the server
+65.1-65.9 -> 65.7-66.4. On the RX 7900 XTX it was not faster (through the server 96.2-98.2 -> 95.3-97.0) and on the RX
+6900 XT it made no difference, so it is on only on a card with matrix cores and less than 14 GiB free after the model's
+fixed part. `NCVK_PROMO_PIPE=1` or `0` turns it on or off.
 
 How it gets there, so the numbers can be checked:
 
