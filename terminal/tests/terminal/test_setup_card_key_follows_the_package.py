@@ -40,6 +40,10 @@ class CardKey(unittest.TestCase):
         self.assertEqual(keys({0: "gfx1100", 1: "gfx1031"}, ["gfx1201"]), {})
         self.assertEqual(keys({0: "gfx1100", 1: "gfx1031", 2: "gfx1032"}, ["gfx1031", "gfx1032"]), {})
 
+    def test_a_vulkan_package_keeps_the_usual_key(self):
+        """The AMD Vulkan engine's package ("spirv") runs on every AMD card: GPU 0 is kept, never "no key" (the start then stopped)."""
+        self.assertEqual(keys({0: "gfx1100", 1: "gfx1030"}, [H.ANY_AMD_CARD]), {"gpu": 0, "gpus_asked": True})
+
     def test_the_real_flow_the_card_step_has_filled_a_gpu_but_nobody_named_one(self):
         """LITE-OUT's review: setup.main's AMD card step sets a.gpu = the main card before install_qwen4; the rule must still run (_card_named is False)."""
         self.assertEqual(keys({0: "gfx1100", 1: "gfx1031"}, ["gfx1030", "gfx1031"], named=False, gpu=0), {"gpu": 1, "gpus_asked": True, "gpus_by": "start"})
