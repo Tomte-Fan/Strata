@@ -230,6 +230,7 @@ public:
     // no-sync decode (every non-resident expert is in pinned host RAM): device table, flags and hit counters
     ExpDev* ed_d = nullptr;
     uint8_t *f1_d = nullptr, *f2_d = nullptr;
+    uint8_t* ones_d = nullptr;  // 32 flags of 1 (rotate): the routed input rotated once before nc_moe_prep (hits-first order)
     uint32_t* cnt_d = nullptr;
     bool async_ok = false;
     void fold_counters();

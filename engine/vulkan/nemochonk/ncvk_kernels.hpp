@@ -72,14 +72,16 @@ void mm_grouped(Stream q, int code, const Tile* tiles, int ntiles, int N, int K,
 void gemm_grouped(Stream q, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap);
 void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask = 0xFFFFFFFFu, int blocks_per_row = 1);
 void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag);
-void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag);
+// rows: 0 all, 1 the rows whose flag bit 1 is clear, 2 those with it set
+void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag, int rows = 0);
 inline bool g_multi_lc = true;  // lane-contiguous expert GEMV (off when the expert slabs are not 8-byte aligned, or NCVK_OLD_MULTI)
-void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K);
+// sel: 0 every item, 1 the items with pad 0 (resident or read from RAM), 2 those with pad 1 (in the step's scratch ring: copied this layer)
+void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K, int sel = 0);
 // ring: the step's VRAM scratch ring for the missed experts (null: the items read the RAM slabs): copy entries ents[10], slot base scr of nscr
 // slots of scr_bytes, the step's slot counter scnt, the layer's miss row (slot or -1 per routed expert)
 struct MissRing { CopyEnt* ents; uint8_t* scr; uint32_t* scnt; int32_t* miss; uint32_t nscr, scr_bytes; };
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
-                    const MissRing* ring = nullptr);
+                    const MissRing* ring = nullptr, const float* xraw = nullptr);  // xraw: see nc_moe_prep.comp
 // slab copies by the shader cores (nc_copy.comp): n entries of at most max_bytes each
 void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes);
 void replicate_row(Stream q, const float* x, float* y, int n, int K);

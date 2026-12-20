@@ -367,10 +367,12 @@ void Engine::load(const Opts& op) {
         hist_d = dalloc<int32_t>(moe_lids.size() * 20);
         hist_h = halloc<int32_t>(moe_lids.size() * 20);
         q.memset(hist_d, 0xFF, moe_lids.size() * 20 * 4).wait();  // -1: no ring slot
-        ring_ents = dalloc<CopyEnt>(10);
+        ring_ents = dalloc<CopyEnt>(30);  // three an expert: its w1 part, then the two halves of the rest
         ring_cnt = dalloc<uint32_t>(1);
         f1_d = dalloc<uint8_t>(32);
         f2_d = dalloc<uint8_t>(32);
+        ones_d = dalloc<uint8_t>(32);
+        q.memset(ones_d, 1, 32).wait();
         cnt_d = dalloc<uint32_t>(2);
         q.memset(cnt_d, 0, 8).wait();
     }

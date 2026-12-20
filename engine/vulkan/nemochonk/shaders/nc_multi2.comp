@@ -26,6 +26,12 @@ shared float s_red[8][RW];
 #endif
 
 void main() {
+    // the class of items this launch takes (moe_layer's hits-first order): a whole workgroup leaves at once, before the barrier
+    const uint sel = (uint(p.pad) >> 1u) & 3u;
+    if (sel != 0u) {
+        const int cls = Items(p.items).it[gl_WorkGroupID.y].pad;
+        if ((sel == 1u && cls != 0) || (sel == 2u && cls == 0)) return;
+    }
     const uint tid = gl_LocalInvocationID.x;
     for (uint i = tid; i < 512u; i += 256u) s_e8p[i] = U32(p.e8p).v[i];
     s_d255[tid] = F32(p.d255).v[tid];

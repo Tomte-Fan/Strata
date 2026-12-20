@@ -49,10 +49,17 @@ void Engine::moe_layer(int lid, int Tn) {
     { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
     // a no-sync decode step routes into its layer's row of the step's history (read back by promote_step after the step)
     int32_t* ridx = (Tn == 1 && uniform_flags && async_ok && hist_d) ? hist_d + static_cast<size_t>(slot) * 10 : idx_d;
-    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), ridx, wts, Tn, 3.16f);
     // decode with every non-resident expert in pinned host RAM: no host round trip, the expert pointers are picked on the device (kernels read the
     // pinned slabs over PCIe); otherwise the routed ids are read back and the missing slabs are staged
     const bool dasync = Tn == 1 && uniform_flags && async_ok;
+    static const bool ring_on = !std::getenv("NCVK_NO_RING");
+    static const bool hits_first_on = [] { const char* e = std::getenv("NCVK_HITS_FIRST"); return !(e && e[0] == '0'); }();
+    const bool hits_first = dasync && ovl && ring_on && ring_ents && ring_cnt && ones_d && hits_first_on;
+    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), ridx, wts, Tn, 3.16f);
+    if (hits_first) {  // the routed input rotated once, beside the routing: row 0 of xin10 (nc_moe_prep points each expert at it or at zin)
+        no_barrier_next(q.s);
+        fwht128_flagged_src(q, false, zin, 0, xin10, 1, 6, ones_d);
+    }
     std::vector<int32_t> idx(static_cast<size_t>(Tn) * 10);
     if (!dasync) q.memcpy(idx.data(), idx_d, idx.size() * 4).wait();
     tick("moe_route", t0);
@@ -64,14 +71,46 @@ void Engine::moe_layer(int lid, int Tn) {
     };
     bool shared_done = false;
 
-    if (dasync) {
+    if (hits_first) {
+        // HITS FIRST.  A missed expert's slab comes into the step's scratch ring over PCIe (nc_copy, ~26 GB/s) in three parts: its w1 part,
+        // then the two halves of the rest.  The products that do not need a part run beside it (no barrier between them), so the copy is no
+        // longer alone on the critical path:
+        //   w1 part        | the shared expert's w1, the resident experts' w1 (items marked pad 0)
+        //   w2, 1st half   | the missed experts' w1 (pad 1), the shared expert's w2, relu2 + rotation of the resident experts' rows
+        //   w2, 2nd half   | relu2 + rotation of the missed experts' rows, the resident experts' w2
+        //   then           | the missed experts' w2
+        // RX 9070 XT on PCIe 4.0 x16, ~55 misses a step (~6.5 ms of copies in a ~16.5 ms step), 8 chats x 200: 62.0 -> 66.1-66.5 tok/s;
+        // RX 7900 XTX 91.8-92.6 -> 96.2-96.5; RX 6900 XT 52.4-52.9 -> 56.5-56.6 (2026-12-20, the same tokens).  NCVK_HITS_FIRST=0: the order below.
+        const MissRing ring{ring_ents, scratch[0], ring_cnt, hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(nring),
+                            static_cast<uint32_t>(scratch_bytes)};
+        const uint32_t sb = static_cast<uint32_t>(scratch_bytes);
+        moe_prep_items(q, ridx, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d, &ring, zin);
+        copy_slabs(q, ring_ents, 10, sb);
+        no_barrier_next(q.s);
+        GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
+        no_barrier_next(q.s);
+        gemv_multi(q, items_d, 10, 4096, 768, 1);
+        copy_slabs(q, ring_ents + 10, 10, sb);
+        no_barrier_next(q.s);
+        gemv_multi(q, items_d, 10, 4096, 768, 2);
+        no_barrier_next(q.s);
+        GEMV_TR2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+        no_barrier_next(q.s);
+        fwht128_flagged_src(q, true, h10, 4096, h10, 10, 32, f2_d, 1);  // relu2 + rotate the resident experts' rows, in place
+        copy_slabs(q, ring_ents + 20, 10, sb);
+        no_barrier_next(q.s);
+        fwht128_flagged_src(q, true, h10, 4096, h10, 10, 32, f2_d, 2);  // ... and the missed experts' rows
+        no_barrier_next(q.s);
+        gemv_multi(q, items_d + 10, 10, 768, 4096, 1);
+        gemv_multi(q, items_d + 10, 10, 768, 4096, 2);
+        shared_done = true;
+    } else if (dasync) {
         // a missed expert goes into the step's VRAM scratch ring first (27 GB/s by nc_copy; the expert GEMV reads pinned RAM at ~14)
-        static const bool ring_on = !std::getenv("NCVK_NO_RING");
         const MissRing ring{ring_ents, scratch[0], ring_cnt, hist_d + moe_lids.size() * 10 + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(nring),
                             static_cast<uint32_t>(scratch_bytes)};
         const bool use_ring = ring_on && ring_ents && ring_cnt;
         moe_prep_items(q, ridx, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, h10, eo, f1_d, f2_d, cnt_d, use_ring ? &ring : nullptr);
-        if (use_ring) copy_slabs(q, ring_ents, 10, static_cast<uint32_t>(scratch_bytes));
+        if (use_ring) copy_slabs(q, ring_ents, 30, static_cast<uint32_t>(scratch_bytes));  // the three parts of every slab
         // beside the PCIe copy (only after it: the copy's barrier is the one that orders them after nc_moe_prep): the shared expert's
         // first product (xb -> hbuf) and the rotation of the routed input (zin -> xin10)
         const bool side = ovl && use_ring;
