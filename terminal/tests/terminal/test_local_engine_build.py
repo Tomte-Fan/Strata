@@ -208,6 +208,29 @@ class ShapeBuild(UpdaterCase):
         self.assertEqual(ec.pinned_folder(shape_engine.root("nemochonk", self.components)), added["folder"])
         self.assertEqual(ec.resolve(self.components, backend=self.family["backend"]).root.name, strata_before, "the Strata engine in use is unchanged")
 
+    def test_a_chosen_nemochonk_build_is_started_without_asking_the_feed(self):
+        """The person's own NemoChonk build, chosen by add-build: launch and setup (shape_engine.ensure) start it and fetch nothing.  Before, the feed's package of the same version for
+        this card ("another build") was downloaded beside it and never used: 721 MB of hip-rx7900 0.1.85 beside a local Vulkan 0.1.85 (2026-12-20)."""
+        from tests.terminal.launch_support import run_cli
+        from strata_control import shape_engine
+        self.install_current()
+        folder = self.build("nc3", "x")
+        (folder / "strata").unlink()
+        exe = folder / "strata-nemochonk"
+        exe.write_text("#!/bin/sh\necho 'strata-nemochonk 0.1.85 (built here)'\n", encoding="utf-8")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        code, out, err = run_cli(["components", "add-build", str(folder), "--components-dir", str(self.components), "--output", "json"])
+        self.assertEqual(code, 0, err + out)
+        added = json.loads(out)["added"]
+        self.assertEqual(shape_engine.own_build_in_use("nemochonk", self.components).root.name, added["folder"])
+        with mock.patch.object(updater, "open_feed", side_effect=AssertionError("the feed was asked")), \
+                mock.patch.object(updater, "detect_hardware", side_effect=AssertionError("the PC was read for a package")):
+            got = shape_engine.ensure("nemochonk", str(self.root / "no-feed"), components=self.components, emit=lambda m: self.fail(m), automatic=True)
+            self.assertEqual(Path(got).parent.name, added["folder"])
+            got = shape_engine.ensure("nemochonk", str(self.root / "no-feed"), components=self.components, emit=lambda m: self.fail(m))     # setup's call
+            self.assertEqual(Path(got).parent.name, added["folder"])
+        self.assertIsNone(shape_engine.own_build_in_use("q4_lite", self.components), "a shape with no engine")
+
     def test_a_strata_nemochonk_that_does_not_name_itself_is_refused(self):
         self.install_current()
         folder = self.build("nc2", "x")
