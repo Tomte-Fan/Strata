@@ -13386,7 +13386,7 @@ def qwen4_hip_card_for_package(gpu) -> dict | None:
         cards = H.card_archs()
         found = shape_engine.find(qwen4_family.SHAPE, full=False)
         built = [str(x) for x in (found.archs or ())]
-        if not cards or len(cards) < 2 or not built:
+        if not cards or len(cards) < 2 or not built or H.ANY_AMD_CARD in built:      # an AMD Vulkan package runs on every AMD card: the usual key
             return None
         main = int((gpu or {}).get("index", 0))
         if cards.get(main) in built or main not in cards:

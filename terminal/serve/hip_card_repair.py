@@ -27,6 +27,10 @@ PICKED_LINE = ("[strata] GPU 0 ({gpu0}) is not a card this engine package was bu
 STOP_LINE = ("[strata] GPU 0 ({gpu0}) is not a card this engine package was built for ({built}), and {why}. "
              "Pick the card for this model in the app (Cards), or start it with --gpu N.")
 GPUS_BY = "start"
+#: The "archs" of an AMD Vulkan engine package (strata_control/local_engine.py: SPIR-V, compiled by the driver for the card it runs on): it runs on every AMD card, so no card
+#: is "not one it was built for".  Before, a Vulkan package on a PC with two AMD cards and no card named stopped every start: "GPU 0 (gfx1100) is not a card this engine
+#: package was built for (spirv)" (an LXC with an RX 7900 XTX, 2026-12-20).
+ANY_AMD_CARD = "spirv"
 
 
 def package_archs(exe, cfg: dict | None = None) -> list[str] | None:
@@ -74,7 +78,7 @@ def decide(cfg: dict, cards: dict[int, str] | None, built: list[str] | None, env
     if str(cfg.get("backend") or "").lower() != "hip" or "gpu" in cfg or cfg.get("gpu_roles") or str(cfg.get("hip_ordinal") or "").strip() \
             or env.get("HIP_VISIBLE_DEVICES") or env.get("ROCR_VISIBLE_DEVICES"):
         return "keep", None, None
-    if not cards or len(cards) < 2 or not built or 0 not in cards:
+    if not cards or len(cards) < 2 or not built or 0 not in cards or ANY_AMD_CARD in built:
         return "keep", None, None
     if cards[0] in built:
         return "keep", None, None
