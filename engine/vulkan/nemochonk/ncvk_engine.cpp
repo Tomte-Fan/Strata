@@ -200,6 +200,16 @@ void Engine::load(const Opts& op) {
     init(e8p);
     std::fprintf(stderr, "[ncvk] trunk %.2f GiB uploaded in %.1fs (%zu tensors)\n", total / 1073741824.0, now_s() - t0, tens.size());
 
+    if (CH <= 0) {
+        // the prompt buffers grow with the chunk (~0.9 MiB a row), and what they take is taken from the expert pool.  A card with little
+        // VRAM (under 14 GiB free here: the 16 GB cards) reads the prompt 1024 rows at a time, every other card 2048.  --chunk / --tmax sets it.
+        //   RX 6900 XT, 2026-12-20, --ctx 32768: 2048 -> 1024 rows gives 3123 -> 3509 resident experts, decode 49.3 -> 51.1 tok/s
+        //     (4096 + 256), 8 chats x 200 50.2 -> 52.3, prompt 1200 -> 971 tok/s (HIP 0.1.85: 380 / 48.8)
+        //   RX 9070 XT, 2026-12-20, the resident experts computed beside the miss copy: 3084 -> 3472 resident experts, 8 chats x 200
+        //     63.3 -> 66.5 tok/s, 4096-token prompt ~1830 -> ~1390 tok/s (HIP from main, gfx1201: 64.2-65.1 / 576-608)
+        const double fgc = free_gib();
+        CH = (fgc > 0 && fgc < 14.0) ? 1024 : 2048;
+    }
     alloc_state();
 
     // expert pool

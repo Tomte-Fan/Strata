@@ -108,7 +108,7 @@ struct MappedFile {
 struct Opts {
     std::string pack, idx;
     int max_ctx = 32768;
-    int chunk = 1024;
+    int chunk = 0;                // prompt chunk (rows per pass); 0: chosen at load (Engine::load, after the trunk is on the card)
     double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 8 GiB)
     // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom.  0.6 GiB: through the server
     // (four prompts, 256 tokens) the 6900 XT 49.2-49.3 -> 49.8 tok/s, the 7900 XTX 91.5-92.5 -> 92.2-92.8, the 9070 XT --speed decode
