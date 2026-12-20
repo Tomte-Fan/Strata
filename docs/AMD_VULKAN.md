@@ -205,26 +205,34 @@ free beside its expert cache (`--reserve-gib X` changes that). It reads a prompt
 card with less than 14 GiB free once the model's fixed part is loaded, such as the 16 GB RX 6900 XT and RX 9070 XT: the
 smaller buffers leave room for more experts on the card (`--chunk N` sets it).
 
-Measured on 2026-12-19 with the Compact file against the released HIP engine 0.1.85 (the package for each card), one
-engine at a time, a 32K context:
+Measured on 2026-12-20 with the Compact file, one engine at a time, a 32K context, against the released HIP engine
+0.1.85 (the package for each card). There is no Linux HIP NemoChonk engine for the RX 9070 XT: its HIP column is the
+same engine built from main (1503ce9f3) for gfx1201, run with the system's ROCm.
 
-| Vulkan / HIP 0.1.85 | RX 7900 XTX | RX 6900 XT |
-|---|---|---|
-| 4,096-token prompt, tok/s | 1,972-1,974 / 1,547 | 967-969 / 380 |
-| decode after it (64 tokens), tok/s | 85.3-86.8 / 75.2-75.3 | 49.6-49.7 / 48.8 |
-| chat, 8 prompts of 200 tokens, mean tok/s | 92.6-92.9 / 76.3-76.7 | 51.2-51.4 / 49.9 |
-| through the server, 4 prompts of 256 tokens, tok/s | 92.2-92.8 / 77.4-77.5 | 51.7-51.9 / 49.7-49.8 |
+| Vulkan / HIP | RX 7900 XTX | RX 6900 XT | RX 9070 XT |
+|---|---|---|---|
+| 4,096-token prompt, tok/s | 1,978-1,982 / 1,552-1,566 | 970-975 / 380-381 | 1,396-1,439 / 537-625 |
+| decode after it (64 tokens), tok/s | 91.8-92.2 / 75.3-75.4 | 54.3 / 48.8 | 62.0-62.2 / 62.2 |
+| chat, 8 prompts of 200 tokens, mean tok/s | 96.5-96.6 / 76.1-76.3 | 56.5-56.6 / 49.8 | 66.3 / 65.1-65.2 |
+| through the server, 4 prompts of 256 tokens, tok/s | 96.9-98.5 / 77.2-77.4 | 56.0-56.2 / 49.7-49.8 | 64.9-65.9 / 63.7-64.3 |
 
-The server row is `strata launch` from a 0.2.35 package, the four prompts twice; the first three rows are the engines'
-own benchmarks, two runs each. The RX 6900 XT reads the prompt with the FP16 dot instruction, as for Qwen4 above. On the
-RX 9070 XT (no HIP NemoChonk engine for it on Linux) the Vulkan engine read the 4,096-token prompt at 1,384-1,430 tok/s
-and decoded at 56.3-56.4 tok/s. Its next-token predictions were compared position by position with the HIP engine's (run
-on the RX 7900 XTX): the top token agreed in 99.3-99.4% of 6,739 prompt positions and in 99.0% of 1,739 decode
-positions on each of the three cards, the KL divergence under 0.001. The first three rows of the table were measured
-with a 1.0 GiB reserve, the server row with 0.6. The RX 6900 XT's server row was measured again on 2026-12-20 with the
-1,024-token chunk: with 2,048 it kept 3,123 experts on the card and served 49.6 tok/s, with 1,024 it keeps 3,509 and
-serves 51.7-51.9 (HIP 0.1.85 keeps 3,274; the same session). In the engine's own benchmark the smaller chunk read the
-4,096-token prompt at 971 tok/s instead of 1,200. Only the Compact file and one card at a time were tested.
+The first three rows are the engines' own benchmarks, two runs each. The server row is `strata launch` from a 0.2.35
+package, the four prompts twice in each of two starts (three for the RX 9070 XT's Vulkan engine); the RX 9070 XT's HIP
+build was added with `strata components add-build`. The RX 6900 XT reads the prompt with the FP16 dot instruction, as
+for Qwen4 above. The RX 6900 XT and RX 9070 XT read the prompt 1,024 tokens at a time, the RX 7900 XTX 2,048. On the RX
+9070 XT, 2,048 would read the 4,096-token prompt at 1,802-1,808 tok/s but keep 3,084 experts on the card instead of
+3,472, and chat fell to 63.3 tok/s. The next-token predictions were compared position by position with the HIP engine's
+(run on the RX 7900 XTX): the top token agreed in 99.0% of 1,739 decode positions on the RX 7900 XTX and the RX 6900 XT,
+the KL divergence under 0.001; in the prompt, measured on 2026-12-19, in 99.3-99.4% of 6,739 positions on each of the
+three cards. Only the Compact file and one card at a time were tested.
+
+Decode, where it differs from the HIP engine: a missed expert is copied over PCIe into a slot on the card (a 16 GB
+card misses about 55-70 of a step's 280), and that copy is most of a step on a PCIe 4.0 card. The Vulkan engine copies
+it in three parts (the first product's weights, then the two halves of the second's) and computes beside each part
+what does not need it: the shared expert and the experts already on the card first, the missed experts' first product
+while their second part comes in. Chat, 8 prompts of 200 tokens, against the order before (2026-12-20, the same
+tokens): RX 9070 XT 62.0 -> 66.1-66.5 tok/s, RX 7900 XTX 91.8-92.6 -> 96.2-96.5, RX 6900 XT 52.4-52.9 -> 56.5-56.6.
+`NCVK_HITS_FIRST=0` turns it off.
 
 How it gets there, so the numbers can be checked:
 

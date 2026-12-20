@@ -202,19 +202,21 @@ void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const ui
     PcFwht pc{addr(X), 0, addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 1, 0, 0};
     launch(q, pf, pc, cdiv(nb, 4));
 }
-void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag) {
+void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag, int rows) {
     PIPE(pf, "nc_fwht");
     const size_t nb = static_cast<size_t>(nrows) * blocks_per_row;
-    PcFwht pc{addr(X), addr(src), addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 2, relu2 ? 1 : 0, static_cast<int32_t>(src_stride)};
+    PcFwht pc{addr(X), addr(src), addr(flag), static_cast<uint32_t>(nb), rows == 0 ? 0xFFFFFFFFu : static_cast<uint32_t>(rows), blocks_per_row, 2, relu2 ? 1 : 0,
+              static_cast<int32_t>(src_stride)};
     launch(q, pf, pc, cdiv(nb, 4));
 }
 
-void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K) {
+void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K, int sel) {
     if (nitems <= 0) return;
     if (K % 256 != 0 || N % 4 != 0) { std::fprintf(stderr, "ncvk: gemv_multi needs K %% 256 == 0 and N %% 4 == 0 (N %d K %d)\n", N, K); std::exit(1); }
-    struct { uint64_t items, e8p, d255; int32_t nitems, N, K, pad; } pc{addr(items), g_e8p, g_d255, nitems, N, K, g_multi_lc ? 1 : 0};
+    if (sel != 0 && N % 32 != 0) { std::fprintf(stderr, "ncvk: gemv_multi with an item class needs N %% 32 == 0 (N %d)\n", N); std::exit(1); }
+    struct { uint64_t items, e8p, d255; int32_t nitems, N, K, pad; } pc{addr(items), g_e8p, g_d255, nitems, N, K, (g_multi_lc ? 1 : 0) | (sel << 1)};
     static const bool old = std::getenv("NCVK_OLD_MULTI2") != nullptr;
-    if (!old && N % 32 == 0) {  // nc_multi2: a subgroup per 4 rows, 32 rows a workgroup
+    if ((!old || sel != 0) && N % 32 == 0) {  // nc_multi2: a subgroup per 4 rows, 32 rows a workgroup
         // k split over the workgroup's 8 subgroups, 4 rows a workgroup, from K 2048 (w2: K 4096, N 768; 4096 + 64 decode, ms a step:
         // RX 6900 XT 21.45 -> 20.1-20.6, RX 7900 XTX 11.90 -> 11.45-11.59; for w1 (K 768) it was slower).  NCVK_MULTI_KS_K sets the K.
         static const int ks_min_k = std::getenv("NCVK_MULTI_KS_K") ? std::atoi(std::getenv("NCVK_MULTI_KS_K")) : 2048;
@@ -233,15 +235,19 @@ void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K) {
 
 void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes) {
     PIPE(pc_, "nc_copy");
+    // NCVK_COPY_WG: workgroups an entry, each looping over its 64 KiB pieces (0 = one a piece).  RX 9070 XT chat decode, hits-first order:
+    // 4 -> 66.5 tok/s, 2 -> 66.1, 1 -> 65.1, 8 -> 64.3 (one a piece filled the cores and the products beside the copy waited)
+    static const uint32_t wg = [] { const char* e = std::getenv("NCVK_COPY_WG"); return e ? static_cast<uint32_t>(std::atoi(e)) : 4u; }();
     struct { uint64_t e; } pc{addr(ents)};
-    launch(q, pc_, pc, cdiv(max_bytes, 65536), static_cast<uint32_t>(n));
+    const uint32_t pieces = cdiv(max_bytes, 65536);
+    launch(q, pc_, pc, wg ? std::min(wg, pieces) : pieces, static_cast<uint32_t>(n));
 }
 
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
-                    const MissRing* ring) {
+                    const MissRing* ring, const float* xraw) {
     PIPE(pp, "nc_moe_prep");
-    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt, ents, scr, scnt, miss; uint32_t nscr, scr_bytes; } pc{
-        addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt), 0, 0, 0, 0, 0, 0};
+    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt, ents, scr, scnt, miss; uint32_t nscr, scr_bytes; uint64_t xraw; } pc{
+        addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt), 0, 0, 0, 0, 0, 0, addr(xraw)};
     if (ring) {
         pc.ents = addr(ring->ents);
         pc.scr = addr(ring->scr);

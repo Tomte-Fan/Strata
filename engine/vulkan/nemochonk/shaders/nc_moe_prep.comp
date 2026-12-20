@@ -1,7 +1,9 @@
 // nc_moe_prep.comp - decode, one token (ncsy moe_prep_items): from the 10 routed ids build the 20 product items (w1 and w2 of every expert),
 // the per-expert rotation flags and the hit counters, from the device expert directory of the layer (VRAM or pinned host RAM slabs).
-// A missed expert (its slab in pinned RAM) takes the next slot of the step's VRAM scratch ring when one is left: its copy entry (moved by
-// nc_copy.comp right after this) and its items point there, and miss[j] = the slot; else the items read the RAM slab, miss[j] = -1.
+// A missed expert (its slab in pinned RAM) takes the next slot of the step's VRAM scratch ring when one is left: its three copy entries (moved
+// by nc_copy.comp after this: ents[j] the slab up to w2 rounded up to 16 bytes, ents[10 + j] and ents[20 + j] the two halves of the rest) and
+// its items point there, and miss[j] = the slot; else the items read the RAM slab, miss[j] = -1.  A ring miss is marked for the hits-first
+// order (moe_layer): its items' pad = 1 and bit 1 of its f2 flag.
 #version 460
 #include "nc_common.glsl"
 layout(local_size_x = 32) in;
@@ -16,6 +18,7 @@ layout(push_constant) uniform P {
     uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt;
     uint64_t ents, scr, scnt, miss;
     uint nscr, scr_bytes;
+    uint64_t xraw;   // 0: item j's w1 input is row j of xin10 (rotated per expert after this); else xin10 row 0 (z rotated) or xraw (z) by rot1
 } p;
 
 void main() {
@@ -23,24 +26,32 @@ void main() {
     if (j >= 10) return;
     const ExpDev d = Dir(p.dir).e[I32(p.idx).v[j]];
     uint64_t w = d.ptr;
+    int k = -1;
     if (p.ents != 0ul) {
-        int k = -1;
-        Ent en = Ent(0ul, 0ul, 0u, 0u);
+        Ent e1 = Ent(0ul, 0ul, 0u, 0u), e2 = Ent(0ul, 0ul, 0u, 0u), e3 = Ent(0ul, 0ul, 0u, 0u);
         if ((d.vram & 255u) == 0u) {
             const uint s = atomicAdd(Cnt(p.scnt).c[0], 1u);
             if (s < p.nscr) {
                 k = int(s);
                 w = p.scr + uint64_t(s) * uint64_t(p.scr_bytes);
-                en = Ent(d.ptr, w, (d.bytes + 15u) & ~15u, 0u);
+                const uint total = (d.bytes + 15u) & ~15u, cut = min(total, (d.w2_off + 15u) & ~15u);
+                const uint cut2 = cut + (((total - cut) / 2u + 15u) & ~15u);
+                e1 = Ent(d.ptr, w, cut, 0u);
+                e2 = Ent(d.ptr + uint64_t(cut), w + uint64_t(cut), cut2 - cut, 0u);
+                e3 = Ent(d.ptr + uint64_t(cut2), w + uint64_t(cut2), total - cut2, 0u);
             }
         }
-        Ents(p.ents).e[j] = en;
+        Ents(p.ents).e[j] = e1;
+        Ents(p.ents).e[10 + j] = e2;
+        Ents(p.ents).e[20 + j] = e3;
         I32(p.miss).v[j] = k;
     }
-    Items(p.items).it[j] = Item(w, p.xin10 + uint64_t(j * 768 * 4), p.h10 + uint64_t(j * 4096 * 4), int(d.codes & 255u), 0);
-    Items(p.items).it[10 + j] = Item(w + uint64_t(d.w2_off), p.h10 + uint64_t(j * 4096 * 4), p.eo + uint64_t(j * 768 * 4), int((d.codes >> 8) & 255u), 0);
+    const int ring = k >= 0 ? 1 : 0;
+    const uint64_t x1 = p.xraw == 0ul ? p.xin10 + uint64_t(j * 768 * 4) : (((d.codes >> 16) & 255u) != 0u ? p.xin10 : p.xraw);
+    Items(p.items).it[j] = Item(w, x1, p.h10 + uint64_t(j * 4096 * 4), int(d.codes & 255u), ring);
+    Items(p.items).it[10 + j] = Item(w + uint64_t(d.w2_off), p.h10 + uint64_t(j * 4096 * 4), p.eo + uint64_t(j * 768 * 4), int((d.codes >> 8) & 255u), ring);
     U8(p.f1).v[j] = uint8_t((d.codes >> 16) & 255u);
-    U8(p.f2).v[j] = uint8_t(d.codes >> 24);
+    U8(p.f2).v[j] = uint8_t((d.codes >> 24) | uint(ring << 1));
     atomicAdd(Cnt(p.cnt).c[1], 1u);
     if ((d.vram & 255u) != 0u) atomicAdd(Cnt(p.cnt).c[0], 1u);
 }
