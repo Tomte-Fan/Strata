@@ -729,6 +729,24 @@ def refresh(shape: str, source: str, *, components: Path | None = None, hardware
     return {"ok": ok, "changed": bool(result.get("changed")), "status": status, "version": newest_version(shape, components), "note": result.get("note") or ""}
 
 
+def own_build_in_use(shape: str, components: Path | None = None) -> ec.EngineComponent | None:
+    """The engine a start of `shape` picks when it is a build the person added and chose (`strata components add-build` chooses it; a local package is used only while it is the
+    chosen one, engine_component.resolve), else None.  ``ensure`` then fetches nothing: the feed's package, of any version or card family, would sit unused beside it (a local
+    Vulkan NemoChonk 0.1.85 made launch and setup download the feed's 721 MB hip-rx7900 0.1.85 as "another build").  An explicit update (``refresh``, `strata update`) still asks the
+    feed.  None also when the chosen build cannot start here (resolve picks another): the feed is asked as before.  Never raises."""
+    try:
+        pin = ec.pinned_folder(root(shape, components))
+        if not pin:
+            return None
+        chosen = next((item for item in installed(shape, components) if item.root.name == pin), None)
+        if chosen is None or not chosen.local:
+            return None
+        picked = find(shape, components, full=False)
+        return picked if picked.root == chosen.root else None
+    except Exception:                                        # noqa: BLE001 - no answer: the feed decides, as before
+        return None
+
+
 def ensure(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
            quiet_when_current: bool = True, title: str | None = None, automatic: bool = False, progress: Callable[[int], None] | None = None) -> Path | None:
     """The engine of `shape` is installed and up to date, from the signed feed at `source` (a URL or a folder). Returns its program, or None with one plain line through `emit` when
@@ -738,6 +756,9 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     without one the feed is always read.  ``progress(percent)``: the download of the package, for a screen with a bar (0.2.25: the launch's bar stayed at 0% for the whole download)."""
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
+    own = own_build_in_use(shape, components)
+    if own is not None:
+        return own.exe
     hw = hardware or updater.detect_hardware()
     have = newest_version(shape, components)
     name = shown(shape, title)
