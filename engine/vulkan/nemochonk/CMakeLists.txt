@@ -81,3 +81,5 @@ add_executable(strata-nemochonk ncvk_main.cpp ncvk_engine.cpp ncvk_moe.cpp ncvk_
 target_include_directories(strata-nemochonk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${STRATA_ROOT}/src/nemochonk/ncx)
 target_link_libraries(strata-nemochonk PRIVATE strata_gpu_vulkan_nc ncvk_zstd)
 set_target_properties(strata-nemochonk PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
+# --version says the engine version of the repo (engine/CMakeLists.txt, read as STRATA_VERSION one folder up), as the strata program does
+target_compile_definitions(strata-nemochonk PRIVATE NCVK_VERSION="${STRATA_VERSION}")
