@@ -17210,6 +17210,9 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         if vision and getattr(a, "vision", None) not in (None, "auto"):
             warn(f"{nemochonk_family.VULKAN_NO_PICTURES_WORDS}: the model answers text only")
         vision = False
+        if nemochonk_fit.dmtp5_word(getattr(a, "mtp", None)) == "on":
+            warn(f"{nemochonk_family.VULKAN_NO_DRAFTING_WORDS}: the model answers without it")
+        a.mtp = "off"                                   # nor DMTP-5 (0.2.36 drafts by default on RDNA4): no DMTP5 file, no flag
     folder = nemochonk_folder(a)
     _gsq_short = {
         "iq3_s": "GSQ-RCO-IQ3_S",

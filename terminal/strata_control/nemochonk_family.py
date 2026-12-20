@@ -264,6 +264,8 @@ METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the
 #: The AMD Vulkan engine (engine/vulkan/nemochonk, `strata-nemochonk` added with `strata components add-build ... --backend vulkan`): the same --serve line protocol and flags as the HIP
 #: engine; it reads NO pictures yet (INFO images=0: serve answers a picture with a 400) and has no DMTP-5 drafting (off by default everywhere but the Mac).  On it, a start plans no Vision shard.
 VULKAN_NO_PICTURES_WORDS = "pictures are not on the AMD Vulkan engine yet"
+#: ... and no DMTP-5 drafter: 0.2.36 drafts by default on an RDNA4 card (nemochonk_fit.default_drafting), which the Vulkan engine cannot do.  On it nothing drafts and no DMTP5 file is fetched.
+VULKAN_NO_DRAFTING_WORDS = "drafting (DMTP-5) is not on the AMD Vulkan engine yet"
 
 
 def vulkan_engine(components=None) -> bool:
