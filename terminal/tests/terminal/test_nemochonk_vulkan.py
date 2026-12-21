@@ -177,6 +177,52 @@ class Install(unittest.TestCase):
             self.assertIs(json.loads(cfg_path.read_text(encoding="utf-8")).get("mtp"), False)          # the person's own Off is kept
 
 
+class BuildChoice(unittest.TestCase):
+    """The build a computer gets when none is named (nemochonk_fit.recommend): its plan applies CUDA-only rules (elastic KV) unless a backend is given.  On the AMD Vulkan engine setup and
+    `strata launch` judge by AMD's rules ("hip") with no drafter; the HIP engine and the other makes keep the call they had."""
+
+    def spy(self):
+        from strata_control import nemochonk_fit
+        real, seen = nemochonk_fit.plan, []
+
+        def plan(*args, **kw):
+            p = real(*args, **kw)
+            seen.append((kw.get("backend", "cuda"), kw.get("dmtp5"), p["elastic"]))
+            return p
+        return mock.patch.object(nemochonk_fit, "plan", side_effect=plan), seen
+
+    def launch(self, vulkan: bool):
+        from strata_cli.launch import cmd as C
+        gpus = [{"vendor": "amd", "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "usable": True}]
+        hw = {"ram_gb": 64.0, "ram_available_gb": 60.0, "gpus": gpus, "mac": False}
+        comp = mock.Mock(raw=hw, ram_gb=64.0, gpus=gpus, usable_gpus=gpus, main_vram_gb=24.0, engine_vendor="amd", other_vendor_note=None, new_card_note=None)
+        cat = mock.Mock()
+        cat.computer.return_value = comp
+        cat.max_context.return_value = F.DEFAULT_CONTEXT
+        cat.rows.return_value = []
+        patch, seen = self.spy()
+        with patch, mock.patch.object(F, "vulkan_engine", return_value=vulkan):
+            C.apply_defaults(S.LaunchSettings(family="nemochonk"), cat)
+        return seen
+
+    def test_strata_launch_judges_the_vulkan_engine_by_amds_rules(self):
+        self.assertEqual(self.launch(True)[0], ("hip", "off", False))                                  # recommend's plan of Ultra
+        self.assertEqual(self.launch(False)[0], ("cuda", None, True))                                  # the HIP engine: the call it had
+
+    def test_setup_judges_the_vulkan_engine_by_amds_rules(self):
+        for vulkan, want in ((True, ("hip", "off", False)), (False, ("cuda", None, True))):
+            with self.subTest(vulkan=vulkan), tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+                home_dir = Path(td)
+                folder = Install.prepare(Install(), home_dir, vision_file=False)
+                with open(folder / F.MODEL_FILES["Ultra"], "wb") as f:                                 # either build may be chosen: both are here, nothing is fetched
+                    sparse_sized(f, F.FILES[F.MODEL_FILES["Ultra"]][0])
+                patch, seen = self.spy()
+                a = ns(models_dir=str(home_dir / "models"), context=131072, vision="no", mtp="off")
+                with patch, mock.patch.object(F, "gsqrco_released", return_value=False):          # the packs' plan (0.2.42 picks a GSQ-RCO GGUF on HIP / CUDA when nothing is named)
+                    self.assertEqual(Install.run_install(Install(), a, home_dir, vulkan), 0)
+                self.assertEqual(seen[0], want)                                                        # recommend's plan of Ultra
+
+
 class Refresh(unittest.TestCase):
     """The stale-config refresh (state_epoch, setup.refresh_untouched_config) runs setup again with the words choices_from_config reads from the config.  A config written for the
     Vulkan engine has no DMTP5 key because the engine cannot draft, not because the person said Off: the refresh says no --mtp word, so it does not save an Off."""

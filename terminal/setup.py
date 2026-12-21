@@ -17227,6 +17227,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
             warn(f"{nemochonk_family.VULKAN_NO_DRAFTING_WORDS}: the model answers without it")
         # nor DMTP-5 (0.2.36 drafts by default on RDNA4): no DMTP5 file, no flag.  This is the engine's limit, not the person's Off: a.mtp stays as said, so no "mtp": false is
         # written (nemochonk_off_cleaner) and a later setup with the HIP engine drafts by default again.
+    vulkan_plan = {"backend": "hip", "dmtp5": "off"} if vulkan else {}       # the AMD Vulkan engine's build choice: AMD's rules (no CUDA-only elastic KV), no drafter
     folder = nemochonk_folder(a)
     _gsq_short = {
         "iq3_s": "GSQ-RCO-IQ3_S",
@@ -17252,9 +17253,10 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         if local is not None and local.suffix.lower() == ".strata":
             own_strata_check(local)
     resolved_req = req_build
-    rec_fn = nemochonk_fit.recommend_gsqrco if nemochonk_family.gsqrco_released() else nemochonk_fit.recommend
+    rec_fn = nemochonk_fit.recommend_gsqrco if (nemochonk_family.gsqrco_released() and not vulkan) else nemochonk_fit.recommend     # (the AMD Vulkan engine runs the Strata packs only)
     model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
-        nemochonk_family.community_size(local) if local is not None else None) or rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail)
+        nemochonk_family.community_size(local) if local is not None else None) or rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail,
+                                                                                **vulkan_plan)
     if a.model and resolved_req not in nemochonk_family.ALL_BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.ALL_BUILDS))
     if own and local is None:
@@ -17276,7 +17278,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     model_name = nemochonk_family.build_file(model) if pack else (local.name if local is not None else model)
     if local is not None and not pack:
         say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the official builds)")
-    plan = nemochonk_plan(a, model if pack else rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail,
+    plan = nemochonk_plan(a, model if pack else rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail, **vulkan_plan), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail,
                           no_drafting=vulkan)
     say()
     say("  memory plan: " + plan["words"])

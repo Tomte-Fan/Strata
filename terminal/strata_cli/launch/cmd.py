@@ -578,9 +578,12 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
                     ram_avail = avail
             except Exception:                                    # noqa: BLE001
                 ram_avail = None
+        from strata_control import nemochonk_family
+        vulkan = not mac and str(getattr(comp, "engine_vendor", None) or "").lower() == "amd" and nemochonk_family.vulkan_engine()
         s.model = nemochonk_fit.recommend(vrams, comp.ram_gb or 0, unified=unified, mac=mac,
                                           vision=s.vision not in ("off", "no"),
-                                          ram_available_gib=ram_avail)
+                                          ram_available_gib=ram_avail,
+                                          **({"backend": "hip", "dmtp5": "off"} if vulkan else {}))     # the AMD Vulkan engine: AMD's rules (no CUDA-only elastic KV), no drafter
     if s.family == "glimmer" and not s.model and not s.model_path:
         from strata_control import glimmer_fit
         cards = comp.usable_gpus
