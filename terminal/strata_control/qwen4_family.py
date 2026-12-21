@@ -569,6 +569,9 @@ LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
+#: The AMD Vulkan engine (engine/vulkan) has no Loop: its q4_lite build links loop_adapter_stub.cpp, which refuses --loop-adapter, so the engine would stop at the start.  ("gguf", "hip") and the main
+#: tier's "hip" row are the HIP engine's; on the Vulkan engine loop_ready is False and `--loop on` says this line and stays off.
+VULKAN_NO_LOOP_WORDS = "Loop (2 steps) is not on the AMD Vulkan engine yet, so it stays off."
 _BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac", "sycl": "an Intel Arc card"}
 
 
@@ -582,6 +585,8 @@ def loop_ready(build, backend=None, *, env: dict | None = None, components=None)
     if build not in ALL_BUILDS:
         return False
     be = str(backend or "cuda").lower()
+    if be in ("hip", "vulkan") and vulkan_engine(components):              # the AMD Vulkan engine has no Loop (VULKAN_NO_LOOP_WORDS)
+        return False
     if uses_main_converter(build, be, env=env, components=components):
         if be in MAIN_TIER_LOOP_READY:
             return bool(MAIN_TIER_LOOP_READY[be])
@@ -592,7 +597,9 @@ def loop_ready(build, backend=None, *, env: dict | None = None, components=None)
 
 
 def loop_coming_note(build=None, backend=None) -> str:
-    """The line for `--loop on` that does not count yet: LOOP_COMING_NOTE, naming the model and the card when they are known."""
+    """The line for `--loop on` that does not count yet: LOOP_COMING_NOTE, naming the model and the card when they are known (VULKAN_NO_LOOP_WORDS on the AMD Vulkan engine)."""
+    if str(backend or "").lower() in ("hip", "vulkan") and vulkan_engine():
+        return VULKAN_NO_LOOP_WORDS
     if build in ALL_BUILDS and str(backend or "").lower() in _BACKEND_WORDS:
         return f"Loop (2 steps) is coming: its engine support is not in this release yet for {build} on {_BACKEND_WORDS[str(backend).lower()]}, so it stays off."
     return LOOP_COMING_NOTE

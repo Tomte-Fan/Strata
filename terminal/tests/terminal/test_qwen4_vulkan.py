@@ -164,6 +164,30 @@ class Builds(unittest.TestCase):
             self.assertFalse(F.vulkan_engine_reads_strata(comps))                                      # a Vulkan build that did not say it reads them
 
 
+class Loop(unittest.TestCase):
+    """The Vulkan engine links loop_adapter_stub.cpp, which refuses --loop-adapter: `--loop on` must not reach it.  loop_ready is False there, the note names the engine, and the
+    launcher does not send the person back to setup for the Loop file.  The HIP engine keeps its Loop (LOOP_READY ("gguf", "hip"))."""
+
+    def test_no_loop_on_the_vulkan_engine_and_hip_keeps_it(self):
+        from strata_cli.launch import runner as R, settings as S
+        cfg = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": GGUF, "backend": "hip",
+               "args": ["--native", "/m/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"]}
+        s = S.LaunchSettings(family=F.FAMILY, model=F.GGUF_BUILD, loop="on")
+        with mock.patch.object(F, "vulkan_engine", return_value=True):
+            for build in (F.GGUF_BUILD, "Compact"):
+                self.assertFalse(F.loop_ready(build, "hip"), build)
+            self.assertEqual(F.loop_coming_note(F.GGUF_BUILD, "hip"), F.VULKAN_NO_LOOP_WORDS)
+            with mock.patch.object(F, "build_of_config", return_value=F.GGUF_BUILD), mock.patch.object(F, "find_file", return_value=None):
+                self.assertFalse(R.qwen4_loop_adapter_missing(cfg, s))
+        with mock.patch.object(F, "vulkan_engine", return_value=False):
+            self.assertTrue(F.loop_ready(F.GGUF_BUILD, "hip"))
+            self.assertNotEqual(F.loop_coming_note(F.GGUF_BUILD, "hip"), F.VULKAN_NO_LOOP_WORDS)
+            with mock.patch.object(F, "build_of_config", return_value=F.GGUF_BUILD), mock.patch.object(F, "find_file", return_value=None):
+                self.assertTrue(R.qwen4_loop_adapter_missing(cfg, s))                               # the HIP engine: setup fetches the Loop file
+        with mock.patch.object(F, "vulkan_engine", side_effect=AssertionError("not asked off AMD")):
+            self.assertTrue(F.loop_ready(F.GGUF_BUILD, "cuda"))
+
+
 class PictureReader(unittest.TestCase):
     """The main route's picture reader on the Vulkan engine is strata-vision-vulkan (the folder's GPU reader).  A start keeps it on the card; a section written for the processor
     gets the CPU program `strata-vision` beside it, never the Vulkan reader in CPU mode."""
