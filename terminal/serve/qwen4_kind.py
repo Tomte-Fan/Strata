@@ -326,6 +326,9 @@ def amd_main_cpu_reader(cfg: dict, announce: bool = False) -> dict:
     exe_stem = Path(exe_str).stem.lower() if exe_str else ""
     if exe_stem.endswith("strata-vision-hip"):
         return cfg
+    from strata_control import vision_reader
+    if vision_reader.is_amd_reader(exe_str):              # the AMD Vulkan engine's own reader on the card (strata-vision-vulkan): a GPU reader, kept as setup wrote it
+        return cfg
     new = {k: v for k, v in vis.items() if k not in ("gpu", "cpu_exe", "elastic")}
     new["exe"] = qwen4_family.cpu_reader_of(vis.get("exe"))
     new["gpu"] = False
