@@ -613,18 +613,22 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         mac = str(vendor or "").lower() == "apple"
         is_unified = bool(unified or mac or _cards_unified(cards, vendor))
         plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
+        vulkan = plan_backend == "hip" and not mac and nemochonk_family.vulkan_engine()                # the AMD Vulkan engine has no DMTP-5: its plan holds no drafter
         p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
                                vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
-                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
+                               dmtp5="off" if vulkan else nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
     if backend == "metal":                                    # the Mac engine: no pictures (asked for: said, never an error); drafting is on by default there (DEFAULT_DMTP5_METAL)
         if s.vision in ("on", "gpu", "cpu", "yes"):
             out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.METAL_NO_PICTURES_WORDS[0].upper() + nemochonk_family.METAL_NO_PICTURES_WORDS[1:]}.", "It answers text only on a Mac."))
-    elif backend == "hip" and s.vision in ("on", "gpu", "cpu", "yes") and nemochonk_family.vulkan_engine():   # the AMD Vulkan engine: no pictures yet (said, never an error)
+    elif backend == "hip" and s.vision in ("on", "gpu", "cpu", "yes") and vulkan:   # the AMD Vulkan engine: no pictures yet (said, never an error)
         out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.VULKAN_NO_PICTURES_WORDS[0].upper() + nemochonk_family.VULKAN_NO_PICTURES_WORDS[1:]}.",
                           "It answers text only on this engine; `strata components use newest` returns to the released engine."))
+    if vulkan and nemochonk_mtp_choice(s) == "on":            # ... and no DMTP-5 drafting (said, never an error): the card may draft with the HIP engine
+        out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.VULKAN_NO_DRAFTING_WORDS[0].upper() + nemochonk_family.VULKAN_NO_DRAFTING_WORDS[1:]}.",
+                          "It answers without drafting on this engine; `strata components use newest` returns to the released engine."))
     if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
         out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
     if not p["fits"]:

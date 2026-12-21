@@ -156,6 +156,68 @@ class LaunchDrafting(unittest.TestCase):
             self.assertFalse(runner.nemochonk_dmtp5_default({}))
             self.assertFalse(runner.nemochonk_drafts_here({}))
 
+    def plan_line(self, mtp, vulkan: bool, drafts: bool = False) -> str:
+        runner = R.Runner.__new__(R.Runner)
+        runner.s = S.LaunchSettings(family="nemochonk", model="Compact", mtp=mtp)
+        with mock.patch.object(R.Runner, "is_qwen4", return_value=False), mock.patch.object(R.Runner, "is_ling32", return_value=False), \
+                mock.patch.object(R.Runner, "is_nemochonk", return_value=True), mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=False), \
+                mock.patch.object(R.Runner, "nemochonk_on_vulkan", return_value=vulkan), mock.patch.object(R.Runner, "nemochonk_dmtp5_default", return_value=False), \
+                mock.patch.object(R.Runner, "nemochonk_drafts_here", return_value=drafts):
+            return runner.drafting_plan_line()
+
+    def test_the_plan_says_the_engine_not_the_card_has_no_drafting(self):
+        """An RX 7900 / 9070 card drafts with the HIP engine: on the Vulkan engine the plan names the engine, never "this graphics card does not draft"."""
+        for mtp in ("on", None):
+            with self.subTest(mtp=mtp):
+                line = self.plan_line(mtp, vulkan=True)
+                self.assertIn(F.VULKAN_NO_DRAFTING_WORDS, line)
+                self.assertNotIn("graphics card", line)
+                self.assertNotIn("this card", line)
+        self.assertEqual(self.plan_line("off", vulkan=True), "Drafting: off (--mtp on turns it on)")
+
+    def test_the_hip_engine_keeps_the_card_words(self):
+        self.assertEqual(self.plan_line("on", vulkan=False), F.DRAFT_NOT_ON_THIS_CARD_WORDS)
+        self.assertEqual(self.plan_line(None, vulkan=False), "Drafting: off (this card does not draft with DMTP-5)")
+        self.assertEqual(self.plan_line("on", vulkan=False, drafts=True), "Drafting: DMTP5 (on; downloads a 1 GiB file)")
+
+    def test_the_refused_mtp_on_line_of_a_start_names_the_engine(self):
+        runner = R.Runner.__new__(R.Runner)
+        with mock.patch.object(R.Runner, "nemochonk_on_vulkan", return_value=True):
+            self.assertIn(F.VULKAN_NO_DRAFTING_WORDS, runner.nemochonk_no_drafting_words())
+        with mock.patch.object(R.Runner, "nemochonk_on_vulkan", return_value=False):
+            self.assertEqual(runner.nemochonk_no_drafting_words(), F.DRAFT_NOT_ON_THIS_CARD_WORDS)
+
+
+class NoticesDrafting(unittest.TestCase):
+    def notices(self, mtp, vulkan: bool):
+        from strata_control import nemochonk_fit
+        s = S.LaunchSettings(family="nemochonk", model="Compact", vision="off", mtp=mtp)
+        real = nemochonk_fit.plan
+        seen = []
+
+        def spy(*args, **kw):
+            seen.append(kw.get("dmtp5"))
+            return real(*args, **kw)
+        with mock.patch.object(F, "vulkan_engine", return_value=vulkan), mock.patch.object(nemochonk_fit, "plan", side_effect=spy), \
+                mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+            text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=16.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 16.0}]))
+        return text, seen
+
+    def test_mtp_on_is_said_and_the_plan_holds_no_drafter_on_the_vulkan_engine(self):
+        text, seen = self.notices("on", vulkan=True)
+        self.assertIn("Drafting (DMTP-5) is not on the AMD Vulkan engine yet", text)
+        self.assertEqual(seen, ["off"])
+        text, seen = self.notices(None, vulkan=True)
+        self.assertNotIn("Vulkan", text)
+        self.assertEqual(seen, ["off"])
+
+    def test_the_hip_engine_plans_the_persons_word(self):
+        for mtp in ("on", None):
+            with self.subTest(mtp=mtp):
+                text, seen = self.notices(mtp, vulkan=False)
+                self.assertNotIn("Vulkan", text)
+                self.assertEqual(seen, [mtp])
+
 
 if __name__ == "__main__":
     unittest.main()
