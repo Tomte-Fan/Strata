@@ -189,6 +189,31 @@ class Install(unittest.TestCase):
             self.assertIs(json.loads(cfg_path.read_text(encoding="utf-8")).get("mtp"), False)          # the person's own Off is kept
 
 
+class Adopt(unittest.TestCase):
+    """`strata launch --model-path` writes the run config itself (adopt.plan).  On the AMD Vulkan engine it writes what setup writes there: no DMTP5 or Vision file, flag or key,
+    even with `--mtp on` and both shards beside the pack.  The HIP engine keeps both."""
+
+    def test_the_vulkan_engine_gets_no_drafter_or_picture_keys(self):
+        from strata_cli.launch import adopt
+        for vulkan in (True, False):
+            with self.subTest(vulkan=vulkan), tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.object(F, "vulkan_engine", return_value=vulkan):
+                folder = Install.prepare(Install(), Path(td), vision_file=True, dmtp5_file=True)
+                cfg, problems = adopt.plan(family="nemochonk", model="Compact", model_dir=folder, data_dir=Path(td) / "data", src=Path(td), context=65536, kv=None,
+                                           model_name="nemochonk-compact", family_def={}, log=Path(td) / "x.log", backend="hip", vram_gb=24.0, ram_gb=64.0, drafting="on")
+                self.assertEqual(problems, [])
+                self.assertEqual(cfg["backend"], "hip")
+                keys = (F.DMTP5_CONFIG_KEY, F.VISION_CONFIG_KEY, F.VISION_DEVICE_KEY, F.VISION_RAM_KEY)
+                if vulkan:
+                    self.assertEqual(cfg["args"], ["--model", str(folder / F.MODEL_FILES["Compact"]), "--ctx", "65536"])
+                    for key in keys:
+                        self.assertNotIn(key, cfg)
+                else:
+                    self.assertIn("--dmtp5", cfg["args"])
+                    self.assertIn("--vision", cfg["args"])
+                    for key in keys:
+                        self.assertIn(key, cfg)
+
+
 class BuildChoice(unittest.TestCase):
     """The build a computer gets when none is named (nemochonk_fit.recommend): its plan applies CUDA-only rules (elastic KV) unless a backend is given.  On the AMD Vulkan engine setup and
     `strata launch` judge by AMD's rules ("hip") with no drafter; the HIP engine and the other makes keep the call they had."""
