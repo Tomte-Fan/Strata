@@ -2705,7 +2705,8 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             if form == FORM_DIR and vocab is not None and vocab.name != VOCAB_NAME:
                 vocab = None
             clean_args = strip_draft_flags(args)
-            blocked_q4 = blocked_by(clean_args, split=split, slots=slots, named=True, backend=backend) or form == FORM_NONE
+            family_q4 = "vulkan" if str(backend or "").strip().lower() in ("hip", "vulkan") and qwen4_on_vulkan(engine) else backend    # the config says "hip" for the AMD Vulkan engine: no drafter per request there (NO_SLOT_DRAFTERS)
+            blocked_q4 = blocked_by(clean_args, split=split, slots=slots, named=True, backend=family_q4) or form == FORM_NONE
             q4_mtp_here = True if cfg.get("qwen4_mtp") else mtp_ready(args)
             tap = custom_tap(cfg) or _flag_value(mine, "--draft-tap") or QWEN4_TAP
             decision = decide("dflash2", model_name=name, family=family, data_dir=data, backend=backend, archs=archs,

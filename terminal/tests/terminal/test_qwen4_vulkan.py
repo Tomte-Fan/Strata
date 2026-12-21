@@ -116,6 +116,30 @@ class Auto(unittest.TestCase):
             self.assertEqual((d.drafter, d.note), ("mtp", ""))                                         # no drafter file yet: the MTP, quietly (a start never downloads)
             self.assertIn("--mtp", cfg["args"])
 
+    def test_request_slots_keep_the_mtp_on_the_vulkan_engine(self):
+        """The Vulkan engine has no drafter per request (generate.cpp batch_df2_wanted is off there, drafting.NO_SLOT_DRAFTERS): with several requests at once Auto is the MTP
+        without a note, and DFlash2 named is the MTP with the usual reason.  The run config says "hip"; the engine's folder says "vulkan".  The HIP engine is unchanged."""
+        with tempfile.TemporaryDirectory() as td:
+            data = Path(td)
+            (data / "dflash2").mkdir()
+            (data / "dflash2" / drafting.VOCAB_NAME).write_bytes(b"v")
+            (data / "mtp-rt").mkdir()
+            (data / "mtp-rt" / "experts.bin").write_bytes(b"x")                                     # the MTP layer is here
+            with mock.patch.object(drafting, "qwen4_pack_ready", return_value=True), mock.patch.object(drafting, "converted_ok", return_value=True):
+                cfg = self.cfg(data)
+                d = drafting.apply(cfg, data_dir=data, backend="hip", archs=["gfx1100"], engine=self.vk, slots=4)
+                self.assertEqual((d.asked, d.drafter, d.note), ("auto", "mtp", ""))
+                self.assertNotIn("--draft", cfg["args"])
+                cfg = {**self.cfg(data), "drafting": "dflash2"}
+                d = drafting.apply(cfg, data_dir=data, backend="hip", archs=["gfx1100"], engine=self.vk, slots=4)
+                self.assertEqual((d.asked, d.drafter, d.note), ("dflash2", "mtp", drafting.NOT_HERE))
+                self.assertNotIn("--draft", cfg["args"])
+                cfg = {**self.cfg(data), "drafting": "dflash2"}
+                d = drafting.apply(cfg, data_dir=data, backend="hip", archs=["gfx1100"], engine=self.hip, slots=4)
+                self.assertEqual((d.drafter, d.note), ("dflash2", ""))                                 # the HIP engine: DFlash2 named runs a drafter per request, as before
+                d = drafting.apply(self.cfg(data), data_dir=data, backend="hip", archs=["gfx1100"], engine=self.hip, slots=4)
+                self.assertEqual((d.drafter, d.note), ("mtp", ""))
+
 
 class Builds(unittest.TestCase):
     def test_the_vulkan_engine_is_offered_the_gguf_builds_only(self):
