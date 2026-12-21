@@ -307,8 +307,39 @@ class VramReserve(unittest.TestCase):
         self.assertEqual(self.launch(["--family", "nemochonk", "--model", "Compact", "--vram-reserve-mib", "512"], main_backend="vulkan"), "")  # its own engine
 
     def test_apply_defaults_says_it(self):
-        from strata_cli.launch import cmd as C
-        self.assertTrue("notices += vulkan_reserve_notices(s, comp)" in Path(C.__file__).read_text(encoding="utf-8"), "apply_defaults adds the notices")
+        """The line reaches the person: apply_defaults (run by `strata launch` and the TUI before a start) returns it with the other notices."""
+        from strata_cli.launch import cmd as C, settings as S
+        gpus = [{"vendor": "amd", "name": "AMD Radeon RX 9070 XT", "vram_gb": 16.0, "usable": True, "arch": "gfx1201"}]
+        hw = {"ram_gb": 64.0, "gpus": gpus, "mac": False}
+        comp = mock.Mock(raw=hw, ram_gb=64.0, gpus=gpus, usable_gpus=gpus, main_vram_gb=16.0, engine_vendor="amd", other_vendor_note=None, new_card_note=None)
+        cat = mock.Mock()
+        cat.computer.return_value = comp
+        cat.max_context.return_value = F.DEFAULT_CONTEXT
+        cat.rows.return_value = []
+        for vulkan in (True, False):
+            with self.subTest(vulkan=vulkan), mock.patch.object(F, "vulkan_engine", return_value=vulkan):
+                _s, notes = C.apply_defaults(S.LaunchSettings(family=F.FAMILY, model=F.GGUF_BUILD, extra={"--vram-reserve-mib": "700"}), cat)
+                self.assertEqual(sum("1280 MiB" in n.text for n in notes), 1 if vulkan else 0)
+
+    @unittest.skipUnless(os.name != "nt", "the stub engines are shell scripts")
+    def test_the_main_engines_vulkan_package_is_found(self):
+        """A model of the main engine: the Vulkan package `strata components add-build` added and chose is read from its own manifest (engine_component.status), with no stand-in."""
+        from strata_cli.launch import cmd as C, settings as S
+        from strata_control import engine_component as ec, local_engine
+        from tests.terminal.test_local_engine_build import make_build
+        if ec.host_platform() != "linux-x86_64":
+            self.skipTest("the Vulkan engine is a Linux x86-64 family")
+        comp = mock.Mock(engine_vendor="amd")
+        with tempfile.TemporaryDirectory() as td:
+            comps = Path(td) / "components"
+            for backend, archs, want in (("vulkan", (), True), ("hip", ("gfx1201",), False)):
+                with self.subTest(backend=backend), mock.patch.dict(os.environ, {ec.ENV_DIR: str(comps), ec.ENV_BACKEND: "hip"}), \
+                        mock.patch.object(ec, "hip_archs_present", return_value=["gfx1201"]), mock.patch.object(ec, "hip_archs_from_pci", return_value=[]):
+                    out = local_engine.add_build(comps, make_build(Path(td) / backend, backend=backend, archs=archs), detected="hip")
+                    (comps / ec.UPDATE_STATE).parent.mkdir(parents=True, exist_ok=True)
+                    (comps / ec.UPDATE_STATE).write_text(json.dumps({"engine": {"pinned": out["folder"]}}), encoding="utf-8")       # chosen (`strata components use FOLDER`)
+                    self.assertEqual(ec.status()["engine"]["root"], str(comps / "engine" / out["folder"]))
+                    self.assertEqual(C.on_vulkan_main_engine(S.LaunchSettings(family="qwen", model="q2_0"), comp), want)
 
 
 if __name__ == "__main__":
