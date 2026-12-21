@@ -214,6 +214,38 @@ class Adopt(unittest.TestCase):
                         self.assertIn(key, cfg)
 
 
+class Mcp(unittest.TestCase):
+    """Strata's MCP server (tools/strata_mcp.py) tells an agent what an install does.  On the AMD Vulkan engine it says what setup does there: no pictures, no drafting, and a
+    download with no Vision or DMTP5 file.  The HIP engine keeps both."""
+
+    def server(self, td: str):
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import strata_mcp as M
+        s = M.Strata(Path(td), ROOT)
+        hw = {"ram_gb": 128.0, "disk_free_gb": 5000.0, "os": "Linux", "cpu": {"avx2": True, "name": "x"},
+              "gpus": [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "vram_gb": 24.0, "usable": True, "arch": "gfx1100"}]}
+        return M, s, hw
+
+    def test_the_fit_row_and_the_install_plan_follow_the_engine(self):
+        for vulkan in (True, False):
+            with self.subTest(vulkan=vulkan), tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.object(F, "vulkan_engine", return_value=vulkan), \
+                    mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all", "STRATA_DATA_DIR": td}):
+                M, s, hw = self.server(td)
+                row = s.nemochonk_fit_row("Compact", 128.0, s.engine_gpus(hw))
+                self.assertEqual(row["vision"], not vulkan)
+                self.assertEqual(row["drafting_words"], F.VULKAN_NO_DRAFTING_WORDS if vulkan else None)
+                if vulkan:
+                    self.assertFalse(row["dmtp5"])
+                    self.assertFalse(row["elastic"])                                                     # AMD's rules: no CUDA-only elastic KV
+                with mock.patch.object(s, "hardware", return_value=hw), mock.patch.object(s, "disk_free", return_value=5000.0):
+                    plan, args = M.Tools(s).install_plan("nemochonk", "Compact", 65536, None, None, None, None, None, None, None, None, mtp="on")
+                files = F.files_of("Compact", vision=not vulkan, dmtp5=not vulkan)
+                self.assertEqual(plan["download_gb"], round(sum(F.size_of(n) / 1e9 for n in files), 1))
+                self.assertEqual(plan["images"], "no" if vulkan else "yes")
+                self.assertEqual(args[args.index("--vision") + 1], "no" if vulkan else "yes")
+
+
 class BuildChoice(unittest.TestCase):
     """The build a computer gets when none is named (nemochonk_fit.recommend): its plan applies CUDA-only rules (elastic KV) unless a backend is given.  On the AMD Vulkan engine setup and
     `strata launch` judge by AMD's rules ("hip") with no drafter; the HIP engine and the other makes keep the call they had."""
