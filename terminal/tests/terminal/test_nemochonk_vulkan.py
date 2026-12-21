@@ -93,12 +93,12 @@ class Launch(unittest.TestCase):
 
 
 class Install(unittest.TestCase):
-    def run_install(self, a, home_dir, vulkan: bool):
+    def run_install(self, a, home_dir, vulkan: bool, gpu: dict | None = None):
         engine_dir = home_dir / "engine-nemochonk"
         engine_dir.mkdir(exist_ok=True)
         exe = engine_dir / F.EXE
         exe.write_bytes(b"stub")
-        gpu = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "vram_gb": 24.0, "count": 1}
+        gpu = gpu or {"index": 0, "name": "AMD Radeon RX 7900 XTX", "vendor": "amd", "vram_gb": 24.0, "count": 1}
         with mock.patch.object(strata_setup, "home", return_value=home_dir), mock.patch.object(strata_setup, "pip_install"), \
                 mock.patch.object(strata_setup, "nemochonk_backend", return_value="hip"), mock.patch.object(F, "vulkan_engine", return_value=vulkan), \
                 mock.patch.object(strata_setup, "engine_step", return_value=(None, engine_dir, {"version": "1", "component": "strata-nemochonk"}, [], gpu, "none")), \
@@ -109,7 +109,7 @@ class Install(unittest.TestCase):
                 mock.patch("builtins.input", side_effect=AssertionError("no input with --yes")):
             return strata_setup.install_nemochonk(a, F.FAMILY, gpu, True, [], None, [], 8080, 128.0, None)
 
-    def prepare(self, home_dir, vision_file: bool):
+    def prepare(self, home_dir, vision_file: bool, dmtp5_file: bool = False):
         folder = home_dir / "models" / F.FAMILY
         (folder / "tokenizer").mkdir(parents=True)
         with open(folder / F.MODEL_FILES["Compact"], "wb") as f:
@@ -117,6 +117,9 @@ class Install(unittest.TestCase):
         if vision_file:
             with open(folder / F.VISION_FILE, "wb") as f:
                 sparse_sized(f, F.FILES[F.VISION_FILE][0])
+        if dmtp5_file:
+            with open(folder / F.DMTP5_FILE, "wb") as f:
+                sparse_sized(f, F.FILES[F.DMTP5_FILE][0])
         for n in F.TOKENIZER_NEEDED:
             (folder / "tokenizer" / n).write_text("{}", encoding="utf-8")
         return folder
@@ -146,6 +149,32 @@ class Install(unittest.TestCase):
             self.assertEqual(self.run_install(a, home_dir, True), 0)
             cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
             self.assertNotIn("--dmtp5", cfg["args"])
+            self.assertNotIn("mtp", cfg)                                                               # the person asked for it: no Off is saved
+
+    def test_the_engines_limit_is_not_saved_as_the_persons_off(self):
+        """The Vulkan engine cannot draft, but that is not the person's Off: no "mtp": false is written, so a later setup with the HIP engine on an RDNA4 card drafts by default.
+        An explicit `--mtp off` is still the person's Off."""
+        rdna4 = {"index": 0, "name": "AMD Radeon RX 9070 XT", "vendor": "amd", "arch": "gfx1201", "vram_gb": 16.0, "count": 1}
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+            home_dir = Path(td)
+            self.prepare(home_dir, vision_file=False, dmtp5_file=True)                                 # the DMTP5 shard is here: the HIP run uses it without a download
+            cfg_path = home_dir / "strata-nemochonk-compact.json"
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="no")
+            self.assertEqual(self.run_install(a, home_dir, True, rdna4), 0)
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertNotIn("--dmtp5", cfg["args"])
+            self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
+            self.assertNotIn("mtp", cfg)
+            self.assertIsNone(a.mtp)                                                                   # the person's word is left as it was
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="no")
+            self.assertEqual(self.run_install(a, home_dir, False, rdna4), 0)                           # the HIP engine pinned again: drafting is the default on RDNA4
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            self.assertIn("--dmtp5", cfg["args"])
+            self.assertIn(F.DMTP5_CONFIG_KEY, cfg)
+            self.assertNotIn("mtp", cfg)
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="no", mtp="off")
+            self.assertEqual(self.run_install(a, home_dir, True, rdna4), 0)
+            self.assertIs(json.loads(cfg_path.read_text(encoding="utf-8")).get("mtp"), False)          # the person's own Off is kept
 
 
 class LaunchDrafting(unittest.TestCase):
