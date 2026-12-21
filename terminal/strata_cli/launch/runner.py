@@ -1995,6 +1995,11 @@ class Runner:
         except Exception:                                                   # noqa: BLE001
             return False
 
+    def nemochonk_no_drafting_words(self) -> str:
+        """Why nothing drafts on `--mtp on`: the AMD Vulkan engine has no DMTP-5 (the card itself may draft with the HIP engine), any other engine says the card does not."""
+        words = nemochonk_family_words()
+        return f"Drafting: off - {words.VULKAN_NO_DRAFTING_WORDS}" if self.nemochonk_on_vulkan() else words.DRAFT_NOT_ON_THIS_CARD_WORDS
+
     def nemochonk_vision_device(self) -> str:
         """"cpu" or "gpu" for the picture reader of this computer (strata_control/nemochonk_fit.vision_device)."""
         from strata_control import nemochonk_fit
@@ -3324,8 +3329,7 @@ class Runner:
                             dmtp5_allowed=(not self.is_nemochonk()) or nm_mtp != "on" or self.nemochonk_drafts_here(base))
         if self.is_nemochonk():
             if nm_mtp == "on" and not self.nemochonk_drafts_here(base):
-                from strata_control import nemochonk_family as _NF2
-                self.emit("config", _NF2.DRAFT_NOT_ON_THIS_CARD_WORDS, None, level="warn")
+                self.emit("config", self.nemochonk_no_drafting_words(), None, level="warn")
             note = dmtp5_default_note(base, cfg, self.s, self.nemochonk_dmtp5_default(base))
             if note:                                         # a model installed by 0.2.35 (no DMTP5 shard): it starts plain, one line says why and how to turn it on
                 self.emit("config", note, None)
@@ -4656,11 +4660,11 @@ class Runner:
             if self.nemochonk_on_mac():                      # the Mac: ON by default (nemochonk_family.DEFAULT_DMTP5_METAL), --mtp off leaves it out
                 return "Drafting: off (--mtp on turns it on)" if mtp_choice == "off" else "Drafting: DMTP5 (on by default on a Mac; downloads a 1 GiB file; --mtp off turns it off)"
             if mtp_choice == "on":
-                return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if self.nemochonk_drafts_here(None) else nemochonk_family_words().DRAFT_NOT_ON_THIS_CARD_WORDS
+                return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if self.nemochonk_drafts_here(None) else self.nemochonk_no_drafting_words()
             if mtp_choice != "off" and self.nemochonk_dmtp5_default(None):
                 return "Drafting: DMTP5 (on by default on this card; downloads a 1 GiB file; --mtp off turns it off)"
             if mtp_choice != "off" and not self.nemochonk_drafts_here(None):
-                return "Drafting: off (this card does not draft with DMTP-5)"
+                return self.nemochonk_no_drafting_words() if self.nemochonk_on_vulkan() else "Drafting: off (this card does not draft with DMTP-5)"
             return "Drafting: off (--mtp on turns it on)"
         if S.is_hy4_gguf_local(self.s):
             if self.s.dfly_model:
