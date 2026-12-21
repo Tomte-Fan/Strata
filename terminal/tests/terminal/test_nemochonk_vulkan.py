@@ -307,6 +307,26 @@ class BuildChoice(unittest.TestCase):
                     self.assertEqual(Install.run_install(Install(), a, home_dir, vulkan), 0)
                 self.assertEqual(seen[0], want)                                                        # recommend's plan of Ultra
 
+    def test_setup_judges_a_file_of_the_persons_own_by_amds_rules(self):
+        """The person's own file that is not a pack of ours (the original safetensors folder): setup plans its memory with the build recommend picks, the second recommend call.
+        It is judged by AMD's rules with no drafter on the Vulkan engine too."""
+        class Planned(Exception):
+            pass
+        for vulkan, want in ((True, ("hip", "off", False)), (False, ("cuda", None, True))):
+            with self.subTest(vulkan=vulkan), tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+                home_dir = Path(td)
+                own = home_dir / "own"
+                own.mkdir()
+                for n in ("params.json", "tekken.json"):
+                    (own / n).write_text("{}", encoding="utf-8")
+                self.assertEqual(F.community_size(own), F.SAFETENSORS_SIZE)                            # a size of its own: the first recommend call is not made
+                patch, seen = self.spy()
+                a = ns(models_dir=str(home_dir / "models"), gguf_dir=str(own), context=131072, vision="no", mtp="off")
+                with patch, mock.patch.object(strata_setup, "nemochonk_plan", side_effect=Planned), self.assertRaises(Planned):
+                    Install.run_install(Install(), a, home_dir, vulkan)
+                self.assertTrue(seen)
+                self.assertEqual(set(seen), {want})                                                    # every plan recommend made
+
 
 class Refresh(unittest.TestCase):
     """The stale-config refresh (state_epoch, setup.refresh_untouched_config) runs setup again with the words choices_from_config reads from the config.  A config written for the
