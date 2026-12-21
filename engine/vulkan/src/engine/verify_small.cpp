@@ -56,6 +56,15 @@ uint64_t addr(const void* p, const char* what) {
     return a;
 }
 
+// A pointer the CUDA code may pass as mapped pinned host memory (cudaHostAlloc with cudaHostAllocMapped, where CUDA's
+// device pointer is the host pointer): its device address, or the device memory's.  The pairs res_patch reads come
+// from generate.cpp's res_pairs_alloc, written by the host just before the launch on the same stream.
+uint64_t addr_or_host(const void* p, const char* what) {
+    uint64_t a = 0, room = 0;
+    if ((device_address(p, &a) || host_device_address(p, &a, &room)) && (a % 4u) == 0) return a;
+    refuse(what, "a pointer is not a 4-byte aligned device allocation or mapped pinned memory");
+}
+
 struct PcSmall {
     int32_t mode, hc, n_tok, pad0;
     int64_t n, n2, n3;
@@ -148,7 +157,7 @@ void res_patch(int32_t* table, const int32_t* pairs, int n, void* stream) {
     pc.mode = 4;
     pc.n = n;
     pc.p0 = addr(table, what);
-    pc.p1 = addr(pairs, what);
+    pc.p1 = addr_or_host(pairs, what);
     Grid g;
     g.x = blocks(n, 64);
     run(pc, g, what, stream);
