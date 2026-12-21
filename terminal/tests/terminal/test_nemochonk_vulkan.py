@@ -209,6 +209,22 @@ class BuildChoice(unittest.TestCase):
         self.assertEqual(self.launch(True)[0], ("hip", "off", False))                                  # recommend's plan of Ultra
         self.assertEqual(self.launch(False)[0], ("cuda", None, True))                                  # the HIP engine: the call it had
 
+    def test_strata_launch_plans_no_pictures_on_the_vulkan_engine(self):
+        """The Vulkan engine reads no pictures, so setup plans none (install_nemochonk).  `strata launch` with the default pictures must choose the same build: on a 12 GB card with
+        48 GB of RAM the picture reader alone moves the choice from Ultra to Compact."""
+        from strata_cli.launch import cmd as C
+        gpus = [{"vendor": "amd", "name": "AMD Radeon RX 7700 XT", "vram_gb": 12.0, "usable": True}]
+        hw = {"ram_gb": 48.0, "gpus": gpus, "mac": False}                                              # no free-RAM figure: the plan by the RAM alone, as setup's
+        comp = mock.Mock(raw=hw, ram_gb=48.0, gpus=gpus, usable_gpus=gpus, main_vram_gb=12.0, engine_vendor="amd", other_vendor_note=None, new_card_note=None)
+        cat = mock.Mock()
+        cat.computer.return_value = comp
+        cat.max_context.return_value = F.DEFAULT_CONTEXT
+        cat.rows.return_value = []
+        for vulkan, want in ((True, "Ultra"), (False, "Compact")):
+            with self.subTest(vulkan=vulkan), mock.patch.object(F, "vulkan_engine", return_value=vulkan):
+                s, _notes = C.apply_defaults(S.LaunchSettings(family="nemochonk"), cat)
+                self.assertEqual(s.model, want)                                                        # the HIP engine reads pictures: its choice is as before
+
     def test_setup_judges_the_vulkan_engine_by_amds_rules(self):
         for vulkan, want in ((True, ("hip", "off", False)), (False, ("cuda", None, True))):
             with self.subTest(vulkan=vulkan), tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
