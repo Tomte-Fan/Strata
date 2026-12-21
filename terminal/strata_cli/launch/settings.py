@@ -615,7 +615,7 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
         vulkan = plan_backend == "hip" and not mac and nemochonk_family.vulkan_engine()                # the AMD Vulkan engine has no DMTP-5: its plan holds no drafter
         p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
-                               vision=s.vision not in ("off", "no"), vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,
+                               vision=s.vision not in ("off", "no") and not vulkan, vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,     # nor a picture reader
                                dmtp5="off" if vulkan else nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out

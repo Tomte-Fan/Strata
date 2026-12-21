@@ -91,6 +91,18 @@ class Launch(unittest.TestCase):
             text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=24.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 24.0}]))
             self.assertNotIn("Vulkan", text)                                                           # the HIP engine reads pictures: nothing said
 
+    def test_the_fit_notice_plans_no_picture_reader_on_the_vulkan_engine(self):
+        """Compact on a 12 GB card with 32 GB of RAM: with the picture reader part of the experts is read from the SSD, without it they fit in video memory and RAM.  The Vulkan engine
+        reads no pictures, so with the default pictures (or pictures asked for) it is not told "It runs, slowly"."""
+        def notices(vision, vulkan: bool) -> str:
+            s = S.LaunchSettings(family="nemochonk", model="Compact", vision=vision)
+            with mock.patch.object(F, "vulkan_engine", return_value=vulkan), mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+                return " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=12.0, ram_gb=32.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 12.0}]))
+        for vision in (None, "on"):
+            with self.subTest(vision=vision):
+                self.assertNotIn("SSD", notices(vision, vulkan=True))
+                self.assertIn("part read from the SSD", notices(vision, vulkan=False))             # the HIP engine reads pictures: its plan holds the reader, as before
+
 
 class Install(unittest.TestCase):
     def run_install(self, a, home_dir, vulkan: bool, gpu: dict | None = None):
