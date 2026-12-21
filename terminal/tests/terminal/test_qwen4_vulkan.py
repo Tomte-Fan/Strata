@@ -164,6 +164,23 @@ class Builds(unittest.TestCase):
             self.assertFalse(F.vulkan_engine_reads_strata(comps))                                      # a Vulkan build that did not say it reads them
 
 
+class PictureReader(unittest.TestCase):
+    """The main route's picture reader on the Vulkan engine is strata-vision-vulkan (the folder's GPU reader).  A start keeps it on the card; a section written for the processor
+    gets the CPU program `strata-vision` beside it, never the Vulkan reader in CPU mode."""
+    MP = {"pack": Path("/m/main/compact/pack"), "gguf": Path("/m/main/compact/Compact.gguf"), "mmproj": Path("/m/main/compact/vision/mmproj.gguf")}
+
+    def test_the_vulkan_reader_stays_on_the_card_and_its_cpu_twin_is_strata_vision(self):
+        from serve import qwen4_kind as K
+        reader = "/c/engine/0.1.85-vk-local/strata-vision-vulkan"
+        gpu = F.main_vision_section(reader, self.MP, 1024, gpu=True, cpu_exe="/c/engine/0.1.85-vk-local/strata-vision")
+        cfg = {"exe": "component:strata-q4-lite", "arch": K.ARCH, "model_name": "qwen4-35b-a3b-compact", "backend": "hip", "vision": gpu,
+               "args": ["--pack", "/m/main/compact/pack", "--native", "/m/main/compact/Compact.gguf", "--native-dense-gguf", "/m/main/compact/Compact.gguf", "--kv-grow", "--vision"]}
+        self.assertTrue(F.is_main_converted_config(cfg, cfg["args"]))
+        self.assertIs(K.amd_main_cpu_reader(cfg), cfg)
+        cpu = F.main_vision_section(reader, self.MP, 1024, gpu=False)
+        self.assertEqual((cpu["exe"], cpu["gpu"]), ("/c/engine/0.1.85-vk-local/strata-vision", False))
+
+
 class ServerStart(unittest.TestCase):
     """The server's start: a Qwen4 run config whose draft layer is Auto (setup writes "drafting": "off" as a placeholder, the mode word "auto") is Auto on the Vulkan engine."""
 

@@ -141,7 +141,7 @@ MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
 #: `--vision gpu|cpu` / `--vision-mode gpu|cpu` always honored (#10504).
 MAIN_ROUTE_CPU_READER = ("sycl",)
 #: the AMD GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime); Intel's are left as they were
-GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision"}
+GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision", "strata-vision-vulkan": "strata-vision"}      # the AMD Vulkan engine's folder carries both too (vision_reader.VULKAN_READER)
 
 
 def cpu_reader_of(exe):

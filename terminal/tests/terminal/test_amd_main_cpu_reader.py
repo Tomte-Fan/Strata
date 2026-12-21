@@ -45,6 +45,8 @@ class ReaderKind(unittest.TestCase):
         self.assertEqual(F.cpu_reader_of("component:strata-q4-lite/strata-vision-hip"), "component:strata-q4-lite/strata-vision")
         self.assertEqual(F.cpu_reader_of(Path("/e/strata-vision-hip")), Path("/e/strata-vision"))
         self.assertEqual(F.cpu_reader_of("/e/strata-vision"), "/e/strata-vision")
+        self.assertEqual(F.cpu_reader_of("/e/strata-vision-vulkan"), "/e/strata-vision")                # the AMD Vulkan engine's reader: the CPU one beside it
+        self.assertEqual(F.cpu_reader_of(r"C:\e\strata-vision-vulkan.exe"), r"C:\e\strata-vision.exe")
         self.assertEqual(F.cpu_reader_of("/e/strata-vision-sycl"), "/e/strata-vision-sycl")      # Intel's are left as they were
         self.assertIsNone(F.cpu_reader_of(None))
 
@@ -106,6 +108,15 @@ class SavedConfig(unittest.TestCase):
         self.assertIs(out, cfg)
         self.assertEqual(out["vision"]["exe"], "/c/engine/strata-vision-hip")
         self.assertIs(out["vision"]["gpu"], True)
+
+    def test_a_saved_vulkan_reader_keeps_gpu_mode(self):
+        """The AMD Vulkan engine's own reader on the card (strata-vision-vulkan) is a GPU reader too: it is kept, not turned into the CPU one at every start."""
+        for exe in ("/c/engine/0.1.85-vk-local/strata-vision-vulkan", r"C:\c\engine\0.1.85-vk-local\strata-vision-vulkan.exe"):
+            cfg = saved(exe=exe, cpu_exe="/c/engine/0.1.85-vk-local/strata-vision")
+            out = K.amd_main_cpu_reader(cfg)
+            self.assertIs(out, cfg)
+            self.assertIs(out["vision"]["gpu"], True)
+            self.assertEqual(out["vision"]["exe"], exe)
 
     def test_docker_missing_qwen4_mtp_key_recovers_sibling_rt(self):
         import tempfile
