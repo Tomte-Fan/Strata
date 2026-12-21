@@ -292,5 +292,39 @@ class SetupFetch(unittest.TestCase):
         warn.assert_not_called()
 
 
+class VramReserve(unittest.TestCase):
+    """`strata launch --vram-reserve-mib N` (0.2.37): the AMD Vulkan engine keeps 1280 MiB free by itself (generate.cpp kVkAutoReserveMib) and uses a smaller N as given.
+    Under 1280 on that engine one plain line says so; the number is still used.  The HIP engine and the other makes say nothing."""
+
+    def launch(self, argv: list, *, vendor: str = "amd", q4_vulkan: bool = False, main_backend: str = "hip"):
+        from strata_cli.launch import cmd as C, settings as S
+        from strata_control import engine_component as ec
+        gpus = [{"vendor": vendor, "name": "AMD Radeon RX 9070 XT", "vram_gb": 16.0, "usable": True}]
+        comp = mock.Mock(gpus=gpus, usable_gpus=gpus, main_vram_gb=16.0, engine_vendor=vendor)
+        word = dict(zip(argv[::2], argv[1::2]))
+        s = S.LaunchSettings(family=word["--family"], model=word["--model"], extra={"--vram-reserve-mib": word["--vram-reserve-mib"]})     # what --vram-reserve-mib N writes
+        with mock.patch.object(F, "vulkan_engine", return_value=q4_vulkan), \
+                mock.patch.object(ec, "status", return_value={"usable": True, "engine": {"backend": main_backend}}):
+            return " | ".join(n.text for n in C.vulkan_reserve_notices(s, comp))
+
+    def test_a_reserve_under_1280_is_said_on_the_vulkan_engine(self):
+        text = self.launch(["--family", F.FAMILY, "--model", F.GGUF_BUILD, "--vram-reserve-mib", "700"], q4_vulkan=True)
+        self.assertIn("1280 MiB", text)
+        self.assertIn("AMD Vulkan engine", text)
+        text = self.launch(["--family", "qwen", "--model", "q2_0", "--vram-reserve-mib", "512"], main_backend="vulkan")     # Flash-Next on the main engine's Vulkan build
+        self.assertIn("1280 MiB", text)
+
+    def test_nothing_is_said_elsewhere(self):
+        self.assertEqual(self.launch(["--family", F.FAMILY, "--model", F.GGUF_BUILD, "--vram-reserve-mib", "1280"], q4_vulkan=True), "")
+        self.assertEqual(self.launch(["--family", F.FAMILY, "--model", F.GGUF_BUILD, "--vram-reserve-mib", "700"], q4_vulkan=False), "")        # the HIP engine
+        self.assertEqual(self.launch(["--family", "qwen", "--model", "q2_0", "--vram-reserve-mib", "512"], main_backend="hip"), "")
+        self.assertEqual(self.launch(["--family", "qwen", "--model", "q2_0", "--vram-reserve-mib", "512"], vendor="nvidia", main_backend="vulkan"), "")
+        self.assertEqual(self.launch(["--family", "nemochonk", "--model", "Compact", "--vram-reserve-mib", "512"], main_backend="vulkan"), "")  # its own engine
+
+    def test_apply_defaults_says_it(self):
+        from strata_cli.launch import cmd as C
+        self.assertTrue("notices += vulkan_reserve_notices(s, comp)" in Path(C.__file__).read_text(encoding="utf-8"), "apply_defaults adds the notices")
+
+
 if __name__ == "__main__":
     unittest.main()

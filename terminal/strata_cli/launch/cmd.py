@@ -677,7 +677,41 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
     notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
                              vendor=comp.engine_vendor, cards=comp.usable_gpus)
+    notices += vulkan_reserve_notices(s, comp)
     return s, notices
+
+
+#: The AMD Vulkan engine keeps this much graphics memory free by itself (engine/src/program/generate.cpp kVkAutoReserveMib): its driver's own allocations are not in what
+#: the engine counts.  A smaller --vram-reserve-mib is used as given; on an RX 9070 XT the 700 MiB default left 86 MiB free and the draft head was moved to system memory.
+VULKAN_RESERVE_MIB = 1280
+
+
+def on_vulkan_main_engine(s: S.LaunchSettings, comp) -> bool:
+    """Does this start run on the AMD Vulkan build of the main engine (the one with the 1280 MiB rule): Qwen4 on its Vulkan engine, or a model of the main `strata` engine when
+    that engine is the Vulkan one?  The models with an engine of their own (NemoChonk, Hy4-Flash, Inkling, Ling) do not take this number the same way: no.  Never raises."""
+    try:
+        if str(getattr(comp, "engine_vendor", None) or "").lower() != "amd":
+            return False
+        from strata_control import hy4_family, inkling_family, ling32_family, nemochonk_family, qwen4_family
+        if s.family == qwen4_family.FAMILY:
+            return qwen4_family.vulkan_engine()
+        if s.family in (hy4_family.FAMILY, inkling_family.FAMILY, ling32_family.FAMILY, nemochonk_family.FAMILY):
+            return False
+        from strata_control import engine_component as ec
+        report = ec.status()
+        return bool(report.get("usable")) and str((report.get("engine") or {}).get("backend") or "").lower() == "vulkan"
+    except Exception:                                        # noqa: BLE001 - not knowing the engine: nothing is said
+        return False
+
+
+def vulkan_reserve_notices(s: S.LaunchSettings, comp) -> list[S.Notice]:
+    """`--vram-reserve-mib N` under VULKAN_RESERVE_MIB on the AMD Vulkan engine: said plainly, never refused (the person's number is used)."""
+    raw = str((s.extra or {}).get("--vram-reserve-mib") or "").strip()
+    if not raw.isdecimal() or int(raw) >= VULKAN_RESERVE_MIB or not on_vulkan_main_engine(s, comp):
+        return []
+    return [S.Notice("warn", f"--vram-reserve-mib {int(raw)} is less than the {VULKAN_RESERVE_MIB} MiB of graphics memory the AMD Vulkan engine keeps free by itself: "
+                             "with less, the model can write more slowly.",
+                     f"Leave --vram-reserve-mib out, or give {VULKAN_RESERVE_MIB} or more.")]
 
 
 def _host_platform() -> tuple[str, str]:
