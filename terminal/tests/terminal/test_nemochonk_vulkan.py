@@ -177,6 +177,36 @@ class Install(unittest.TestCase):
             self.assertIs(json.loads(cfg_path.read_text(encoding="utf-8")).get("mtp"), False)          # the person's own Off is kept
 
 
+class Refresh(unittest.TestCase):
+    """The stale-config refresh (state_epoch, setup.refresh_untouched_config) runs setup again with the words choices_from_config reads from the config.  A config written for the
+    Vulkan engine has no DMTP5 key because the engine cannot draft, not because the person said Off: the refresh says no --mtp word, so it does not save an Off."""
+
+    def read(self, cfg: dict, vulkan: bool) -> dict:
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.object(F, "vulkan_engine", return_value=vulkan):
+            p = Path(td) / "strata-nemochonk-compact.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            return strata_setup.choices_from_config(p)
+
+    def refresh_cmd(self, cfg: dict, vulkan: bool) -> list:
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.object(F, "vulkan_engine", return_value=vulkan), \
+                mock.patch.object(strata_setup.state_epoch, "needs_auto_refresh", return_value=True), \
+                mock.patch.object(strata_setup.subprocess, "run", return_value=mock.Mock(returncode=1)) as run:
+            p = Path(td) / "strata-nemochonk-compact.json"
+            p.write_text(json.dumps(cfg), encoding="utf-8")
+            strata_setup.refresh_untouched_config(p, cfg)
+            return [str(x) for x in run.call_args.args[0]]
+
+    def test_the_engines_limit_is_no_mtp_word(self):
+        plain = {"arch": "nemochonk", "backend": "hip", "args": ["--model", "/m/" + F.MODEL_FILES["Compact"], "--ctx", "65536"], "port": 8080}
+        self.assertIsNone(self.read(plain, vulkan=True)["mtp"])
+        self.assertNotIn("--mtp", self.refresh_cmd(plain, vulkan=True))
+        self.assertEqual(self.read({**plain, "mtp": False}, vulkan=True)["mtp"], "off")                 # the person's Off (the app's switch) is still theirs
+        self.assertEqual(self.read(plain, vulkan=False)["mtp"], "off")                                 # the HIP engine: as before
+        cmd = self.refresh_cmd(plain, vulkan=False)
+        self.assertEqual(cmd[cmd.index("--mtp") + 1], "off")
+        self.assertEqual(self.read({**plain, F.DMTP5_CONFIG_KEY: "/m/" + F.DMTP5_FILE}, vulkan=True)["mtp"], "on")
+
+
 class LaunchDrafting(unittest.TestCase):
     def test_no_dmtp5_by_default_or_on_request_on_the_vulkan_engine(self):
         runner = R.Runner.__new__(R.Runner)

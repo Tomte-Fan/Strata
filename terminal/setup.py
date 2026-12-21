@@ -8735,6 +8735,16 @@ def own_path_config(cfg: dict) -> bool:
     return cfg.get("arch") in {d["arch"] for d in OWN_PATH_FAMILIES.values()}
 
 
+def nemochonk_mtp_of_config(cfg: dict) -> str | None:
+    """The --mtp word a NemoChonk run config was written with: "on" with the DMTP5 key, else "off".  On the AMD Vulkan engine no drafter is the engine's limit, not the person's
+    word: without the key and without the app's Off ("mtp": false) it is None (nothing said), so a refresh does not save the engine's limit as the person's Off."""
+    if cfg.get(nemochonk_family.DMTP5_CONFIG_KEY):
+        return "on"
+    if cfg.get("mtp") is not False and str(cfg.get("backend") or "").strip().lower() == "hip" and nemochonk_family.vulkan_engine():
+        return None
+    return "off"
+
+
 def choices_from_config(cfg_path: Path) -> dict:
     """The setup answers a config was written with (family, size, context, KV, images, projection, network)."""
     cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
@@ -8756,7 +8766,7 @@ def choices_from_config(cfg_path: Path) -> dict:
                 "port": cfg.get("port"), "gpu": cfg.get("gpu"), "layer_split": None,
                 "cuda": 12 if config_toolkit(cfg) == 12 else None, "vram_reserve_mib": None,
                 **({"mtp": "on" if cfg.get(ling32_family.MTP_CONFIG_KEY) else "off"} if d.get("ling32") else {}),
-                **({"mtp": "on" if cfg.get(nemochonk_family.DMTP5_CONFIG_KEY) else "off"} if d.get("nemochonk") else {}),
+                **({"mtp": nemochonk_mtp_of_config(cfg)} if d.get("nemochonk") else {}),
                 **({"mtp": "on" if cfg.get(qwen4_family.MTP_CONFIG_KEY) else "off"} if d.get("qwen4") else {}),
                 **({"mtp": "on" if (cfg.get(glimmer_family.DRAFT_CONFIG_KEY) or "--draft" in a) else "off"} if d.get("glimmer") else {}),
                 **({"mtp": "on" if (cfg.get(dsv41_family.DSPARK_CONFIG_KEY) or "--dspark-gguf" in a) else "off"} if d.get("dsv41") else {})}
@@ -13419,6 +13429,8 @@ def qwen4_vulkan_dflash2(data: Path, model: str, backend: str | None, gpu: dict 
         name = qwen4_family.model_key(model)
         if drafting.qwen4_pack_ready(data, drafting.installed_qwen4_engine_exe(name, be)):
             ok("DFlash2 drafter: ready (Auto drafts with it on this engine)")
+            return
+        if acquisition.is_forbidden():                 # a run that may not download (the stale-config refresh, STRATA_NO_ACQUIRE): nothing is fetched and nothing is said; Auto drafts with the MTP
             return
         say(f"  Auto drafts with DFlash2 on this engine: downloading its drafter ({drafting.QWEN4_DOWNLOAD_GB:.2f} GB, once), from {drafting.QWEN4_REPO}.")
         longest = [0]
