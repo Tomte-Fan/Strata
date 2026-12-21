@@ -1,0 +1,62 @@
+// nc_moe_vprep.comp - nc_moe_prep.comp (hits-first order, its xraw form) for the T tokens of a verify window: work-group t takes token t's
+// 10 routed ids idx[t][10] and builds item i = t * 10 + j of the window, so one product launch takes the window's T * 10 experts:
+//   w1 items [0, n), w2 items [n, 2n) (n = T * 10), the copy entries of a ring miss ents[i], ents[n + i], ents[2n + i] (the three parts of
+//   nc_moe_prep.comp), w1 input xrot row t (z of token t rotated) or xraw row t (z) by the expert's rot1, w1 output h row i, w2 output
+//   eo row i, flags f1[i] / f2[i] and the hit counters.  Every item is the item nc_moe_prep.comp makes for that token in a decode step, so
+//   the products give the decode step's bits.  hid != 0: token 0's ids and ring slots also go to the step's history rows (hid, hid + hmoff
+//   bytes) that the decode expert cache reads after the window.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 32) in;
+struct Item { uint64_t W; uint64_t x; uint64_t y; int code; int pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Items { Item it[]; };
+struct ExpDev { uint64_t ptr; uint w2_off; uint codes; uint vram; uint bytes; };   // codes: w1, w2, rot1, rot2 (bytes)
+struct Ent { uint64_t src; uint64_t dst; uint bytes; uint pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Ents { Ent e[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Dir { ExpDev e[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Cnt { uint c[]; };   // [0] VRAM hits, [1] lookups (the host folds them)
+layout(push_constant) uniform P {
+    uint64_t idx, dir, items, xrot, xraw, h, eo, f1, f2, cnt;
+    uint64_t ents, scr, scnt, hid;
+    uint nscr, scr_bytes, hmoff, pad;
+} p;
+
+void main() {
+    const uint j = gl_LocalInvocationID.x;
+    if (j >= 10u) return;
+    const uint t = gl_WorkGroupID.x, n = gl_NumWorkGroups.x * 10u, i = t * 10u + j;
+    const int eid = I32(p.idx).v[i];
+    const ExpDev d = Dir(p.dir).e[eid];
+    uint64_t w = d.ptr;
+    int k = -1;
+    if (p.ents != 0ul) {
+        Ent e1 = Ent(0ul, 0ul, 0u, 0u), e2 = Ent(0ul, 0ul, 0u, 0u), e3 = Ent(0ul, 0ul, 0u, 0u);
+        if ((d.vram & 255u) == 0u) {
+            const uint s = atomicAdd(Cnt(p.scnt).c[0], 1u);
+            if (s < p.nscr) {
+                k = int(s);
+                w = p.scr + uint64_t(s) * uint64_t(p.scr_bytes);
+                const uint total = (d.bytes + 15u) & ~15u, cut = min(total, (d.w2_off + 15u) & ~15u);
+                const uint cut2 = cut + (((total - cut) / 2u + 15u) & ~15u);
+                e1 = Ent(d.ptr, w, cut, 0u);
+                e2 = Ent(d.ptr + uint64_t(cut), w + uint64_t(cut), cut2 - cut, 0u);
+                e3 = Ent(d.ptr + uint64_t(cut2), w + uint64_t(cut2), total - cut2, 0u);
+            }
+        }
+        Ents(p.ents).e[i] = e1;
+        Ents(p.ents).e[n + i] = e2;
+        Ents(p.ents).e[2u * n + i] = e3;
+    }
+    const int ring = k >= 0 ? 1 : 0;
+    const uint64_t x1 = (((d.codes >> 16) & 255u) != 0u ? p.xrot : p.xraw) + uint64_t(t * 768u * 4u);
+    Items(p.items).it[i] = Item(w, x1, p.h + uint64_t(i * 4096u * 4u), int(d.codes & 255u), ring);
+    Items(p.items).it[n + i] = Item(w + uint64_t(d.w2_off), p.h + uint64_t(i * 4096u * 4u), p.eo + uint64_t(i * 768u * 4u), int((d.codes >> 8) & 255u), ring);
+    U8(p.f1).v[i] = uint8_t((d.codes >> 16) & 255u);
+    U8(p.f2).v[i] = uint8_t((d.codes >> 24) | uint(ring << 1));
+    atomicAdd(Cnt(p.cnt).c[1], 1u);
+    if ((d.vram & 255u) != 0u) atomicAdd(Cnt(p.cnt).c[0], 1u);
+    if (p.hid != 0ul && t == 0u) {
+        I32(p.hid).v[j] = eid;
+        I32(p.hid + uint64_t(p.hmoff)).v[j] = k;
+    }
+}

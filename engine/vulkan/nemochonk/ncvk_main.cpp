@@ -2,9 +2,11 @@
 // for golden/KL, speed rows, and the strata-nemochonk entry points the server starts (--serve, --info, --version).
 //   strata-nemochonk --pack P.strata --prompts prompts.txt --gen N [--dump out.bin] [--chunk 1024] [--ctx 32768] [--pool-gib X] [--prof]
 //   strata-nemochonk --pack ... --bench-prefill 4096 [--bench-decode 64]
+//   strata-nemochonk spec | ident | ident2 | bench-window --model PACK --prompts P.json ...   (speculative decoding: ncvk_spec_cmd.cpp)
 // prompts.txt: one prompt per line: "<name> <id> <id> ..."
 #include "ncvk_engine.hpp"
 #include "ncvk_serve.hpp"
+#include "ncvk_spec.hpp"
 #include "ncx_pack.hpp"
 
 #include "strata/gpu/vulkan.hpp"
@@ -237,6 +239,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
         std::printf("strata-nemochonk %s (ncvk runtime, NemoChonk .strata v3.1, Vulkan)\n", NCVK_VERSION);
         return 0;
+    }
+    if (argc >= 2) {  // speculative decoding: spec / ident / ident2 / bench-window (ncvk_spec_cmd.cpp)
+        const std::string c = argv[1];
+        if (c == "spec" || c == "ident" || c == "ident2" || c == "bench-window") return ncvk::spec_main(argc, argv);
     }
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
