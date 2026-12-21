@@ -93,7 +93,8 @@ static_assert(sizeof(PcKvAppend) == 112, "pf_kv_append.comp's push block");
 
 void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size,
                uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale,
-               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t ld_kv) {
+               void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage, int64_t ld_kv,
+               memory::KvFormat storage) {
     if (T <= 0) return;
     const char* what = "prefill/kv_append";
     // ld_kv: K and V as two halves of one wider row, from HIP's concatenated K/V read (prefill.cpp kv_cat_done), which this
@@ -106,6 +107,11 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
     if (f16 && (k_pool == nullptr || v_pool == nullptr)) refuse(what, "only one of the two FP16 pools is given");
     if (!f16 && (k_q == nullptr || v_q == nullptr || k_scale == nullptr || v_scale == nullptr))
         refuse(what, "neither an FP16 pool pair nor all four INT8 arrays are given");
+    // `storage` (engine 0.2.37): the 16-bit pools hold FP16 or BF16 bits.  The decode and prompt attention here read
+    // FP16, so BF16 is refused by name rather than written as FP16 under a BF16 label (a conversation snapshot would
+    // then claim BF16 bits).  The INT8 branch ignores it, as kernels.cu does.
+    if (f16 && storage == memory::KvFormat::Bf16)
+        refuse(what, "--kv bf16 is not on the Vulkan engine (its attention reads FP16 K/V; use --kv fp16 or int8)");
 
     PcKvAppend pc{};
     pc.mode = f16 ? 0 : 1;

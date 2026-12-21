@@ -138,7 +138,7 @@ inline constexpr bool e12_decode_host_fp32_for_mode(int host_mode, bool is_batch
 }
 
 inline int e12_decode_mode() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION) || defined(STRATA_GPU_VULKAN)
     return kE12ModeOff;
 #else
     static const int m = [] {
@@ -157,7 +157,7 @@ inline bool e12_decode_fp16_enabled() {
 }
 
 inline int e12_decode_host_fp32_mode() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION) || defined(STRATA_GPU_VULKAN)
     return kHostFp32Off;
 #else
     static const int m = [] {
@@ -177,7 +177,7 @@ inline bool e12_decode_host_fp32_for_session(bool is_batch_slot) {
 }
 
 inline int64_t e12_decode_min_blocks() {
-#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION) || defined(STRATA_GPU_VULKAN)
     return kDefaultMinBlocksVram;
 #else
     static const int64_t mb = [] {

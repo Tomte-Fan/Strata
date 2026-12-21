@@ -520,7 +520,7 @@ bool run_groups_and_edges() {
 
 int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");
-#ifdef KV_PARITY_NO_Q4   // the Vulkan build's vk-kv-stream until its kv_append_q4 is ported: INT8 and FP16 only
+#if defined(STRATA_GPU_VULKAN) && defined(KV_PARITY_NO_Q4)   // the Vulkan build's vk-kv-stream until its kv_append_q4 is ported: INT8 and FP16 only
     const bool a = run(k::kKvInt8), b = run(k::kKvF16), c = true, d = true, e = true;
     std::printf("kv_stream_parity: q4_0, k8v4 and the mixed groups not run (KV_PARITY_NO_Q4)\n");
 #else

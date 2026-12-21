@@ -320,8 +320,11 @@ void* translated_table(const void* table, int cap) {
 
 }  // namespace
 
+// `blocks` (engine 0.2.37, STRATA_PCIE_FETCH_OVERLAP's side-stream copy): an explicit workgroup count, 1..384, that
+// keeps the copy small beside the hit GEMVs; 0 or anything else keeps the work-sized grid.  The shader strides by
+// gl_NumWorkGroups, so the bytes written do not depend on it.
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
-                 void* stream, const unsigned long long* dst2) {
+                 void* stream, const unsigned long long* dst2, int blocks) {
     if (cap <= 0) return;
     if (blob_bytes % 16 != 0) { std::fprintf(stderr, "fetch_blobs: blob size must be a multiple of 16\n"); std::exit(1); }
     if (blob_bytes / 16 > 0xffffffffll) {
@@ -404,7 +407,8 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
     // DISPATCH was this shader at grid 384).  The shader strides by gl_NumWorkGroups, so any grid is correct;
     // size it to the work instead (the loop still handles the remainder).
     const uint64_t units = uint64_t(hcount > 0 ? hcount : 0) * uint64_t(blob_bytes / 16);
-    const uint32_t gx = uint32_t(std::min<uint64_t>(65535, std::max<uint64_t>(384, (units + 255) / 256)));
+    const uint32_t gx = (blocks > 0 && blocks <= 384)
+        ? uint32_t(blocks) : uint32_t(std::min<uint64_t>(65535, std::max<uint64_t>(384, (units + 255) / 256)));
     static const bool ft = std::getenv("STRATA_VK_FETCH_TIMING") != nullptr;
     const auto t0 = std::chrono::steady_clock::now();
     launched("fetch_blobs", dispatch((Stream) stream, module_pipe("fetch_blobs"), &pc, sizeof pc, binds, 4,
@@ -419,8 +423,13 @@ void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, 
 }
 
 void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
+                 void* stream, const unsigned long long* dst2) {
+    fetch_blobs(src, n, dst, blob_bytes, cap, stream, dst2, 0);
+}
+
+void fetch_blobs(const unsigned long long* src, const int32_t* n, uint8_t* dst, int64_t blob_bytes, int cap,
                  void* stream) {
-    fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr);
+    fetch_blobs(src, n, dst, blob_bytes, cap, stream, nullptr, 0);
 }
 
 }  // namespace strata::kernels

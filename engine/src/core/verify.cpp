@@ -606,7 +606,8 @@ bool batch_self_commits(const int* rows, int S) { return g_batch_self_commit && 
 // at 8K, ids identical), so the gfx1151 arch table sets STRATA_SH_STREAM=1 on Linux.  On Windows gfx1151 the fork is slower (0.2.7,
 // Qwen IQ3_S: decode -6.4% with it, ids identical), so there the table leaves it out and this default (off on HIP) applies.
 // Read on first use, after that table ran.
-// STRATA_WIN_TRACE=DIR (debug, every backend): the window's GDN buffers of the first STRATA_WIN_TRACE_LAYERS
+#if defined(STRATA_GPU_VULKAN)
+// STRATA_WIN_TRACE=DIR (debug, the Vulkan build): the window's GDN buffers of the first STRATA_WIN_TRACE_LAYERS
 // layers (default 1), all T rows, written after every window to DIR/p<pos0>_T<T>_L<l>_<tag>.bin ({int64 count} +
 // count floats).  The copies are recorded INTO the window's graph (device to device, legal in a capture) into an
 // arena per window width, so a replay refreshes them; two backends' DIRs are compared stage by stage
@@ -659,6 +660,7 @@ struct WinTrace {
     }
 };
 WinTrace& win_trace() { static WinTrace w; return w; }
+#endif  // STRATA_GPU_VULKAN
 
 bool sh_stream_on() {
     static const bool on = [] {
@@ -2182,11 +2184,17 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
 const float* Verifier::final_R(int t) const { return R_ + (size_t) t * (size_t) (g_->hc * g_->n_embd); }
 
 bool Verifier::set_device_pcie_aliases(const uint64_t* host_aliases, int64_t count, std::string& err) {
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
     (void) host_aliases; (void) count; (void) err;
     device_pcie_fill_ = false;
     device_pcie_fill_solo_ = false;
     device_pcie_fill_batch_ = false;
+#if defined(STRATA_GPU_VULKAN)
+    if (host_aliases != nullptr && count != 0) {
+        err = "verify: the device PCIe fill is not on the Vulkan engine (host doorbell kept)";
+        return false;
+    }
+#endif
     return true;
 #else
     device_pcie_fill_solo_ = false;
@@ -3535,6 +3543,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
 #endif
+#if defined(STRATA_GPU_VULKAN)
                 if (win_trace().on(l)) {
                     WinTrace& wt = win_trace();
                     wt.add(T, "xm", l, xm, (size_t) n * N, cs);
@@ -3546,6 +3555,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     wt.add(T, "gdn_y", l, y_ + (size_t) tb * ZV, (size_t) n * ZV, cs);
                     wt.add(T, "gdn_bo", l, bo_ + (size_t) tb * N, (size_t) n * N, cs);
                 }
+#endif
                 }
             } else {
                 // ======================= QSA =======================
@@ -5575,6 +5585,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             loop_lora_add_gated(mixed_ + (size_t) tb * N, (int) N, bo_ + (size_t) tb * N, (int) N, pass, l,
                                 LoopTarget::kMlp, n, cs, cd_omega_ + tb);
 #endif
+#if defined(STRATA_GPU_VULKAN)
         if (win_trace().on(l)) {
             WinTrace& wt = win_trace();
             wt.add(T, "moe_xm", l, mixed_ + (size_t) tb * N, (size_t) n * N, cs);
@@ -5585,6 +5596,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             wt.add(T, "moe_parts", l, parts_ + (size_t) tb * K * N, (size_t) n * K * N, cs);
             wt.add(T, "moe_out", l, bo_ + (size_t) tb * N, (size_t) n * N, cs);
         }
+#endif
         stamp(l, 24, grp);
 #ifdef STRATA_WITH_LOOP
         // LoopCD-Hidden on this step's rows (the core's last layer on the last pass): a tap here takes the corrected rows
@@ -6092,7 +6104,9 @@ bool Verifier::capture(int T, std::string& err) {
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
+#if defined(STRATA_GPU_VULKAN)
     win_trace().reserve(T);
+#endif
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -6959,11 +6973,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         static const bool threaded_launch = [] {
             const char* value = std::getenv("STRATA_VERIFY_ASYNC_LAUNCH");
 #if defined(STRATA_GPU_VULKAN)
-            const bool dflt = true;
+            return value != nullptr ? value[0] == '1' : true;
 #else
-            const bool dflt = false;
+            return value != nullptr && value[0] == '1';
 #endif
-            return value != nullptr ? value[0] == '1' : dflt;
         }();
         strata::dispatch::Stats::get().graph_launch(T, ar_on() ? 0 : 1);
         // STRATA_LAUNCH_PROBE=1 (diagnostic, the first 12 windows): how long the launch call takes, whether the GPU has rung a layer
@@ -7467,7 +7480,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];
     if (tap_file_ != nullptr && !batch_rec_) tap_write(T, tokens, pos0);
+#if defined(STRATA_GPU_VULKAN)
     if (!batch_rec_) win_trace().flush(T, pos0);
+#endif
     note_nonfinite(T, nullptr);
     // STRATA_LOGITS_DUMP=<path> (debug tap, off by default): the window's logits as the sampler saw them, written
     // AFTER the window (the stream is synchronised above and the graph capture is over, so a plain copy is legal -
@@ -8362,7 +8377,7 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 }
 
 static bool try_graph_exec_update(cudaGraphExec_t exec, cudaGraph_t graph) {
-#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(STRATA_GPU_VULKAN)
     (void) exec;
     (void) graph;
     return false;

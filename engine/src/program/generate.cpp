@@ -6790,13 +6790,15 @@ int main(int argc, char** argv) {
         const bool pf_old = pfd != nullptr && std::strcmp(pfd, "old") == 0;
         // 0.2.7: gfx12 native packs start at 0.15 (see pcie_share_gfx12_default above); other cards and
         // STRATA_PCIE_FRAC_DEFAULT=old keep the x16 share measured for them.
-        double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
 #if defined(STRATA_GPU_VULKAN)
+        double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
         // The Vulkan engine on gfx12 starts at 0.35, not HIP's 0.15: its CPU pool reads the expert arena ~11% slower
         // (driver memory, 4 KiB pages: 38 against 43 GB/s on the RX 9070 XT) and its GPU side is faster, so the balance
         // sits further toward PCIe.  RX 9070 XT, IQ3_S, six prompts x 256 tokens, --pcie-frac 0.15 / 0.35 / 0.55:
         // DFlash2 68.9 / 77.4 / 74.6 tok/s (0.45: 79.8), MTP 67.5 / 75.7 / 71.3, plain 51.3 / 53.8 / 52.9 (2026-12-07).
         if (native_pack && !pf_old && pcie_share_gfx12_default()) base = 0.35;
+#else
+        const double base = strata::pcie_start_frac(nvfp4_pack, native_pack, pcie_share_gfx12_default(), pf_old, strata::qwen_defaults_026());
 #endif
         std::string bursts;
 #if !defined(STRATA_USE_HIP) && defined(_WIN32)

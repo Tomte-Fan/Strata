@@ -959,6 +959,7 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
     return true;
 }
 
+#if defined(STRATA_GPU_VULKAN)
 namespace {
 // The stream of fill_slot_queued / fill_slot_queued_parts (sync_queued waits for it).  CUDA and HIP: stream 0.  The
 // Vulkan build: a stream of its own on the SDMA engines (stream_own_queue), started after stream 0's earlier work by
@@ -967,7 +968,6 @@ namespace {
 // 2026-12-07) - the server refilled the 1,350 slots a 4K prompt lent in 275 ms where HIP took 70.  STRATA_VK_FILL_SDMA=0:
 // stream 0.
 cudaStream_t queued_fill_stream() {
-#if defined(STRATA_GPU_VULKAN)
     static const cudaStream_t s = [] {
         const char* v = std::getenv("STRATA_VK_FILL_SDMA");
         if (v != nullptr && v[0] == '0') return (cudaStream_t) 0;
@@ -980,9 +980,6 @@ cudaStream_t queued_fill_stream() {
         return t;
     }();
     return s;
-#else
-    return (cudaStream_t) 0;
-#endif
 }
 std::atomic<bool> g_fill_armed{false};   // the fill stream already waits for stream 0's work before this batch
 // the stream for the next queued fill: on its own stream, ordered after stream 0's work (once a batch)
@@ -997,6 +994,7 @@ cudaError_t queued_fill_begin(cudaStream_t& fs) {
     return e;
 }
 }  // namespace
+#endif  // STRATA_GPU_VULKAN
 
 bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
     if (sealed_) sealed_write("fill_slot_queued", slot);
@@ -1008,18 +1006,22 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+#if defined(STRATA_GPU_VULKAN)
     cudaStream_t fs = (cudaStream_t) 0;
     cudaError_t e = queued_fill_begin(fs);
-#if defined(STRATA_GPU_VULKAN)
     strata::gpu::vulkan::host_source_stable(true);    // the blob stays as it is until sync_queued (this function's contract): the
-#endif                                                 // runtime may copy it into staging on its workers
+                                                      // runtime may copy it into staging on its workers
     if (e == cudaSuccess) e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, fs);
-#if defined(STRATA_GPU_VULKAN)
     strata::gpu::vulkan::host_source_stable(false);
-#endif
     if (e == cudaSuccess && n < cap) {
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), fs);
     }
+#else
+    cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
+    if (e == cudaSuccess && n < cap) {
+        e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
+    }
+#endif
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
         return false;
@@ -1045,18 +1047,21 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
+#if defined(STRATA_GPU_VULKAN)
     cudaStream_t fs = (cudaStream_t) 0;
     if (const cudaError_t e = queued_fill_begin(fs); e != cudaSuccess) {
         err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
         return false;
     }
+#endif
     for (int i = 0; i < n; ++i) {
 #if defined(STRATA_GPU_VULKAN)
         strata::gpu::vulkan::host_source_stable(true);   // as fill_slot_queued
-#endif
         const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice, fs);
-#if defined(STRATA_GPU_VULKAN)
         strata::gpu::vulkan::host_source_stable(false);
+#else
+        const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
+                                              (cudaStream_t) 0);
 #endif
         if (e != cudaSuccess) {
             err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
@@ -1064,7 +1069,12 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         }
     }
     if (max_end < (uint64_t) cap) {
+#if defined(STRATA_GPU_VULKAN)
         const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end), fs);
+#else
+        const cudaError_t e = cudaMemsetAsync(dst + max_end, 0, std::min<size_t>(512, cap - (size_t) max_end),
+                                              (cudaStream_t) 0);
+#endif
         if (e != cudaSuccess) {
             err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
             return false;
@@ -1075,10 +1085,14 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
 }
 
 bool ExpertCache::sync_queued(std::string& err) {
+#if defined(STRATA_GPU_VULKAN)
     const cudaStream_t fs = queued_fill_stream();
     cudaError_t e = fs != (cudaStream_t) 0 ? cudaStreamSynchronize(fs) : cudaSuccess;
     g_fill_armed = false;
     if (e == cudaSuccess) e = cudaStreamSynchronize((cudaStream_t) 0);
+#else
+    const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);
+#endif
     if (e != cudaSuccess) {
         err = std::string("ExpertCache::sync_queued: ") + cudaGetErrorString(e);
         return false;
