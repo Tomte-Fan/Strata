@@ -371,11 +371,25 @@ class LaunchDrafting(unittest.TestCase):
         self.assertEqual(self.plan_line("on", vulkan=False, drafts=True), "Drafting: DMTP5 (on; downloads a 1 GiB file)")
 
     def test_the_refused_mtp_on_line_of_a_start_names_the_engine(self):
-        runner = R.Runner.__new__(R.Runner)
-        with mock.patch.object(R.Runner, "nemochonk_on_vulkan", return_value=True):
-            self.assertIn(F.VULKAN_NO_DRAFTING_WORDS, runner.nemochonk_no_drafting_words())
-        with mock.patch.object(R.Runner, "nemochonk_on_vulkan", return_value=False):
-            self.assertEqual(runner.nemochonk_no_drafting_words(), F.DRAFT_NOT_ON_THIS_CARD_WORDS)
+        """A start with `--mtp on` (Runner.build_config): one line says nothing drafts, and why.  On the Vulkan engine it names the engine, not the card; with the launch notices
+        (check_nemochonk) it is said once.  The HIP engine on a card that does not draft keeps its words."""
+        from tests.terminal.launch_support import HW_12, Home, catalog
+        hw = {**HW_12, "gpus": [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "usable": True, "vendor": "amd", "arch": "gfx1100"}]}
+        for vulkan, want in ((True, f"Drafting: off - {F.VULKAN_NO_DRAFTING_WORDS}"), (False, F.DRAFT_NOT_ON_THIS_CARD_WORDS)):
+            with self.subTest(vulkan=vulkan), Home() as h, mock.patch.object(F, "vulkan_engine", return_value=vulkan), \
+                    mock.patch.object(R.Runner, "nemochonk_drafts_here", return_value=False), mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+                installed = h.base / "strata-nemochonk-compact.json"
+                installed.write_text(json.dumps({"exe": "component:" + F.COMPONENT, "arch": F.ARCH, "backend": "hip", "family": F.FAMILY, "port": 8080,
+                                                 "args": ["--model", "/m/" + F.MODEL_FILES["Compact"], "--ctx", "65536"]}), encoding="utf-8")
+                s = S.LaunchSettings(family="nemochonk", model="Compact", name="vk", mtp="on", vision="off")
+                seen = []
+                r = R.Runner(s, catalog=catalog(hw), emit=seen.append)
+                cfg = json.loads(r.build_config(installed).read_text(encoding="utf-8"))
+                self.assertNotIn("--dmtp5", cfg["args"])
+                said = [e.text for e in seen if "draft" in e.text.lower()]
+                self.assertEqual(said, [want])
+                notes = S.check_nemochonk(s, vram_gb=24.0, ram_gb=64.0, vendor="amd", cards=hw["gpus"])
+                self.assertFalse([n for n in notes if "draft" in n.text.lower()])                       # not said a second time
 
 
 class NoticesDrafting(unittest.TestCase):
@@ -393,9 +407,10 @@ class NoticesDrafting(unittest.TestCase):
             text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=16.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 16.0}]))
         return text, seen
 
-    def test_mtp_on_is_said_and_the_plan_holds_no_drafter_on_the_vulkan_engine(self):
+    def test_the_plan_holds_no_drafter_on_the_vulkan_engine(self):
+        """`--mtp on` is said once, by the Runner (LaunchDrafting): no notice says it a second time."""
         text, seen = self.notices("on", vulkan=True)
-        self.assertIn("Drafting (DMTP-5) is not on the AMD Vulkan engine yet", text)
+        self.assertNotIn("Vulkan", text)
         self.assertEqual(seen, ["off"])
         text, seen = self.notices(None, vulkan=True)
         self.assertNotIn("Vulkan", text)
