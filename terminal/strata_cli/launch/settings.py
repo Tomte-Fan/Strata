@@ -626,9 +626,7 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     elif backend == "hip" and s.vision in ("on", "gpu", "cpu", "yes") and vulkan:   # the AMD Vulkan engine: no pictures yet (said, never an error)
         out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.VULKAN_NO_PICTURES_WORDS[0].upper() + nemochonk_family.VULKAN_NO_PICTURES_WORDS[1:]}.",
                           "It answers text only on this engine; `strata components use newest` returns to the released engine."))
-    if vulkan and nemochonk_mtp_choice(s) == "on":            # ... and no DMTP-5 drafting (said, never an error): the card may draft with the HIP engine
-        out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.VULKAN_NO_DRAFTING_WORDS[0].upper() + nemochonk_family.VULKAN_NO_DRAFTING_WORDS[1:]}.",
-                          "It answers without drafting on this engine; `strata components use newest` returns to the released engine."))
+    # ... and no DMTP-5 drafting: `--mtp on` is said once by the Runner (the plan's Drafting line, the start's line: nemochonk_no_drafting_words), as on a card that does not draft
     if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
         out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
     if not p["fits"]:
