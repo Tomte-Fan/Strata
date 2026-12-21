@@ -252,8 +252,10 @@ void kv_gather_q8_step(const int8_t* k_q, const int8_t* v_q, const uint16_t* k_s
 // qsa.cu:595 - the FP16 pools' writer (the DEFAULT --kv format).  One thread a (head, dim) element of this cell;
 // the grid is the head x dim count, which is a constant, and the position comes from `step` so it captures.
 void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* step,
-                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host) {
+                    const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host,
+                    memory::KvFormat storage) {
     validate(s, "kv_append_step");
+    need(storage == memory::KvFormat::Fp16, "kv_append_step", "the Vulkan engine stores the FP16 pools only (--kv fp16 or int8)");
     check_ptrs("kv_append_step", {k_pool, v_pool, page_table, step, kcur, vcur});
     const int64_t n = int64_t(s.n_head_kv) * int64_t(s.head_dim);
     need(n > 0 && n <= 0xFFFFFFFFll, "kv_append_step", "the cell element count exceeds a 32-bit index");
@@ -284,10 +286,10 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
 // verify window's few rows; what this build ran before the batched form existed).
 void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps, int step_stride,
                      const float* kcur, const float* vcur, int cur_stride, int n_tokens, const QsaShapes& s, void* stream,
-                     const KvHostPools* host) {
+                     const KvHostPools* host, memory::KvFormat storage) {
     for (int j = 0; j < n_tokens; ++j)
         kv_append_step(k_pool, v_pool, page_table, steps + (size_t) j * step_stride, kcur + (size_t) j * cur_stride,
-                       vcur + (size_t) j * cur_stride, s, stream, host);
+                       vcur + (size_t) j * cur_stride, s, stream, host, storage);
 }
 
 // qsa.cu:646 - the FP16 reader: a uint2 copy of `step[kStepWidth]` selected cells into the fp16 scratch.  The grid

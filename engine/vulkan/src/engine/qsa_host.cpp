@@ -82,6 +82,14 @@ bool qsa_two_pass_on() {
     return status.on("this Vulkan backend");
 }
 
+// engine 0.2.37: STRATA_SELECT_F16_EXACT's mode (0 off).  The exact FP16 scorers are CUDA kernels, so the answer is 0,
+// HIP's answer too, and a set switch says once that it is not used here.
+int qsa_two_pass_f16_mode() {
+    static two_pass::RequestStatus status(std::getenv("STRATA_SELECT_F16_EXACT"), "STRATA_SELECT_F16_EXACT", true);
+    if (status.requested()) (void) status.on("this Vulkan backend");
+    return 0;
+}
+
 // qsa_select.cu:3799 - a diagnostic comparison against the plain select; the flag is read the same way.  False unless
 // the env asks for it, and the two-pass path itself is off, so nothing runs even when it is true.
 bool qsa_two_pass_check_on() {
