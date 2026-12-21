@@ -309,6 +309,21 @@ class SetupFetch(unittest.TestCase):
         self.run_fetch(auto=True, ready=True).assert_not_called()                                      # already here
         self.run_fetch(auto=False, ready=False).assert_not_called()                                    # the HIP engine (Auto is the MTP there): nothing
 
+    def test_nothing_is_fetched_or_said_when_downloads_are_off(self):
+        """The stale-config refresh runs setup with STRATA_NO_ACQUIRE=1: no drafter is fetched and no "downloading" or "could not be fetched" line is said."""
+        setup = self.setup_module()
+        from strata_control import acquisition, drafting_fetch
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {acquisition.ENV: "1"}), mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx1100"])), \
+                mock.patch.object(drafting, "qwen4_vulkan_auto", return_value=True), mock.patch.object(drafting, "qwen4_pack_ready", return_value=False), \
+                mock.patch.object(drafting, "installed_qwen4_engine_exe", return_value=None), \
+                mock.patch.object(drafting_fetch, "ensure_for", side_effect=acquisition.AcquisitionRefused("the DFlash2 drafter")) as fetch, \
+                mock.patch.object(setup, "say") as say, mock.patch.object(setup, "ok") as ok, mock.patch.object(setup, "warn") as warn:
+            setup.qwen4_vulkan_dflash2(Path(td), "UD-Q4_K_XL", "hip", {"vram_gb": 24})
+        fetch.assert_not_called()
+        say.assert_not_called()
+        ok.assert_not_called()
+        warn.assert_not_called()
+
 
 class VramReserve(unittest.TestCase):
     """`strata launch --vram-reserve-mib N` (0.2.37): the AMD Vulkan engine keeps 1280 MiB free by itself (generate.cpp kVkAutoReserveMib) and uses a smaller N as given.
