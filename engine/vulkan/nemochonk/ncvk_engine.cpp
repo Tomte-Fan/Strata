@@ -211,6 +211,7 @@ void Engine::load(const Opts& op) {
         CH = (fgc > 0 && fgc < 14.0) ? 1024 : 2048;
     }
     alloc_state();
+    if (o.spec) alloc_spec();  // (before the expert pool: the pool gets what is left)
 
     // expert pool
     exp_dev.assign(28 * 512, nullptr);
@@ -241,10 +242,12 @@ void Engine::load(const Opts& op) {
     rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     pool = new Pool(std::max(2u, std::min(12u, std::thread::hardware_concurrency() / 2)));
-    items_d = dalloc<MultiItem>(20);
-    items_h = halloc<MultiItem>(20);
-    xin10 = dalloc<float>(10 * 768);
-    h10 = dalloc<float>(10 * 4096);
+    // a verify window (Opts::spec) takes up to kHistSlots tokens' experts through these: 10 a token
+    const size_t vr = o.spec ? kHistSlots : 1;
+    items_d = dalloc<MultiItem>(20 * vr);
+    items_h = halloc<MultiItem>(20 * vr);
+    xin10 = dalloc<float>(10 * vr * 768);
+    h10 = dalloc<float>(10 * vr * 4096);
     {
         size_t bad_al = 0;
         for (auto& e : ents) if (e.w2_off % 8) ++bad_al;
@@ -371,10 +374,10 @@ void Engine::load(const Opts& op) {
         hist_d = dalloc<int32_t>(moe_lids.size() * 20);
         hist_h = halloc<int32_t>(moe_lids.size() * 20);
         q.memset(hist_d, 0xFF, moe_lids.size() * 20 * 4).wait();  // -1: no ring slot
-        ring_ents = dalloc<CopyEnt>(30);  // three an expert: its w1 part, then the two halves of the rest
+        ring_ents = dalloc<CopyEnt>(30 * vr);  // three an expert: its w1 part, then the two halves of the rest
         ring_cnt = dalloc<uint32_t>(1);
-        f1_d = dalloc<uint8_t>(32);
-        f2_d = dalloc<uint8_t>(32);
+        f1_d = dalloc<uint8_t>(std::max<size_t>(32, 10 * vr));
+        f2_d = dalloc<uint8_t>(std::max<size_t>(32, 10 * vr));
         promo_pipe = ed_h && nring >= 32 && pipe_wanted;
         if (promo_pipe) promo_h = halloc<CopyEnt>(moe_lids.size() * 10);
         ones_d = dalloc<uint8_t>(32);
@@ -425,6 +428,34 @@ void Engine::alloc_state() {
     reset();
 }
 
+// the GDP history of a verify window and its rollback table: kHistSlots states a layer (8 x (786432 + 202752) B = 7.9 MB a layer, 253 MB
+// for the 32 GDP layers), the window's unrotated final hidden rows, the argmax readback
+void Engine::alloc_spec() {
+    const size_t nS = 24 * 64 * 128, nP = 3 * 16896;
+    std::vector<CopyEnt> ents;
+    for (size_t i = 0; i < gdp_S.size(); ++i) {
+        gdp_S_hist.push_back(dalloc<float>(kHistSlots * nS));
+        gdp_prev_hist.push_back(dalloc<float>(kHistSlots * nP));
+    }
+    n_rb = static_cast<int>(2 * gdp_S.size());
+    rb_max = static_cast<uint32_t>(nS * 4);
+    for (int slot = 0; slot < kHistSlots; ++slot)
+        for (size_t i = 0; i < gdp_S.size(); ++i) {
+            ents.push_back(CopyEnt{addr(gdp_S_hist[i] + slot * nS), addr(gdp_S[i]), static_cast<uint32_t>(nS * 4), 0});
+            ents.push_back(CopyEnt{addr(gdp_prev_hist[i] + slot * nP), addr(gdp_prev[i]), static_cast<uint32_t>(nP * 4), 0});
+        }
+    rb_ents = dalloc<CopyEnt>(ents.size());
+    q.memcpy(rb_ents, ents.data(), ents.size() * sizeof(CopyEnt));
+    hfin_raw = dalloc<float>(static_cast<size_t>(kHistSlots) * D);
+    vones = dalloc<uint8_t>(128);
+    q.memset(vones, 1, 128);
+    am_h = halloc<int32_t>(16);
+    if (!am_h) throw std::runtime_error("pinned allocation failed");
+    q.wait();
+    std::fprintf(stderr, "[ncvk] speculative decoding: GDP history %d states a layer (%.1f MiB), verify windows of up to %d tokens\n", kHistSlots,
+                 gdp_S.size() * kHistSlots * (nS + nP) * 4 / 1048576.0, kHistSlots);
+}
+
 void Engine::reset() {
     past = 0;
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
@@ -452,11 +483,13 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
 }
 
 // GEMV on a trunk tensor, with the FWHT of the activations (done in place on X) when the tensor stores rotated weights
+// (a verify window, M > 1: the rotation as the one-row fused product does it, where the decode step fuses it)
 #define GEMV_T(tn, X, Y, M)                                                                         \
     do {                                                                                            \
         const Tensor& _t = T(tn);                                                                   \
         if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y))) {      \
-            if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                   \
+            if (_t.fwht && vexact && (M) > 1 && gemv_fwht_shape(_t.code, _t.cols, false)) rot_rows_g1(q, X, M, _t.cols, false); \
+            else if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));              \
             mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                         \
         }                                                                                           \
     } while (0)
@@ -466,8 +499,13 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
     do {                                                                                            \
         const Tensor& _t = T(tn);                                                                   \
         if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y, true))) { \
+            if (_t.fwht && vexact && (M) > 1 && gemv_fwht_shape(_t.code, _t.cols, true)) {          \
+                rot_rows_g1(q, X, M, _t.cols, true);                                                \
+                mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                     \
+            } else {                                                                                \
             relu2(q, X, static_cast<size_t>(M) * _t.cols);                                          \
             GEMV_T(tn, X, Y, M);                                                                    \
+            }                                                                                       \
         }                                                                                           \
     } while (0)
 
@@ -477,7 +515,14 @@ void Engine::gdp_layer(int lid, int Tn) {
     const int gi = gdp_idx.at(lid);
     GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
     static const int abl = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;  // timing experiments only (wrong output)
-    if (!(Tn == 1 && (abl & 16))) {
+    // a verify window: the conv and the scan step through its tokens as decode steps do and store the state after each (rollback)
+    const bool rec = (record_hist || vexact) && Tn <= kHistSlots && !gdp_S_hist.empty();
+    if (rec) {
+        gdp_conv_hist(q, proj, 18528, gdp_prev[gi], gdp_prev_hist[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
+        gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+        gdp_scan_hist(q, gdp_S[gi], gdp_S_hist[gi], qn, kn, co, beta, decay, gout, Tn);
+        gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
+    } else if (!(Tn == 1 && (abl & 16))) {
     gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
     gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
     gdp_scan(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
@@ -504,6 +549,7 @@ void Engine::dsa_layer(int lid, int Tn) {
     { const Tensor& t = T(pf + "indexer.wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, ikr, Tn); }
     layernorm_rows(q, ikr, reinterpret_cast<const float*>(T(pf + "indexer.k_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.k_norm.bias").dev),
                    ikc[di] + static_cast<size_t>(past) * 128, Tn, 128, 1e-6f);
+    if (sub_cb) { sub("dsa_xa", xa, static_cast<size_t>(Tn) * D); sub("dsa_q", qd, static_cast<size_t>(Tn) * 4096); sub("dsa_k", Kp, static_cast<size_t>(Tn) * 256); sub("dsa_v", Vp, static_cast<size_t>(Tn) * 256); }
     tick("dsa_qkv", tt); tt = now_s();
     const int kvlen = past + Tn;
     const int32_t* sel = nullptr;
@@ -519,9 +565,17 @@ void Engine::dsa_layer(int lid, int Tn) {
     tick("dsa_indexer", tt); tt = now_s();
     static const int abl2 = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;
     if (Tn == 1 && (abl2 & 64)) {} else if (Tn == 1) dsa_attn_decode2(q, qd, kc[di], vc[di], sel, 2048, ato, past, dsc, dpart);
+    else if (vexact && Tn <= kHistSlots) {
+        // a verify window: row t is the decode step at past + t (its own causal length and, past 2048 keys, its own top-2048 row)
+        for (int t = 0; t < Tn; ++t)
+            dsa_attn_decode2(q, qd + static_cast<size_t>(t) * 4096, kc[di], vc[di], sel ? sel + static_cast<size_t>(t) * 2048 : nullptr, 2048,
+                             ato + static_cast<size_t>(t) * 4096, past + t, dsc, dpart);
+    }
     else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
+    sub("dsa_ato", ato, static_cast<size_t>(Tn) * 4096);
     tick("dsa_attn", tt); tt = now_s();
     GEMV_T(pf + "wo.weight", ato, um, Tn);
+    sub("dsa_um", um, static_cast<size_t>(Tn) * D);
     tick("dsa_wo", tt);
 }
 
@@ -611,14 +665,14 @@ void Engine::moe_layer_simple(int lid, int Tn) {
 void Engine::state_flush() {
     if (!pw.on) return;
     pw.on = false;
-    wide_write(q, pw.pre, pw.upd, pw.out, pw.w[0], pw.w[1], pw.w[2], pw.g[0], pw.g[1], pw.g[2], 1, D);
+    wide_write(q, pw.pre, pw.upd, pw.out, pw.w[0], pw.w[1], pw.w[2], pw.g[0], pw.g[1], pw.g[2], pw.T, D);
 }
 
 void Engine::state_write(const float* pre, const float* upd, float* out, const float w[3], const float g[3], int Tn) {
     static const bool fuse = !std::getenv("NCVK_NO_FUSED_STATE") && D <= 4096 && D % 256 == 0;
     state_flush();
-    if (Tn == 1 && fuse) {
-        pw.pre = pre; pw.upd = upd; pw.out = out;
+    if ((Tn == 1 || (vexact && Tn <= kHistSlots)) && fuse) {  // (a verify window's rows as the decode step's)
+        pw.pre = pre; pw.upd = upd; pw.out = out; pw.T = Tn;
         for (int s = 0; s < 3; ++s) { pw.w[s] = w[s]; pw.g[s] = g[s]; }
         pw.on = true;
         return;
@@ -627,9 +681,9 @@ void Engine::state_write(const float* pre, const float* upd, float* out, const f
 }
 
 void Engine::state_read_rms(const float* st, const float a[3], const float* nw, float* out, int Tn) {
-    if (pw.on && pw.out == st && Tn == 1) {
+    if (pw.on && pw.out == st && pw.T == Tn) {
         pw.on = false;
-        if (wide_write_rms(q, pw.pre, pw.upd, pw.out, pw.w, pw.g, a[0], a[1], a[2], nw, out, 1, D, 1e-5f)) return;
+        if (wide_write_rms(q, pw.pre, pw.upd, pw.out, pw.w, pw.g, a[0], a[1], a[2], nw, out, Tn, D, 1e-5f)) return;
         pw.on = true;
     }
     state_flush();
@@ -704,9 +758,11 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     // record submits it); otherwise the device waited for the whole step's recording (~2 ms on the rig's CPU)
     static const int flush_every = std::getenv("NCVK_FLUSH_EVERY") ? std::atoi(std::getenv("NCVK_FLUSH_EVERY")) : 4;
     for (size_t bi = 0; bi < lids.size(); ++bi) {
-        if (n == 1 && flush_every > 0 && bi > 0 && bi % flush_every == 0) gpu::event_record(ev_flush[(bi / flush_every) % kFlushEv], q.s);
+        if ((n == 1 || vexact) && flush_every > 0 && bi > 0 && bi % flush_every == 0) gpu::event_record(ev_flush[(bi / flush_every) % kFlushEv], q.s);
+        cur_block = static_cast<int>(bi);
         run_block(static_cast<int>(bi), n, past);
         if (trace) { state_flush(); trace_state(*this, lids[bi], n, "block"); }
+        if (tap_cb) { state_flush(); tap_cb(static_cast<int>(bi), n); }
     }
     past += n;
     if (all_cb) {
@@ -731,6 +787,16 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         float a[3];
         for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
         const int r0 = n - nlog;
+        if (vexact && n >= 2 && n <= kHistSlots && nlog == n && hfin_raw && vones) {
+            // a verify window: every row's final hidden as the decode step forms it (kept unrotated in hfin_raw), then the rows' products
+            state_read_rms(cur, a, reinterpret_cast<const float*>(T("norm.weight").dev), hfin_raw, n);
+            const Tensor& to = T("output.weight");
+            if (to.fwht) fwht128_flagged_src(q, false, hfin_raw, D, hfin, n, D / 128, vones);
+            else q.memcpy(hfin, hfin_raw, sizeof(float) * static_cast<size_t>(n) * D);
+            mm(to.code, to.dev, to.rows, to.cols, hfin, logits, n);
+            tick("lm_head", t0);
+            return;
+        }
         if (n == 1) state_read_rms(cur, a, reinterpret_cast<const float*>(T("norm.weight").dev), hfin, 1);
         else wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
         const Tensor& to = T("output.weight");
@@ -758,14 +824,18 @@ bool promo_pipe_wanted(double free_gib_after_fixed) {
     return strata::gpu::vulkan::device_has_coopmat(false, true) && free_gib_after_fixed > 0 && free_gib_after_fixed < 14.0;
 }
 
+void Engine::step_begin() {
+    if (promo_h) std::memset(promo_h, 0, moe_lids.size() * 10 * sizeof(CopyEnt));
+    promote_step();  // (reads the last step's half of the ring)
+    if (promo_pipe) {
+        ring_half ^= 1;
+        copy_slabs(q, promo_h, 10, static_cast<uint32_t>(scratch_bytes));  // MoE layer 0's admissions (the others: moe_layer)
+    }
+}
+
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {
     if (n == 1) {
-        if (promo_h) std::memset(promo_h, 0, moe_lids.size() * 10 * sizeof(CopyEnt));
-        promote_step();  // (reads the last step's half of the ring)
-        if (promo_pipe) {
-            ring_half ^= 1;
-            copy_slabs(q, promo_h, 10, static_cast<uint32_t>(scratch_bytes));  // MoE layer 0's admissions (the others: moe_layer)
-        }
+        step_begin();
     } else {
         hist_ready = false;  // a prompt chunk reuses the scratch slots: the last step's misses are gone from there
     }
@@ -787,6 +857,39 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
         hist_ready = true;
     }
     if (!out && n > 1) q.wait();  // a single token is followed by the argmax / logits read (one wait per token); the counters of the no-sync MoE are folded by fold_counters()
+}
+
+// A VERIFY WINDOW.  vt[0] is the last emitted token (not fed yet), vt[1..T) the drafts.  The window is a decode step for the expert cache:
+// its preamble (admissions of the last step's misses), the miss ring from its start, and token 0's routed ids for the next admissions.
+void Engine::verify(const int32_t* vt, int T) {
+    if (T < 1 || T > kHistSlots || gdp_S_hist.empty() || !am_h) throw std::runtime_error("verify: a window needs Opts::spec and 1..8 tokens");
+    step_begin();
+    if (ring_cnt) q.memset(ring_cnt, 0, 4);
+    win_pos0 = past;
+    win_T = T;
+    win_rows_moe = false;
+    vexact = true;
+    record_hist = true;
+    prefill_chunk(vt, T, true, T);
+    vexact = false;
+    record_hist = false;
+    argmax_rows(q, logits, V, am_d, T);
+    q.memcpy(am_h, am_d, static_cast<size_t>(T) * 4);
+    if (hist_h && ed_h && uniform_flags && (T == 1 || win_rows_moe)) {
+        q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
+        gpu::event_record(ev_hist, q.s);
+        hist_ready = true;
+    } else {
+        hist_ready = false;
+    }
+    q.wait();
+}
+
+// keep the window's tokens 0..n_acc: the GDP state after token n_acc (a copy from the history unless it is the last row), the position
+void Engine::rollback(int n_acc) {
+    if (n_acc < 0 || n_acc >= win_T) throw std::runtime_error("rollback: n_acc out of the window");
+    if (n_acc < win_T - 1) copy_slabs(q, rb_ents + static_cast<size_t>(n_acc) * n_rb, n_rb, rb_max);
+    past = win_pos0 + n_acc + 1;
 }
 
 // expert hit / lookup counters of the no-sync decode path (device side) into n_hit / n_miss

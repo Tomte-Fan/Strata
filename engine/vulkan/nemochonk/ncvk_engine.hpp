@@ -117,6 +117,7 @@ struct Opts {
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
+    bool spec = false;            // speculative decoding: the GDP history (kHistSlots states a layer) and the verify window's buffers
 };
 
 struct Prof {
@@ -214,6 +215,11 @@ public:
     float *y1 = nullptr, *xall = nullptr;
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (vexact && M >= 2 && M <= kHistSlots) {  // a verify window: every row as the decode step computes it
+            if (gemv_rows(q, code, W, N, K, X, Y, M)) return;
+            for (int m = 0; m < M; ++m) gemv(q, code, W, N, K, X + static_cast<size_t>(m) * K, Y + static_cast<size_t>(m) * N, 1);
+            return;
+        }
         if (M >= 16 && mm_dense(q, code, W, N, K, X, Y, M)) return;
         gemv(q, code, W, N, K, X, Y, M);
     }
@@ -267,6 +273,33 @@ public:
     int n_ram = 0;
     std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
     int n_resident = 0;
+
+    // SPECULATIVE DECODING (Opts::spec).  A verify window runs T = 2..kHistSlots tokens (the last fed token, then the drafts) through the
+    // trunk at once with every product and reduction done as the decode step does it for one token (vexact: nc_gemv1m.comp, the hist GDP
+    // conv, per-row decode attention, nc_moe_vprep.comp + the decode expert products, the fused state norm), so row t's logits equal the
+    // decode step's bit for bit and the greedy answer does not change.  The GDP layers store their state after every token (record_hist);
+    // a partial accept copies the state after the last accepted token back in one launch (rollback); the DSA caches only need `past`.
+    static constexpr int kHistSlots = 8;
+    bool vexact = false;
+    bool record_hist = false;
+    bool win_rows_moe = false;                          // the last window's MoE took the rows path (it fills the expert cache's history)
+    float* hfin_raw = nullptr;                          // [kHistSlots][D] the window's final hidden rows, before the lm_head's rotation
+    std::vector<float*> gdp_S_hist, gdp_prev_hist;      // per GDP layer [kHistSlots][state]
+    CopyEnt* rb_ents = nullptr;                         // [slot][n_rb]: the copies that put the state after token `slot` back
+    int n_rb = 0;
+    uint32_t rb_max = 0;
+    uint8_t* vones = nullptr;                           // 128 flags of 1
+    int32_t* am_h = nullptr;                            // pinned [16]: the window's argmax per row
+    int win_pos0 = 0, win_T = 0;
+    void alloc_spec();
+    // one window: vt[0..T) at the current position; am_h[t] = argmax of row t's logits.  Then rollback(n_acc): keep vt[0..n_acc]
+    void verify(const int32_t* vt, int T);
+    void rollback(int n_acc);
+    void step_begin();                                  // the decode expert cache's work before a step or a window
+    std::function<void(int bi, int n)> tap_cb;          // (ident) after every block, the state flushed
+    std::function<void(const char* name, const float* p, size_t n)> sub_cb;  // (ident) named buffers inside a block (cur_block)
+    int cur_block = -1;
+    void sub(const char* name, const float* p, size_t n) { if (sub_cb) sub_cb(name, p, n); }
 
     // state
     int past = 0;
@@ -334,7 +367,7 @@ public:
 
     void run_block(int bi, int T, int pos0);
     // a decode step's state update (wide_write) waits for the norm that reads the new state and runs inside it (nc_norm mode 4)
-    struct PendWrite { const float* pre = nullptr; const float* upd = nullptr; float* out = nullptr; float w[3] = {}, g[3] = {}; bool on = false; } pw;
+    struct PendWrite { const float* pre = nullptr; const float* upd = nullptr; float* out = nullptr; float w[3] = {}, g[3] = {}; bool on = false; int T = 1; } pw;
     void state_write(const float* pre, const float* upd, float* out, const float w[3], const float g[3], int T);
     void state_read_rms(const float* st, const float a[3], const float* nw, float* out, int T);
     void state_flush();
@@ -342,6 +375,7 @@ public:
     void dsa_layer(int lid, int T);
     void moe_layer(int lid, int T);
     void moe_layer_simple(int lid, int T);
+    void moe_layer_rows(int lid, int T);   // a verify window's routed experts (ncvk_moe.cpp)
     void dense_ffn(int lid, int T);
 
     float* cur;  // state buffer currently holding the residual streams

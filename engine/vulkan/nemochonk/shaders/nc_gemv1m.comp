@@ -1,0 +1,105 @@
+// nc_gemv1m.comp - the decode step's trunk product (nc_gemv1.comp with one row a subgroup, 4 steps of loads in flight, no rotation inside)
+// over GM activation rows at once: the products of a verify window of GM tokens.  The weights are read once for the GM rows.  Each row's
+// sum is formed exactly as nc_gemv1.comp forms the one row of a decode step: the same lane split, the same steps, the same products in the
+// same order, the same 32-lane reduction.  So row m of a window equals the decode step of its token bit for bit.  (A rotated tensor:
+// the caller rotates X first with nc_fwht.comp, whose butterflies are the ones nc_gemv1.comp does in shared memory.)
+//   Y[m][n] = W[n] . X[m]   (X [GM][K], Y [GM][N]; S8R: int8 W[N][K] then fp16 scales [N][K/64]; BF16: W[N][K])
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 128) in;
+#ifndef GCODE
+#define GCODE 30
+#endif
+#ifndef GM
+#define GM 2
+#endif
+#define GU 4
+layout(push_constant) uniform P {
+    uint64_t W, X, Y;
+    int N, K;
+} p;
+
+#define XV4(xb, k4) F32x4(xb).v[(k4)]
+
+#if GCODE == 30
+const uint E = 16u;
+// 16 int8 weights (a uvec4) . x[k .. k + 16) of the row at xb (nc_gemv1.comp's dot_s8)
+float dot_s8(uvec4 w, uint k, uint64_t xb) {
+    float s0 = 0.0;
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        const vec4 x = XV4(xb, (k >> 2u) + uint(j));
+        const int u = int(w[j]);
+        s0 += float(bitfieldExtract(u, 0, 8)) * x.x + float(bitfieldExtract(u, 8, 8)) * x.y +
+              float(bitfieldExtract(u, 16, 8)) * x.z + float(bitfieldExtract(u, 24, 8)) * x.w;
+    }
+    return s0;
+}
+#else
+const uint E = 8u;
+// 8 bf16 weights (a uvec4) . x[k .. k + 8) of the row at xb (nc_gemv1.comp's dot_bf16)
+float dot_bf16(uvec4 w, uint k, uint64_t xb) {
+    const vec4 xa4 = XV4(xb, (k >> 2u)), xb4 = XV4(xb, (k >> 2u) + 1u);
+    const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+    float pr = 0.0;
+    [[unroll]] for (int j = 0; j < 4; ++j) {
+        const uint u = w[j];
+        pr += uintBitsToFloat(u << 16) * xv[2 * j] + uintBitsToFloat(u & 0xFFFF0000u) * xv[2 * j + 1];
+    }
+    return pr;
+}
+#endif
+
+void main() {
+    const uint l = gl_SubgroupInvocationID;
+    const uint K = uint(p.K), N = uint(p.N);
+    const uint n0 = gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32u) + gl_SubgroupID;
+    if (n0 >= N) return;
+    const uint ns = K / (32u * E);
+    float acc[GM];
+    uint64_t xr[GM];
+    [[unroll]] for (int m = 0; m < GM; ++m) { acc[m] = 0.0; xr[m] = p.X + uint64_t(uint(m) * K * 4u); }
+#if GCODE == 30
+    const uint64_t scb = p.W + uint64_t(N) * uint64_t(K);
+#endif
+    uint s = 0u;
+    for (; s + uint(GU) <= ns; s += uint(GU)) {
+        uvec4 wv[GU];
+#if GCODE == 30
+        float sv[GU];
+#endif
+        [[unroll]] for (int u = 0; u < GU; ++u) {
+            const uint k = (s + uint(u)) * (32u * E) + l * E;
+#if GCODE == 30
+            wv[u] = U32x4(p.W + uint64_t(n0 * K + k)).v[0];
+            sv[u] = float(F16(scb + uint64_t((n0 * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
+#else
+            wv[u] = U32x4(p.W + uint64_t((n0 * K + k) * 2u)).v[0];
+#endif
+        }
+        [[unroll]] for (int u = 0; u < GU; ++u) {
+            const uint k = (s + uint(u)) * (32u * E) + l * E;
+            [[unroll]] for (int m = 0; m < GM; ++m) {
+#if GCODE == 30
+                acc[m] += dot_s8(wv[u], k, xr[m]) * sv[u];
+#else
+                acc[m] += dot_bf16(wv[u], k, xr[m]);
+#endif
+            }
+        }
+    }
+    for (; s < ns; ++s) {
+        const uint k = s * (32u * E) + l * E;
+#if GCODE == 30
+        const uvec4 w = U32x4(p.W + uint64_t(n0 * K + k)).v[0];
+        const float sc = float(F16(scb + uint64_t((n0 * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
+        [[unroll]] for (int m = 0; m < GM; ++m) acc[m] += dot_s8(w, k, xr[m]) * sc;
+#else
+        const uvec4 w = U32x4(p.W + uint64_t((n0 * K + k) * 2u)).v[0];
+        [[unroll]] for (int m = 0; m < GM; ++m) acc[m] += dot_bf16(w, k, xr[m]);
+#endif
+    }
+    [[unroll]] for (int m = 0; m < GM; ++m) {
+        const float r = subgroupAdd(acc[m]);
+        if (l == 0u) F32(p.Y).v[uint(m) * N + n0] = r;
+    }
+}
