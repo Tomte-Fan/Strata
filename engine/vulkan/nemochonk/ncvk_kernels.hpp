@@ -58,9 +58,15 @@ void init(const uint8_t* e8p_dev);
 uint64_t addr(const void* p);
 
 void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M);
+// the M = 2..8 rows of a verify window, each row bit-identical to the one-row decode product (nc_gemv1m.comp); false: not taken
+bool gemv_rows(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M);
 // one row, x rotated by the FWHT-128 inside the product (X is not changed); false: not taken (the caller rotates X and calls gemv)
 // relu2_first: x = relu2(x) before the rotation (X is not changed either)
 bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool relu2_first = false);
+// would gemv_fwht take this shape (one row)?  And its rotation alone, for the M rows of a verify window, in place, done as nc_gemv1.comp
+// does it inside the product (nc_g1rot.comp): then gemv_rows of the rotated rows equals gemv_fwht row by row
+bool gemv_fwht_shape(int code, int K, bool relu2_first);
+void rot_rows_g1(Stream q, float* X, int M, int K, bool relu2_first);
 // strata::gpu::vulkan::stream_skip_next_barrier for the engine's streams
 inline void no_barrier_next(Stream q) { strata::gpu::vulkan::stream_skip_next_barrier(q); }
 // the prompt's products on the matrix cores (nc_mm.comp), when the device has float16 cooperative matrices (and NCVK_NO_MM is unset)
@@ -82,6 +88,10 @@ void gemv_multi(Stream q, const MultiItem* items, int nitems, int N, int K, int 
 struct MissRing { CopyEnt* ents; uint8_t* scr; uint32_t* scnt; int32_t* miss; uint32_t nscr, scr_bytes; };
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
                     const MissRing* ring = nullptr, const float* xraw = nullptr);  // xraw: see nc_moe_prep.comp
+// a verify window of T tokens (nc_moe_vprep.comp): items i = t * 10 + j, w1 items [0, 10T), w2 items [10T, 20T), ring copy entries in three
+// parts of 10T; hid: token 0's ids and ring slots into the step's history rows (hid, hid + hmoff bytes), or null
+void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
+               uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hid, uint32_t hmoff);
 // slab copies by the shader cores (nc_copy.comp): n entries of at most max_bytes each
 void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes);
 void replicate_row(Stream q, const float* x, float* y, int n, int K);
@@ -101,6 +111,9 @@ void embed_rows(Stream q, int code, const uint8_t* W, const int32_t* ids, float*
 void gdp_conv(Stream q, const float* proj, int proj_stride, float* prev, const uint16_t* wc_bf16, float* co, int T, int C);
 void gdp_prep(Stream q, const float* co, const float* proj, int proj_stride, const float* Alog, const float* dtb, float* qn, float* kn, float* beta, float* decay, int T);
 void gdp_scan(Stream q, float* S, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T);
+// a verify window: the conv / scan of T tokens that also store the state after every token (prev_hist [T][3][C], S_hist [T][24*64*128])
+void gdp_conv_hist(Stream q, const float* proj, int proj_stride, float* prev, float* prev_hist, const uint16_t* wc_bf16, float* co, int T, int C);
+void gdp_scan_hist(Stream q, float* S, float* S_hist, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T);
 void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, const float* onorm, float* u, int T);
 void dsa_attn(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int T, int past);
 void dsa_attn_decode2(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part);
@@ -109,6 +122,7 @@ void dsa_topk(Stream q, const float* scores, size_t stride, int32_t* sel, int T,
 void moe_route(Stream q, const float* logits, const float* bias, int32_t* idx, float* w, int T, float scale);
 void moe_combine(Stream q, const float* eo, const float* w, float* zr, int T);
 void moe_combine_rms1(Stream q, const float* eo, const float* w, float* zr, const float* nw, float* zn, float eps);
+void moe_combine_rms_rows(Stream q, const float* eo, const float* w, float* zr, const float* nw, float* zn, float eps, int T);  // moe_combine_rms1 for T tokens
 void gather_rows(Stream q, const float* src, const int32_t* rows, float* dst, int R, int K);
 void scatter_rows(Stream q, const float* src, const int32_t* pos, float* dst, int R, int K);
 void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows);

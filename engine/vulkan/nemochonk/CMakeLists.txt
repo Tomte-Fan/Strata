@@ -2,7 +2,7 @@
 # Mesa RADV, a port of the SYCL engine (engine/src/nemochonk/sycl/ncsy).  Built when STRATA_VK_NEMOCHONK is ON; the `strata` binary and
 # its runtime are not touched (this program links its own build of src/gpu/runtime.cpp, with the nc shaders registered and the 8- / 16-bit
 # storage features on).
-set(_nc_shaders nc_s8r nc_bf16m1 nc_grouped nc_fwht nc_multi nc_moe_prep nc_elem nc_norm nc_embed nc_gdp nc_dsa_attn nc_dsa_dec nc_dsa_idx nc_route nc_copy nc_multi2)
+set(_nc_shaders nc_s8r nc_bf16m1 nc_grouped nc_fwht nc_multi nc_moe_prep nc_elem nc_norm nc_embed nc_gdp nc_dsa_attn nc_dsa_dec nc_dsa_idx nc_route nc_copy nc_multi2 nc_moe_vprep)
 set(_nc_gemv_codes 2 3 4 5 6 7 8 9 16 17)
 set(_nc_gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(_nc_common "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nc_common.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nc_mm_fetch.glsl")
@@ -55,6 +55,16 @@ foreach(c 16 30)
 endforeach()
 # the expert product with k split over the workgroup (w2)
 _nc_shader(nc_multi2_ks nc_multi2 "-DKSPLIT=1")
+# a verify window (speculative decoding): the trunk products over 2..8 rows, the GDP mixer with its history, the expert combine per token
+foreach(c 16 30)
+  foreach(m 2 3 4 5 6 7 8)
+    _nc_shader(nc_g1m_${c}_m${m} nc_gemv1m "-DGCODE=${c};-DGM=${m}")
+  endforeach()
+endforeach()
+_nc_shader(nc_gdp_h nc_gdp "-DGHIST=1")
+_nc_shader(nc_g1rot nc_g1rot "")
+_nc_shader(nc_g1rot_r nc_g1rot "-DGRELU=1")
+_nc_shader(nc_norm_r nc_norm "-DNROWS=1")
 add_custom_target(ncvk_shader_headers DEPENDS ${_nc_hdrs})
 
 find_package(Threads REQUIRED)
@@ -76,7 +86,7 @@ add_library(ncvk_zstd STATIC
 target_include_directories(ncvk_zstd PUBLIC ${_zd} ${_zd}/common ${_zd}/decompress)
 target_compile_definitions(ncvk_zstd PRIVATE ZSTD_DISABLE_ASM=1)
 
-add_executable(strata-nemochonk ncvk_main.cpp ncvk_engine.cpp ncvk_moe.cpp ncvk_kernels.cpp ncvk_serve.cpp
+add_executable(strata-nemochonk ncvk_main.cpp ncvk_engine.cpp ncvk_moe.cpp ncvk_kernels.cpp ncvk_serve.cpp ncvk_spec.cpp ncvk_spec_cmd.cpp
                ${STRATA_ROOT}/src/nemochonk/ncx/ncx_pack.cpp)
 target_include_directories(strata-nemochonk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${STRATA_ROOT}/src/nemochonk/ncx)
 target_link_libraries(strata-nemochonk PRIVATE strata_gpu_vulkan_nc ncvk_zstd)

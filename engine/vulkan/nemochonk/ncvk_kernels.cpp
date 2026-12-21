@@ -99,11 +99,40 @@ bool gemv1(Stream q, int code, const uint8_t* W, int N, int K, const float* X, f
 }
 }  // namespace
 
+bool gemv_rows(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+    // the rows of a verify window: nc_gemv1m.comp, whose rows equal nc_gemv1.comp's one row of the default shape (one row a subgroup, 4 steps
+    // of loads in flight); with NCVK_OLD_GEMV / NCVK_G1R / NCVK_G1U the decode step takes another shape, so the window does not either
+    static const bool dflt = !std::getenv("NCVK_OLD_GEMV") && !std::getenv("NCVK_G1R") && (!std::getenv("NCVK_G1U") || std::atoi(std::getenv("NCVK_G1U")) == 4);
+    const int E = code == C_S8R ? 16 : 8;
+    if (!dflt || M < 2 || M > 8 || (code != C_S8R && code != C_BF16) || K % (32 * E) != 0) return false;
+    static vk::Pipeline pp[2][9] = {};
+    vk::Pipeline& p = pp[code == C_S8R][M];
+    if (!p) p = pipe(("nc_g1m_" + std::to_string(code) + "_m" + std::to_string(M)).c_str());
+    struct { uint64_t W, X, Y; int32_t N, K; } pc{addr(W), addr(X), addr(Y), N, K};
+    launch(q, p, pc, cdiv(static_cast<size_t>(N), 4));
+    return true;
+}
+
 bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool relu2_first) {
     static const bool off = std::getenv("NCVK_NO_FUSED_FWHT") != nullptr;
     static const bool off_relu = std::getenv("NCVK_NO_FUSED_RELU") != nullptr;
     if (relu2_first && off_relu) return false;
     return !off && gemv1(q, code, W, N, K, X, Y, relu2_first ? 2 : 1);
+}
+
+bool gemv_fwht_shape(int code, int K, bool relu2_first) {
+    // gemv_fwht's and gemv1's conditions for taking a one-row product (no launch)
+    static const bool off = std::getenv("NCVK_NO_FUSED_FWHT") != nullptr || std::getenv("NCVK_OLD_GEMV") != nullptr;
+    static const bool off_relu = std::getenv("NCVK_NO_FUSED_RELU") != nullptr;
+    const int E = code == C_S8R ? 16 : 8;
+    return !off && !(relu2_first && off_relu) && (code == C_S8R || code == C_BF16) && K % (32 * E) == 0 && K <= 4096;
+}
+
+void rot_rows_g1(Stream q, float* X, int M, int K, bool relu2_first) {
+    PIPE(pr, "nc_g1rot");
+    PIPE(prr, "nc_g1rot_r");
+    struct { uint64_t X; int32_t K, pad; } pc{addr(X), K, 0};
+    launch(q, relu2_first ? prr : pr, pc, cdiv(static_cast<size_t>(K / 128), 8), static_cast<uint32_t>(M));
 }
 
 void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
@@ -243,6 +272,15 @@ void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes) {
     launch(q, pc_, pc, wg ? std::min(wg, pieces) : pieces, static_cast<uint32_t>(n));
 }
 
+void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
+               uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hid, uint32_t hmoff) {
+    PIPE(pp, "nc_moe_vprep");
+    struct { uint64_t idx, dir, items, xrot, xraw, h, eo, f1, f2, cnt, ents, scr, scnt, hid; uint32_t nscr, scr_bytes, hmoff, pad; } pc{
+        addr(idx), addr(ed), addr(items), addr(xrot), addr(xraw), addr(h), addr(eo), addr(f1), addr(f2), addr(cnt), ents ? addr(ents) : 0, scr ? addr(scr) : 0,
+        scnt ? addr(scnt) : 0, hid ? addr(hid) : 0, nscr, scr_bytes, hmoff, 0};
+    launch(q, pp, pc, static_cast<uint32_t>(T));
+}
+
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
                     const MissRing* ring, const float* xraw) {
     PIPE(pp, "nc_moe_prep");
@@ -318,6 +356,11 @@ void moe_combine_rms1(Stream q, const float* eo, const float* w, float* zr, cons
     PcNorm pc{addr(eo), addr(nw), addr(w), addr(zr), addr(zn), 0, 0, 0, eps, 768, 3};
     launch(q, pn, pc, 1);
 }
+void moe_combine_rms_rows(Stream q, const float* eo, const float* w, float* zr, const float* nw, float* zn, float eps, int T) {
+    PIPE(pn, "nc_norm_r");
+    PcNorm pc{addr(eo), addr(nw), addr(w), addr(zr), addr(zn), 0, 0, 0, eps, 768, 3};
+    launch(q, pn, pc, static_cast<uint32_t>(T));
+}
 
 void embed_rows(Stream q, int code, const uint8_t* W, const int32_t* ids, float* out, int T, int K) {
     PIPE(pe, "nc_embed");
@@ -353,6 +396,20 @@ void gdp_scan(Stream q, float* S, const float* qn, const float* kn, const float*
     PcGdp pc{0, 0, 0, addr(co), 0, 0, addr(qn), addr(kn), addr(beta), addr(decay), addr(S), addr(out), T, 0, 0, 6};
     launch(q, pg, pc, 24 * 64 / 4);
 }
+namespace {
+struct PcGdpH { uint64_t proj, prev, wc, co, Alog, dtb, qn, kn, beta, decay, S, out; int32_t T, C, proj_stride, mode; uint64_t hist; };
+}
+void gdp_conv_hist(Stream q, const float* proj, int proj_stride, float* prev, float* prev_hist, const uint16_t* wc_bf16, float* co, int T, int C) {
+    PIPE(pg, "nc_gdp_h");
+    PcGdpH pc{addr(proj), addr(prev), addr(wc_bf16), addr(co), 0, 0, 0, 0, 0, 0, 0, 0, T, C, proj_stride, 8, addr(prev_hist)};
+    launch(q, pg, pc, stride_groups(static_cast<size_t>(C), 64));
+}
+void gdp_scan_hist(Stream q, float* S, float* S_hist, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T) {
+    PIPE(pg, "nc_gdp_h");
+    PcGdpH pc{0, 0, 0, addr(co), 0, 0, addr(qn), addr(kn), addr(beta), addr(decay), addr(S), addr(out), T, 0, 0, 6, addr(S_hist)};
+    launch(q, pg, pc, 24 * 64 / 4);
+}
+
 void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, const float* onorm, float* u, int T) {
     PIPE(pg, "nc_gdp");
     PcGdp pc{addr(proj), 0, addr(onorm), 0, 0, 0, 0, 0, 0, 0, addr(out), addr(u), T, 0, proj_stride, 7};
