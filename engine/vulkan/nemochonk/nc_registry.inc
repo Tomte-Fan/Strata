@@ -99,5 +99,8 @@
     {"nc_g1m_30_m8", "nc_gemv1m", nc_g1m_30_m8_spv, sizeof(nc_g1m_30_m8_spv), false, 32, 128},
     {"nc_g1rot", "nc_g1rot", nc_g1rot_spv, sizeof(nc_g1rot_spv), false, 32, 128},
     {"nc_g1rot_r", "nc_g1rot", nc_g1rot_r_spv, sizeof(nc_g1rot_r_spv), false, 32, 128},
+    {"nc_moe_vdedup", "nc_moe_vdedup", nc_moe_vdedup_spv, sizeof(nc_moe_vdedup_spv), false, 32, 128},
+    {"nc_multi2t", "nc_multi2t", nc_multi2t_spv, sizeof(nc_multi2t_spv), false, 32, 256},
+    {"nc_multi2t_ks", "nc_multi2t", nc_multi2t_ks_spv, sizeof(nc_multi2t_ks_spv), false, 32, 256},
     // the DMTP-5 drafter
     {"nc_mtp", "nc_mtp", nc_mtp_spv, sizeof(nc_mtp_spv), false, 32, 256},

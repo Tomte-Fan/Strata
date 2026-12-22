@@ -378,11 +378,24 @@ void Engine::load(const Opts& op) {
         hist_h = halloc<int32_t>(moe_lids.size() * 20);
         q.memset(hist_d, 0xFF, moe_lids.size() * 20 * 4).wait();  // -1: no ring slot
         ring_ents = dalloc<CopyEnt>(30 * vr);  // three an expert: its w1 part, then the two halves of the rest
-        ring_cnt = dalloc<uint32_t>(1);
+        ring_cnt = dalloc<uint32_t>(o.spec ? 8 : 1);
+        if (o.spec) {
+            vitems_d = dalloc<VItem>(2 * 10 * kHistSlots);
+            whist_d = dalloc<int32_t>(moe_lids.size() * 160);
+            whist_h = halloc<int32_t>(moe_lids.size() * 160);
+            n_lring = static_cast<int>(std::min<size_t>(static_cast<size_t>(CH) * 10 * 4096 * 4 / scratch_bytes, 10 * kHistSlots));
+            uint32_t c[8] = {0, 0, static_cast<uint32_t>(n_lring), 0, 0, 0, 0, 0};
+            const uint64_t a = addr(y1);
+            std::memcpy(c + 4, &a, 8);
+            q.memcpy(ring_cnt, c, sizeof c).wait();
+            std::fprintf(stderr, "[ncvk] verify windows: experts grouped by expert, a layer ring of %d slots in the prompt scratch\n", n_lring);
+            win_stat = std::getenv("NCVK_WIN_STATS") != nullptr;
+        }
         f1_d = dalloc<uint8_t>(std::max<size_t>(32, 10 * vr));
         f2_d = dalloc<uint8_t>(std::max<size_t>(32, 10 * vr));
         promo_pipe = ed_h && nring >= 32 && pipe_wanted;
-        if (promo_pipe) promo_h = halloc<CopyEnt>(moe_lids.size() * 10);
+        if (o.spec) promo_w = 10 * kHistSlots;
+        if (promo_pipe) promo_h = halloc<CopyEnt>(moe_lids.size() * promo_w);
         ones_d = dalloc<uint8_t>(32);
         q.memset(ones_d, 1, 32).wait();
         cnt_d = dalloc<uint32_t>(2);
@@ -832,11 +845,12 @@ bool promo_pipe_wanted(double free_gib_after_fixed) {
 }
 
 void Engine::step_begin() {
-    if (promo_h) std::memset(promo_h, 0, moe_lids.size() * 10 * sizeof(CopyEnt));
+    if (promo_h) std::memset(promo_h, 0, moe_lids.size() * promo_w * sizeof(CopyEnt));
+    promo_fill = 1;
     promote_step();  // (reads the last step's half of the ring)
     if (promo_pipe) {
         ring_half ^= 1;
-        copy_slabs(q, promo_h, 10, static_cast<uint32_t>(scratch_bytes));  // MoE layer 0's admissions (the others: moe_layer)
+        copy_slabs(q, promo_h, promo_n(), static_cast<uint32_t>(scratch_bytes));  // MoE layer 0's admissions (the others: moe_layer)
     }
 }
 
@@ -862,6 +876,7 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
         q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
         gpu::event_record(ev_hist, q.s);
         hist_ready = true;
+        hist_win = false;
     }
     if (!out && n > 1) q.wait();  // a single token is followed by the argmax / logits read (one wait per token); the counters of the no-sync MoE are folded by fold_counters()
 }
@@ -883,13 +898,27 @@ void Engine::verify(const int32_t* vt, int T) {
     argmax_rows(q, logits, V, am_d, T);
     q.memcpy(am_h, am_d, static_cast<size_t>(T) * 4);
     if (hist_h && ed_h && uniform_flags && (T == 1 || win_rows_moe)) {
-        q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
+        // a grouped window recorded every token's experts (whist); a window of one token, or one item a token and expert, the step's
+        hist_win = T > 1 && whist_h && win_dedup;
+        if (hist_win) q.memcpy(whist_h, whist_d, moe_lids.size() * 160 * 4);
+        else q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
         gpu::event_record(ev_hist, q.s);
         hist_ready = true;
     } else {
         hist_ready = false;
     }
     q.wait();
+    if (win_stat && T > 1 && win_dedup && whist_d) {
+        uint32_t c[8];
+        q.memcpy(c, ring_cnt, sizeof c).wait();
+        ws[0] += 1;
+        ws[1] += static_cast<double>(T) * 10 * moe_lids.size();
+        ws[2] += c[7] - ws_prev[7];
+        ws[3] += c[0];
+        ws[4] += c[6] - ws_prev[6];
+        ws[5] += c[3] - ws_prev[3];
+        std::memcpy(ws_prev, c, sizeof c);
+    }
 }
 
 // keep the window's tokens 0..n_acc: the GDP state after token n_acc (a copy from the history unless it is the last row), the position
@@ -939,9 +968,10 @@ void Engine::promote_step() {
     // the last step's routing: stamp the hits, collect the misses that went through the scratch ring (their slab is in VRAM there now)
     std::vector<std::pair<int, int>> miss;  // (expert, scratch slot)
     const int nl = static_cast<int>(moe_lids.size());
+    const int hw = hist_win ? 80 : 10;  // a window's record: [layer][80 ids, 80 slots]; a step's: [layer][10 ids], then [layer][10 slots]
     for (int li = 0; li < nl; ++li)
-        for (int j = 0; j < 10; ++j) {
-            const int e = hist_h[li * 10 + j];
+        for (int j = 0; j < hw; ++j) {
+            const int e = hist_win ? whist_h[li * 160 + j] : hist_h[li * 10 + j];
             if (e < 0 || e >= 512) continue;
             const int g = li * 512 + e;
             const int s = exp_slot[g];
@@ -951,7 +981,7 @@ void Engine::promote_step() {
                 slots[s].last = tick_no;
                 cls.insert({tick_no, s});
             } else {
-                const int k = hist_h[nl * 10 + li * 10 + j];
+                const int k = hist_win ? whist_h[li * 160 + 80 + j] : hist_h[nl * 10 + li * 10 + j];
                 if (k >= 0 && k < nring) miss.push_back({g, k});
             }
         }
@@ -983,11 +1013,12 @@ void Engine::promote_step() {
         exp_dev[g] = sl.ptr;
         const uint8_t* src = scratch[0] + static_cast<size_t>(ring_base() + mk.second) * scratch_bytes;
         if (promo_pipe) {
-            CopyEnt* row = promo_h + static_cast<size_t>(g / 512) * 10;
+            CopyEnt* row = promo_h + static_cast<size_t>(g / 512) * promo_w;
             int c = 0;
-            while (c < 10 && row[c].bytes) ++c;
-            if (c < 10) row[c] = CopyEnt{addr(src), addr(sl.ptr), static_cast<uint32_t>((sl.bytes + 15) & ~static_cast<size_t>(15)), 0};
-            else q.memcpy(sl.ptr, src, sl.bytes);  // (a layer has at most 10 misses a step: not reached)
+            while (c < promo_w && row[c].bytes) ++c;
+            if (c < promo_w) row[c] = CopyEnt{addr(src), addr(sl.ptr), static_cast<uint32_t>((sl.bytes + 15) & ~static_cast<size_t>(15)), 0};
+            else q.memcpy(sl.ptr, src, sl.bytes);  // (a layer has at most 10 misses a step, 80 a window: not reached)
+            promo_fill = std::max(promo_fill, c + 1);
         } else {
             q.memcpy(sl.ptr, src, sl.bytes);
         }

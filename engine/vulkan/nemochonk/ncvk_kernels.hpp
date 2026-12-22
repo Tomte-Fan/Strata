@@ -43,6 +43,11 @@ struct MultiItem {   // nc_multi.comp / nc_moe_prep.comp
     int32_t code, pad;
 };
 static_assert(sizeof(MultiItem) == 32);
+struct VItem {       // nc_multi2t.comp / nc_moe_vdedup.comp: one expert slab and up to 4 tokens of a verify window
+    uint64_t W, x[4], y[4];
+    int32_t code, pad, cnt, pad2;
+};
+static_assert(sizeof(VItem) == 88);
 struct ExpDev {      // nc_moe_prep.comp: the device expert directory of the no-sync decode path
     uint64_t ptr;
     uint32_t w2_off;
@@ -92,6 +97,12 @@ void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* i
 // parts of 10T; hid: token 0's ids and ring slots into the step's history rows (hid, hid + hmoff bytes), or null
 void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hid, uint32_t hmoff);
+// a verify window of T tokens grouped by expert (nc_moe_vdedup.comp): w1 items [0, n), w2 items [n, 2n) (n = 10T, the first scnt[1] of
+// each are used), ring copy entries in three parts of n; hist: the layer's record for the expert cache (ids [80], ring slots [80]), or null
+void moe_vdedup(Stream q, int T, const int32_t* idx, const ExpDev* ed, VItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
+                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist);
+// nc_multi2t.comp: the items of moe_vdedup (at most nmax; the count is *cntp on the device), sel as gemv_multi
+void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, int N, int K, int sel);
 // slab copies by the shader cores (nc_copy.comp): n entries of at most max_bytes each
 void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes);
 void replicate_row(Stream q, const float* x, float* y, int n, int K);

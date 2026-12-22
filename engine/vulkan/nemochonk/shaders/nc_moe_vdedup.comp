@@ -1,0 +1,150 @@
+// nc_moe_vdedup.comp - the expert items of a VERIFY WINDOW grouped by expert (ncsy moe_prep_items_dedup): the window's n = T * 10 routed
+// pairs (pair i = token t = i / 10, its j-th expert) become one item per expert and per 4 tokens that routed to it, so nc_multi2t.comp
+// reads each slab once for up to 4 tokens.  One workgroup.  For each pair i:
+//   item u (w1 at items[u], w2 at items[n + u]), token slot s = (pair i's rank among the pairs of its expert) % 4:
+//     w1 x[s] = row t of xrot (z of token t rotated) or of xraw (z) by the expert's rot1, w1 y[s] = h row i,
+//     w2 x[s] = h row i, w2 y[s] = eo row i,
+//   f1[i] / f2[i] the rotation flags (bit 1 of f2: the item's slab is copied into the ring this layer), the hit counters (per pair).
+// A missed expert takes one slot of the step's miss ring (its first pair does) or, past it, one of the layer ring (scnt[2] slots at
+// the address scnt[4..5]: the next layer reuses them, the cache does not admit them), or past both is read from pinned RAM.  Its three
+// copy entries (the parts of nc_moe_prep.comp) are ents[u], ents[n + u], ents[2n + u]; the other entries of [0, n) are empty.  The item
+// count goes to scnt[1]; scnt[3], [6], [7] count the misses read from RAM, the layer-ring copies and the items.  hist: the expert
+// cache's record of the window's layer (ids [80], then ring slots [80]; -1 past n and for the pairs that took no slot).
+// Every pair keeps the decode step's inputs and outputs, and nc_multi2t.comp computes each row as nc_multi2.comp does: the decode bits.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 128) in;
+struct VItem { uint64_t W; uint64_t x[4]; uint64_t y[4]; int code; int pad; int cnt; int pad2; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer VItems { VItem it[]; };
+struct ExpDev { uint64_t ptr; uint w2_off; uint codes; uint vram; uint bytes; };   // codes: w1, w2, rot1, rot2 (bytes)
+struct Ent { uint64_t src; uint64_t dst; uint bytes; uint pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Ents { Ent e[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Dir { ExpDev e[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Cnt { uint c[]; };
+layout(push_constant) uniform P {
+    uint64_t idx, dir, items, xrot, xraw, h, eo, f1, f2, cnt;
+    uint64_t ents, scr, scnt, hist;
+    uint nscr, scr_bytes, T, pad;
+} p;
+
+const uint kMax = 80u;
+shared int s_e[kMax];
+shared uint s_lead[kMax];
+shared uint s_u[kMax];
+shared uint64_t s_w[kMax];
+shared int s_k[kMax];
+shared int s_r[kMax];
+shared uint s_nl;
+
+void main() {
+    const uint i = gl_LocalInvocationID.x, n = p.T * 10u;
+    int e = -1;
+    if (i < n) { e = I32(p.idx).v[i]; s_e[i] = e; }
+    barrier();
+    uint rk = 0u, tot = 0u, g0 = i;
+    if (i < n) {
+        for (uint j = 0u; j < n; ++j) {
+            if (s_e[j] != e) continue;
+            if (j < i) { if (rk == 0u) g0 = j; ++rk; }
+            ++tot;
+        }
+        s_lead[i] = (rk & 3u) == 0u ? 1u : 0u;
+    }
+    barrier();
+    uint u = 0u, nu = 0u;
+    if (i < n) {
+        for (uint j = 0u; j < n; ++j) { if (j < i) u += s_lead[j]; nu += s_lead[j]; }
+        if ((rk & 3u) == 0u) s_u[i] = u;
+    }
+    // the expert's first pair: its slab (VRAM, a ring slot and the copy, or pinned RAM past the ring)
+    ExpDev d;
+    if (i < n) d = Dir(p.dir).e[e];
+    if (i == 0u) s_nl = 0u;
+    barrier();
+    if (i < n && rk == 0u) {
+        uint64_t w = d.ptr;
+        int k = -1, r = 0;
+        if ((d.vram & 255u) == 0u && p.ents != 0ul) {
+            const uint s = atomicAdd(Cnt(p.scnt).c[0], 1u);
+            if (s < p.nscr) {
+                k = int(s);
+                r = 1;
+                w = p.scr + uint64_t(s) * uint64_t(p.scr_bytes);
+            } else {
+                const uint s2 = atomicAdd(s_nl, 1u);
+                if (s2 < Cnt(p.scnt).c[2]) {
+                    r = 1;
+                    w = U64(p.scnt).v[2] + uint64_t(s2) * uint64_t(p.scr_bytes);
+                    atomicAdd(Cnt(p.scnt).c[6], 1u);
+                } else {
+                    atomicAdd(Cnt(p.scnt).c[3], 1u);
+                }
+            }
+        }
+        s_w[i] = w;
+        s_k[i] = k;
+        s_r[i] = r;
+    }
+    barrier();
+    if (i < n) {
+        // this pair's item: the one of the pair of rank (rk / 4) * 4 of its expert
+        uint lead = i;
+        if ((rk & 3u) != 0u) {
+            const uint want = rk & ~3u;
+            uint c = 0u;
+            for (uint j = 0u; j < i; ++j) {
+                if (s_e[j] != e) continue;
+                if (c == want) { lead = j; break; }
+                ++c;
+            }
+        }
+        const uint ui = s_u[lead], sl = rk & 3u;
+        const uint64_t w = s_w[g0];
+        const int ring = s_r[g0];
+        const uint t = i / 10u;
+        if ((rk & 3u) == 0u) {
+            const int c = int(min(4u, tot - rk));
+            VItems(p.items).it[ui].W = w;
+            VItems(p.items).it[ui].code = int(d.codes & 255u);
+            VItems(p.items).it[ui].pad = ring;
+            VItems(p.items).it[ui].cnt = c;
+            VItems(p.items).it[n + ui].W = w + uint64_t(d.w2_off);
+            VItems(p.items).it[n + ui].code = int((d.codes >> 8) & 255u);
+            VItems(p.items).it[n + ui].pad = ring;
+            VItems(p.items).it[n + ui].cnt = c;
+            if (p.ents != 0ul) {
+                Ent e1 = Ent(0ul, 0ul, 0u, 0u), e2 = Ent(0ul, 0ul, 0u, 0u), e3 = Ent(0ul, 0ul, 0u, 0u);
+                if (rk == 0u && ring != 0) {
+                    const uint total = (d.bytes + 15u) & ~15u, cut = min(total, (d.w2_off + 15u) & ~15u);
+                    const uint cut2 = cut + (((total - cut) / 2u + 15u) & ~15u);
+                    e1 = Ent(d.ptr, w, cut, 0u);
+                    e2 = Ent(d.ptr + uint64_t(cut), w + uint64_t(cut), cut2 - cut, 0u);
+                    e3 = Ent(d.ptr + uint64_t(cut2), w + uint64_t(cut2), total - cut2, 0u);
+                }
+                Ents(p.ents).e[ui] = e1;
+                Ents(p.ents).e[n + ui] = e2;
+                Ents(p.ents).e[2u * n + ui] = e3;
+            }
+        }
+        const uint64_t hrow = p.h + uint64_t(i * 4096u * 4u);
+        VItems(p.items).it[ui].x[sl] = (((d.codes >> 16) & 255u) != 0u ? p.xrot : p.xraw) + uint64_t(t * 768u * 4u);
+        VItems(p.items).it[ui].y[sl] = hrow;
+        VItems(p.items).it[n + ui].x[sl] = hrow;
+        VItems(p.items).it[n + ui].y[sl] = p.eo + uint64_t(i * 768u * 4u);
+        U8(p.f1).v[i] = uint8_t((d.codes >> 16) & 255u);
+        U8(p.f2).v[i] = uint8_t((d.codes >> 24) | uint(ring << 1));
+        atomicAdd(Cnt(p.cnt).c[1], 1u);
+        if ((d.vram & 255u) != 0u) atomicAdd(Cnt(p.cnt).c[0], 1u);
+        // the empty copy entries past the items
+        if (i >= nu && p.ents != 0ul) {
+            Ents(p.ents).e[i] = Ent(0ul, 0ul, 0u, 0u);
+            Ents(p.ents).e[n + i] = Ent(0ul, 0ul, 0u, 0u);
+            Ents(p.ents).e[2u * n + i] = Ent(0ul, 0ul, 0u, 0u);
+        }
+        if (i == 0u) { Cnt(p.scnt).c[1] = nu; atomicAdd(Cnt(p.scnt).c[7], nu); }
+    }
+    if (p.hist != 0ul && i < kMax) {
+        I32(p.hist).v[i] = i < n ? e : -1;
+        I32(p.hist).v[kMax + i] = (i < n && rk == 0u) ? s_k[i] : -1;
+    }
+}

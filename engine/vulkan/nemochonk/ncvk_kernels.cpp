@@ -281,6 +281,31 @@ void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem*
     launch(q, pp, pc, static_cast<uint32_t>(T));
 }
 
+void moe_vdedup(Stream q, int T, const int32_t* idx, const ExpDev* ed, VItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
+                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist) {
+    PIPE(pp, "nc_moe_vdedup");
+    if (T < 1 || T > 8) { std::fprintf(stderr, "ncvk: moe_vdedup takes 1..8 tokens (%d)\n", T); std::exit(1); }
+    struct { uint64_t idx, dir, items, xrot, xraw, h, eo, f1, f2, cnt, ents, scr, scnt, hist; uint32_t nscr, scr_bytes, T, pad; } pc{
+        addr(idx), addr(ed), addr(items), addr(xrot), addr(xraw), addr(h), addr(eo), addr(f1), addr(f2), addr(cnt), ents ? addr(ents) : 0, scr ? addr(scr) : 0,
+        addr(scnt), hist ? addr(hist) : 0, nscr, scr_bytes, static_cast<uint32_t>(T), 0};
+    launch(q, pp, pc, 1);
+}
+
+void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, int N, int K, int sel) {
+    if (nmax <= 0) return;
+    if (K % 256 != 0 || N % 32 != 0) { std::fprintf(stderr, "ncvk: gemv_multi_t needs K %% 256 == 0 and N %% 32 == 0 (N %d K %d)\n", N, K); std::exit(1); }
+    struct { uint64_t items, e8p, d255, cntp; int32_t nitems, N, K, pad; } pc{addr(items), g_e8p, g_d255, addr(cntp), nmax, N, K, sel << 1};
+    // the shape gemv_multi gives the decode step's items (nc_multi2 / nc_multi2_ks by K), so every row is the decode step's
+    static const int ks_min_k = std::getenv("NCVK_MULTI_KS_K") ? std::atoi(std::getenv("NCVK_MULTI_KS_K")) : 2048;
+    if (K >= ks_min_k) {
+        PIPE(pks, "nc_multi2t_ks");
+        launch(q, pks, pc, static_cast<uint32_t>(N / 4), static_cast<uint32_t>(nmax));
+        return;
+    }
+    PIPE(pm2, "nc_multi2t");
+    launch(q, pm2, pc, static_cast<uint32_t>(N / 32), static_cast<uint32_t>(nmax));
+}
+
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
                     const MissRing* ring, const float* xraw) {
     PIPE(pp, "nc_moe_prep");
