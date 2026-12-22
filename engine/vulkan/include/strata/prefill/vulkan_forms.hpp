@@ -33,8 +33,9 @@ bool vk_combine4(const float* Dm, const int32_t* slot, const float* w, const flo
                  int64_t T, void* stream, bool any_card = false, bool h16 = false);
 
 // prefill.cpp's pf_dm16() where STRATA_PF_DM16 is not set: whether the fused prompt experts write their down rows as
-// FP16 for moe_combine16 (prefill_moe.cpp: RX 7000 and 9000, the cards whose fused experts are the FLOAT16 kernels).
+// FP16 for moe_combine16: off (opt-in; prefill_moe.cpp says why).
 bool vk_dm16_default();
+bool vk_dm16_allowed();   // where STRATA_PF_DM16=1 is taken: the Flash-Next build on gfx11 / gfx12 (prefill_moe.cpp)
 
 // moe_combine16 in its first form (pf_moe.comp mode 5, a thread an element; prefill_moe.cpp)
 void moe_combine16_first_form(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,

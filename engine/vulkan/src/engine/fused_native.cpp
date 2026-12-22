@@ -13,6 +13,7 @@
 // The formats of the activations (`xa`, quantize_act_native) and of H (`ha`) are the q8_1 rows the walk uses,
 // act_bytes their size; the grouping table's layout is fused_group.comp's.
 #include "strata/prefill/moe_fused_iq.hpp"
+#include "strata/prefill/vulkan_forms.hpp"
 
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/gpu/runtime.hpp"
@@ -163,7 +164,7 @@ uint64_t* blob_table(int i) {
 // moe_combine16 (half the bytes written and read; HIP's gfx11 default).  dm_f16_used(): the form the last call wrote.
 // Per host thread, as HIP's.
 static thread_local bool g_dm16_want = false, g_dm16_used = false;
-void want_dm_f16(bool on) { g_dm16_want = g_dm16_used = on; }
+void want_dm_f16(bool on) { on = on && strata::prefill::vk_dm16_allowed(); g_dm16_want = g_dm16_used = on; }   // STRATA_PF_DM16=1 only where measured (vk_dm16_allowed)
 bool dm_f16_used() { return g_dm16_used; }
 
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 32) * 36u; }

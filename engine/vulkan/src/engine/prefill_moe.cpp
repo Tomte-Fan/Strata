@@ -196,18 +196,20 @@ bool comb4_default() {
 }
 }  // namespace
 
-// STRATA_PF_DM16's default on this backend: on for the Flash-Next build where the fused prompt experts run on the
-// FLOAT16 kernels (gfx11, gfx12: the model and cards it was measured on; other shapes keep FP32 rows).  Flash-Next IQ3_S, 16K prompt, untimed one-shot, with the FP16 rows' combine on pf_comb4
-// (below): see the commit for the RX 9070 XT and RX 7900 XTX numbers.
-// The first-window logits move by at most 0.68 (KL <= 0.004, top-1 the same on 2K, 8K, 16K prompts), less than
-// they already differ from HIP's (up to 1.56), which writes FP16 rows on gfx11 too.
-bool vk_dm16_default() {
-    static const bool on = [] {
+// STRATA_PF_DM16's default on this backend: off (opt-in, =1).  The FP16 rows are faster for Flash-Next on gfx11 and
+// gfx12 (IQ3_S, 16K prompt, untimed one-shot: RX 9070 XT 4,8xx -> 4,68x ms, RX 7900 XTX 4,56x -> 4,45x ms with the
+// FP16 rows' combine on pf_comb4), but they move the first-window logits by up to 0.68 (KL <= 0.004, top-1 the same
+// on 2K, 8K, 16K prompts) and a numerics change takes a Golden-36 run before it can be a default.  Only the Flash-Next
+// build on the FLOAT16 kernels (gfx11, gfx12) takes =1; other shapes and cards keep FP32 rows.
+bool vk_dm16_default() { return false; }
+
+bool vk_dm16_allowed() {
+    static const bool ok = [] {
         if (std::string_view(strata::core::kGeometryName) != "flash_next") return false;
         const std::string_view gfx = strata::gpu::device_gfx(0);
         return gfx.substr(0, 5) == "gfx11" || gfx.substr(0, 5) == "gfx12";
     }();
-    return on;
+    return ok;
 }
 
 bool vk_combine4(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
