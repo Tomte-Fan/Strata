@@ -83,8 +83,14 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     geometry(what, s);
     if (nq > 65535) refuse(what, "nq exceeds Vulkan's minimum grid-y bound (65535)");
     const int64_t reach = active_blocks > 0 ? active_blocks + 1 : max_blocks;
+    // STRATA_VK_SEL_Q8 (read at each call; vk_qblock_test runs both): not set or 1 = mode 2, a warp a query and 8 blocks,
+    // the query in registers (the same bits as mode 0, a warp a block that reads the query again for each block); 0 = mode 0.
+    // 2026-12-22, Flash-Next IQ3_S, a 16,057-token prompt, "qsa select" summed, mode 0 -> 2: RX 7900 XTX 146 -> 123 ms,
+    // RX 9070 XT 186 -> 163 ms (and with the topk's scans below: 103 and 139; HIP 0.2.37: 75 and 185).
+    const char* q8 = std::getenv("STRATA_VK_SEL_Q8");
+    const bool by8 = !(q8 != nullptr && q8[0] == '0');
     PcBlock pc{};
-    pc.mode = 0;
+    pc.mode = by8 ? 2 : 0;
     pc.max_blocks = max_blocks;
     pc.pooled = addr(pooled, what);
     pc.dead = addr(dead, what);
@@ -92,7 +98,7 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     pc.steps = addr(steps, what);
     pc.dst = addr(scores, what);
     Grid g;
-    g.x = static_cast<uint32_t>((reach + SCORE_WARPS - 1) / SCORE_WARPS);
+    g.x = static_cast<uint32_t>(by8 ? (reach + 8 * SCORE_WARPS - 1) / (8 * SCORE_WARPS) : (reach + SCORE_WARPS - 1) / SCORE_WARPS);
     g.y = static_cast<uint32_t>(nq);
     const Error e = dispatch((Stream) stream, module_pipe(), &pc, sizeof pc, nullptr, 0, g, Grid{TOPK_T, 1, 1});
     if (e != kSuccess) refuse(what, "dispatch failed (" + std::to_string(int(e)) + ")");
@@ -112,8 +118,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const char* what = "qsa_block_topk";
     geometry(what, s);
     if (nq > 0x7FFFFFFFll) refuse(what, "nq is beyond the grid");
+    // STRATA_VK_TOPK_SCAN (read at each call; vk_qblock_test runs both): not set or 1 = the digit search and the prefix
+    // sums by workgroup scans (integers: the same ids), 0 = one invocation's serial loops
+    const char* sc = std::getenv("STRATA_VK_TOPK_SCAN");
     PcBlock pc{};
     pc.mode = 1;
+    pc.pad0 = (sc != nullptr && sc[0] == '0') ? 0 : 1;
     pc.max_blocks = max_blocks;
     pc.cap = cap;
     pc.pooled = addr(scores, what);   // the scores, in the slot mode 1 reads them from
