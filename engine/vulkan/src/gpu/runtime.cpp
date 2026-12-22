@@ -91,6 +91,7 @@
 #include "q4s_gemv_dn_spv.h"
 #include "q4s_act_spv.h"
 #include "q4s_fwht_spv.h"
+#include "q4s_act_t_spv.h"
 #include "q4s_mm_spv.h"
 #include "q4s_mm_dn_spv.h"
 #include "q4s_mm_d2_spv.h"
@@ -690,6 +691,7 @@ constexpr ShaderEntry kShaders[] = {
     {"q4s_gemv_dn", "q4s_gemv_dn", q4s_gemv_dn_spv, sizeof(q4s_gemv_dn_spv), false, 32, 256},   // q4s_gemv.comp -DQ4S_DN=1
     {"q4s_act", "q4s_act", q4s_act_spv, sizeof(q4s_act_spv), false, 32, 256},
     {"q4s_fwht", "q4s_fwht", q4s_fwht_spv, sizeof(q4s_fwht_spv), false, 32, 256},   // q4s_act.comp -DQ4S_FWHT=1
+    {"q4s_act_t", "q4s_act_t", q4s_act_t_spv, sizeof(q4s_act_t_spv), false, 32, 256},   // q4s_act.comp -DQ4S_ACT_TILES=1
     // the prompt's Q4S experts on the FP16 matrix cores (nc_mm.comp's tile)
     {"q4s_mm", "q4s_mm", q4s_mm_spv, sizeof(q4s_mm_spv), false, 32, 256, kNeedCmF16},
     {"q4s_mm_dn", "q4s_mm_dn", q4s_mm_dn_spv, sizeof(q4s_mm_dn_spv), false, 32, 256, kNeedCmF16},   // q4s_mm.comp -DQ4S_DN=1
