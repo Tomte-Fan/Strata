@@ -93,7 +93,7 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
         bool used_look = false, used_mtp = false;
         if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
             used_look = true;
-        } else if (m && max_win > 0 && m->gate_on && m->gain < 0.0 && (++m->gated & 7u) != 0) {
+        } else if (m && max_win > 0 && m->gate_on && m->gain < 0.0 && m->win_ratio() > m->gate_ratio && (++m->gated & 7u) != 0) {
             k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th cycle still drafts)
             ++st.mtp_gated;
         } else if (m && max_win > 0) {
