@@ -37,7 +37,7 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
 void Engine::moe_layer(int lid, int Tn) {
     static const bool simple = std::getenv("NCVK_SIMPLE_MOE") != nullptr;
     if (simple) { moe_layer_simple(lid, Tn); return; }
-    if (vexact && Tn >= 2 && Tn <= kHistSlots && uniform_flags && async_ok && ring_ents && ring_cnt && hist_d && ones_d) { moe_layer_rows(lid, Tn); return; }
+    if (vexact && Tn >= 2 && Tn <= kHistSlots && window_moe_rows_ok()) { moe_layer_rows(lid, Tn); return; }
     // xa = routed-expert input (shortcut reader on the pre-mixer state), xb = shared-expert input
     const std::string pf = "layers." + std::to_string(lid) + ".";
     int slot = 0;
