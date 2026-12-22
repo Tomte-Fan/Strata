@@ -9,6 +9,13 @@
 
 namespace ncvk {
 
+// (a test) NCVK_SPEC_LOG=FILE: one line a cycle: kind (L lookup, M DMTP-5, P plain after a draft, G gated, F forced plain, - plain), the
+// drafts k, the accepted n_acc, the cycle's ms (draft + verify), the DMTP-5 chain's probabilities
+static FILE* spec_log() {
+    static FILE* f = [] { const char* p = std::getenv("NCVK_SPEC_LOG"); return p ? std::fopen(p, "a") : nullptr; }();
+    return f;
+}
+
 static inline uint32_t look_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
     const uint32_t h = (static_cast<uint32_t>(a) * 2654435761u) ^ (static_cast<uint32_t>(b) * 2246822519u) ^ (static_cast<uint32_t>(c) * 3266489917u) ^
                        (static_cast<uint32_t>(d) * 668265263u);
@@ -55,6 +62,7 @@ void SpecRun::begin(const int32_t* prompt, int n, int32_t y0, bool mtp) {
     const Tensor& lmw = E.T("output.weight");
     hfin_raw1 = !lmw.fwht || gemv_fwht_shape(lmw.code, lmw.cols, false);
     y = y0;
+    if (FILE* f = spec_log()) std::fprintf(f, "R %d %d\n", n, m ? 1 : 0);
     lk.reset(prompt, n);
     lk.append(&y, 1);
     if (m) mtp_note_tokens(E, &y, 1);
@@ -69,6 +77,8 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     const int eff_d = m ? std::max(1, std::min(m->max_depth, max_win)) : 0;
     int k = max_win > 0 ? lk.propose(y, max_win, chain) : 0;
     bool used_look = false, used_mtp = false, forced_plain = false;
+    int m_depth_last = 0;
+    bool gated_now = false;
     const bool exploring = m && m->gate_closed();  // (a DMTP-5 cycle now is an exploring one)
     if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
         used_look = true;
@@ -79,12 +89,14 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
                (E.lg[Engine::kLoanDraftStep].cache ? (++m->gated % m->loan_explore) != 0 : (++m->gated & ((8u << m->explore) - 1u)) != 0)) {
         k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th, 16th or 32nd cycle still drafts: MtpState::explore)
         ++st.mtp_gated;
+        gated_now = true;
     } else if (m && max_win > 0) {
         // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain.
         // Policy 1 runs it only as deep as the time model could use it (every 32nd cycle the whole depth: the times stay measured).
         int dd = eff_d;
         if (m->policy == 1 && m->adapt && ((m->cycles + 1) & 31u) != 0) dd = std::min(eff_d, std::max(1, m->useful_depth()));
         mtp_draft(E, y, dd);
+        m_depth_last = dd;
         m->mpos += 1;  // step 0's cell (y_cur, h_prev) is committed
         k = 0;
         chain[k++] = m->res_h[0].tok;
@@ -133,6 +145,11 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
         st.t_verify += dt;
         st.win_ms[1] += 1e3 * dt;
         ++st.win_n[1];
+        if (FILE* f = spec_log()) {
+            std::fprintf(f, "%c 0 0 %.3f %.3f", used_mtp ? 'P' : forced_plain ? 'F' : gated_now ? 'G' : '-', 1e3 * (now_s() - td0), 1e3 * (tv0 - td0));
+            if (used_mtp) for (int d = 0; d < m_depth_last; ++d) std::fprintf(f, " %.3f", E.mtp->res_h[d].prob);
+            std::fprintf(f, "\n");
+        }
         return 1;
     }
     const int T = k + 1;
@@ -166,6 +183,11 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
             if (d < n_acc) { ++st.d_acc[d]; ++st.p_acc[pb]; }
             m->note_draft(m->res_h[d].prob, d < n_acc);
         }
+    }
+    if (FILE* f = spec_log()) {
+        std::fprintf(f, "%c %d %d %.3f %.3f", used_look ? 'L' : 'M', k, n_acc, 1e3 * (now_s() - td0), 1e3 * (tv0 - td0));
+        if (used_mtp) for (int d = 0; d < m_depth_last; ++d) std::fprintf(f, " %.3f", m->res_h[d].prob);
+        std::fprintf(f, "\n");
     }
     if (used_look) { ++st.look_cycles; st.look_drafted += static_cast<uint64_t>(k); st.look_accepted += static_cast<uint64_t>(n_acc); }
     E.rollback(n_acc);

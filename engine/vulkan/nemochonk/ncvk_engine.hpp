@@ -326,6 +326,15 @@ public:
     double lend_margin = 1.25;         // lent = rate * T * margin + 1 (NCVK_WIN_LEND_MARGIN)
     void lend_begin(int T);
     void lend_end();
+    // (a test) NCVK_CACHE_CHECK=1: the expert cache's books against the card: every cached slot holds its expert's bytes (read back and
+    // compared with the RAM copy), the directory points where the books say.  Throws on the first bad slot.  slots_only: only these slots.
+    // The server checks every slot at a request's start and end; promote_step the miss ring before an admission and the admitted slots a
+    // step later; lend_end the slots a window took.  2: also the admitted slots after every MoE layer of the next step (with
+    // NCVK_PROMO_PIPE=0, whose admissions are done before the step).  Slow: a test of the books, not of speed
+    int cache_check_on = -1;
+    std::vector<int> ck_taken, ck_admitted;
+    bool cache_check_wanted() { if (cache_check_on < 0) cache_check_on = std::getenv("NCVK_CACHE_CHECK") ? std::atoi(std::getenv("NCVK_CACHE_CHECK")) : 0; return cache_check_on > 0; }
+    void cache_check(const char* where, const std::vector<int>* slots_only = nullptr);
     // MEMORY ON LOAN TO THE EXPERT CACHE.  Some buffers are idle for long stretches; while they are, the decode expert cache carves slots
     // of its size classes over them, and takes them back (their experts go back to RAM, the buffer's contents are copied back from pinned
     // RAM where it has some) before the buffer is used again.  A group that is lent rarely is filled at once with the most used experts
