@@ -7,6 +7,10 @@
 //                         first n_rot values, the rest copied - the CUDA's two associations kept
 //   mode 3  gate_attn     attn * sigmoid(q_full's gate half) -> fp16, one invocation a PAIR of columns (this
 //                         backend has no 16-bit storage: two halves share a word, written by one lane)
+//   mode 4  rms_rope_rows mode 2's arithmetic with one 32-lane subgroup a row, 8 rows a workgroup: lane l holds the
+//                         row's values 32 w + l (w = 0..7, the warps of mode 2's block), so the eight xor trees and
+//                         the tree over their sums are block_sum's own, in its order: the same bits, without the
+//                         barriers and with an eighth of the workgroups
 //
 // block_sum is block_sum()'s shape for 256 threads: the xor tree, the eight warp leaders in shared memory, a
 // second tree in warp 0, then shared[0] broadcast - the same order, so the same bits.
@@ -20,6 +24,7 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -135,6 +140,46 @@ void main() {
         const float x0 = X.f[uint(p + uint64_t(pair))], x1 = X.f[uint(p + uint64_t(pair) + 32u)];
         X.f[uint(p + uint64_t(pair))] = x0 * c - x1 * s;
         X.f[uint(p + uint64_t(pair) + 32u)] = x0 * s + x1 * c;
+        return;
+    }
+
+    if (pc.mode == 4) {   // rms_rope_rows, a subgroup a row (see the header)
+        const uint lane = tid & 31u, wrp = tid >> 5u;
+        const int64_t row = int64_t(gl_WorkGroupID.x) * 8 + int64_t(wrp);
+        if (row >= pc.rows) return;   // whole subgroups leave: the shuffles below stay in full subgroups
+        const int64_t t = row / int64_t(pc.heads), h = row % int64_t(pc.heads);
+        F32 In = F32(pc.a), Out = F32(pc.b), W = F32(pc.c);
+        const int dim = pc.width;
+        const uint64_t ib = uint64_t(t) * uint64_t(pc.ld) + uint64_t(h) * uint64_t(pc.in_hs);
+        float x[8];
+        [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+            const int c = int(32u * w + lane);
+            x[w] = c < dim ? In.f[uint(ib + uint64_t(c))] : 0.0f;
+        }
+        float tsum = 0.0f;
+        [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+            const float ws = warp_sum_(x[w] * x[w]);
+            if (lane == w) tsum = ws;
+        }
+        const float sc = 1.0f / sqrt(warp_sum_(tsum) / float(dim) + pc.eps);
+        float v[8];
+        [[unroll]] for (uint w = 0u; w < 8u; ++w) {
+            const int c = int(32u * w + lane);
+            v[w] = c < dim ? sc * x[w] * W.f[uint(c)] : 0.0f;
+        }
+        const uint64_t o = uint64_t(t) * uint64_t(pc.out_ts) + uint64_t(h) * uint64_t(dim);
+        {
+            const int pair = int(lane);
+            float c, s;
+            angle_at(pc.pos0 + int(t), pair, c, s);
+            const float a = v[0], bb = v[1];
+            Out.f[uint(o + uint64_t(pair))] = a * c - bb * s;
+            Out.f[uint(o + uint64_t(pair) + 32u)] = a * s + bb * c;
+        }
+        [[unroll]] for (uint w = 2u; w < 8u; ++w) {
+            const int c = int(32u * w + lane);
+            if (c < dim) Out.f[uint(o + uint64_t(c))] = v[w];
+        }
         return;
     }
 
