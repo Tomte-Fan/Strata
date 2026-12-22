@@ -137,4 +137,8 @@
 #include "nc_moe_vdedup_spv.h"
 #include "nc_multi2t_spv.h"
 #include "nc_multi2t_ks_spv.h"
+#include "nc_multi2t_n2_spv.h"
+#include "nc_multi2t_ks_n2_spv.h"
+#include "nc_multi2t_n1_spv.h"
+#include "nc_multi2t_ks_n1_spv.h"
 #include "nc_mtp_spv.h"

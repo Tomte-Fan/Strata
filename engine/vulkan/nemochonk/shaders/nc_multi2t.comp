@@ -17,7 +17,10 @@ shared uint s_e8p[512];
 shared float s_d255[256];
 
 const int RW = 4;   // rows a subgroup
-const int NT = 4;   // tokens an item at most
+#ifndef NTOK
+#define NTOK 4
+#endif
+const int NT = NTOK;   // tokens an item at most (the item grouping G must not exceed it: nc_moe_vdedup.comp)
 #ifndef KSPLIT
 #define KSPLIT 0
 #endif
