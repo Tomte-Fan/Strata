@@ -24,6 +24,8 @@ struct Look {
 struct SpecStats {
     uint64_t cycles = 0, windows = 0, plain_steps = 0, drafted = 0, accepted = 0, emitted = 0;
     uint64_t mtp_cycles = 0, mtp_drafted = 0, mtp_accepted = 0, look_cycles = 0, look_drafted = 0, look_accepted = 0, mtp_steps = 0;
+    uint64_t mtp_gated = 0;                      // plain steps without a draft (the gate: drafting cost more than it saved lately)
+    uint64_t mtp_plain = 0;                      // DMTP-5 drafted, then a plain step (the policy found no draft worth a window)
     uint64_t d_tried[8] = {}, d_acc[8] = {};     // DMTP-5 draft d: checked (the ones before it accepted), accepted
     uint64_t p_tried[10] = {}, p_acc[10] = {};   // by the draft's probability (tenths), the same
     double t_draft = 0, t_verify = 0, t_post = 0;
