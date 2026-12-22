@@ -246,6 +246,12 @@
 #include "iq_mmq_h11_f23_spv.h"
 #include "iq_mmq_h11_f29_spv.h"
 #include "iq_mmq_h11_f42_spv.h"
+#include "iq_mmq_h11_p18_spv.h"
+#include "iq_mmq_h11_p20_spv.h"
+#include "iq_mmq_h11_p21_spv.h"
+#include "iq_mmq_h11_p22_spv.h"
+#include "iq_mmq_h11_p23_spv.h"
+#include "iq_mmq_h11_p42_spv.h"
 #include "gdn_chunk_spv.h"
 #include "gdn_chunk_prep_spv.h"
 #include "gdn_chunk_prep16_spv.h"
@@ -903,6 +909,13 @@ constexpr ShaderEntry kShaders[] = {
     {"iq_mmq_h11_f23", "iq_mmq_h11_f23", iq_mmq_h11_f23_spv, sizeof(iq_mmq_h11_f23_spv), false, 32, 256, kNeedCmF16},
     {"iq_mmq_h11_f29", "iq_mmq_h11_f29", iq_mmq_h11_f29_spv, sizeof(iq_mmq_h11_f29_spv), false, 32, 256, kNeedCmF16},
     {"iq_mmq_h11_f42", "iq_mmq_h11_f42", iq_mmq_h11_f42_spv, sizeof(iq_mmq_h11_f42_spv), false, 32, 256, kNeedCmF16},
+    // -DH11_PFMT=<type>: the same with the next K stage loaded ahead of the products (STRATA_VK_H11_PF)
+    {"iq_mmq_h11_p18", "iq_mmq_h11_p18", iq_mmq_h11_p18_spv, sizeof(iq_mmq_h11_p18_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p20", "iq_mmq_h11_p20", iq_mmq_h11_p20_spv, sizeof(iq_mmq_h11_p20_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p21", "iq_mmq_h11_p21", iq_mmq_h11_p21_spv, sizeof(iq_mmq_h11_p21_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p22", "iq_mmq_h11_p22", iq_mmq_h11_p22_spv, sizeof(iq_mmq_h11_p22_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p23", "iq_mmq_h11_p23", iq_mmq_h11_p23_spv, sizeof(iq_mmq_h11_p23_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p42", "iq_mmq_h11_p42", iq_mmq_h11_p42_spv, sizeof(iq_mmq_h11_p42_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk", "gdn_chunk", gdn_chunk_spv, sizeof(gdn_chunk_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk_prep", "gdn_chunk", gdn_chunk_prep_spv, sizeof(gdn_chunk_prep_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=1
     {"gdn_chunk_prep16", "gdn_chunk", gdn_chunk_prep16_spv, sizeof(gdn_chunk_prep16_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=2

@@ -68,6 +68,10 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float
 // H11_FMT (the per-format variants iq_mmq_h11_f<type>, shaders/CMakeLists.txt): the weight format as a constant, so one
 // decode is compiled and the codebook's shared array is that format's size (IQ3_S 4 KB, not IQ2_S's 16 KB: three
 // workgroups a WGP instead of two on RDNA3).  The same expressions, so the same bits as the generic shader.
+#ifdef H11_PFMT   // iq_mmq_h11_p<type>: the format's module with the next stage's loads ahead (H11_PF, below)
+#define H11_FMT H11_PFMT
+#define H11_PF 1
+#endif
 #ifdef H11_FMT
 #define FMT H11_FMT
 #if H11_FMT == 22
@@ -111,6 +115,117 @@ uvec2 q8h(uint w, float d) {
     return uvec2(packHalf2x16(vec2(float(b.x) * d, float(b.y) * d)), packHalf2x16(vec2(float(b.z) * d, float(b.w) * d)));
 }
 
+#ifdef H11_PF
+// H11_PF (variants iq_mmq_h11_p<type>): the next K stage's weight words and q8_1 block are loaded before this stage's
+// products and decoded after them, so their memory latency overlaps the matrix work (HIP's native_h11p_kernel order).
+// Only the formats below; the arithmetic is the generic loop's, expression for expression (the same bits).
+// w_load: sub-block sb's raw words; w_decode: the 16 half pairs from them.
+void w_load(IQ blob, uint woff, uint sb, out uint r[6]) {
+    const uint kbx = sb >> 3u, io = sb & 7u;
+    r[0] = 0u; r[1] = 0u; r[2] = 0u; r[3] = 0u; r[4] = 0u; r[5] = 0u;
+#if H11_FMT == 21
+    const uint wb = woff + kbx * 110u;
+    r[0] = iq_rd(blob, wb + 2u + 8u * io); r[1] = iq_rd(blob, wb + 6u + 8u * io);
+    r[2] = iq_u8(blob, wb + 66u + io); r[3] = iq_rd(blob, wb + 74u + 4u * io);
+    r[4] = iq_u8(blob, wb + 106u + io / 2u); r[5] = iq_rd(blob, wb);
+#elif H11_FMT == 18
+    const uint wb = woff + kbx * 98u;
+    r[0] = iq_rd(blob, wb + 2u + 8u * io); r[1] = iq_rd(blob, wb + 6u + 8u * io);
+    r[2] = iq_rd(blob, wb + 66u + 4u * io); r[5] = iq_rd(blob, wb);
+#elif H11_FMT == 22
+    const uint wb = woff + kbx * 82u;
+    r[0] = iq_rd(blob, wb + 2u + 4u * io); r[1] = iq_u8(blob, wb + 66u + io);
+    r[2] = iq_rd(blob, wb + 34u + 4u * io); r[3] = iq_u8(blob, wb + 74u + io); r[5] = iq_rd(blob, wb);
+#elif H11_FMT == 23
+    const uint wb = woff + kbx * 136u;
+    r[5] = iq_rd(blob, wb); r[4] = iq_u8(blob, wb + 4u + io / 2u);
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) r[q] = iq_rd(blob, wb + 8u + 16u * io + 4u * q);
+#elif H11_FMT == 20
+    const uint wb = woff + sb * 18u;
+    r[5] = iq_rd(blob, wb);
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) r[q] = iq_rd(blob, wb + 2u + 4u * q);
+#elif H11_FMT == 42
+    const uint wb = woff + (sb >> 1u) * 18u + 8u * (sb & 1u);
+    r[5] = iq_rd(blob, woff + (sb >> 1u) * 18u);
+    [[unroll]] for (uint q = 0u; q < 2u; ++q) r[q] = iq_rd(blob, wb + 2u + 4u * q);
+#endif
+}
+void w_decode(uint r[6], uint sb, out uint h[16]) {
+    const uint io = sb & 7u;
+#if H11_FMT == 21
+    const uint q0 = r[0], q1 = r[1], qh = r[2], sp = r[3], sbyte = r[4];
+    const float scale = unpack_f16(r[5] & 0xFFFFu) * float(1u + 2u * ((sbyte >> ((io & 1u) * 4u)) & 0xFu));
+    const f16vec2 s2 = f16vec2(float16_t(scale));
+    [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+        const uint qs = l < 4u ? (q0 >> (8u * l)) & 0xFFu : (q1 >> (8u * (l - 4u))) & 0xFFu;
+        const uvec2 gp = g16[qs | (((qh >> l) & 1u) << 8u)];
+        const uvec2 m = sgn[(sp >> (4u * l)) & 0xFu];
+        h[2u * l] = mulh2(gp.x ^ m.x, s2);
+        h[2u * l + 1u] = mulh2(gp.y ^ m.y, s2);
+    }
+#elif H11_FMT == 18
+    const uint q0 = r[0], q1 = r[1], aux = r[2];
+    const float scale = unpack_f16(r[5] & 0xFFFFu) * (float(2u * (aux >> 28u) + 1u) * 0.25);
+    const f16vec2 s2 = f16vec2(float16_t(scale));
+    [[unroll]] for (uint l = 0u; l < 8u; ++l) {
+        const uint qs = l < 4u ? (q0 >> (8u * l)) & 0xFFu : (q1 >> (8u * (l - 4u))) & 0xFFu;
+        const uint s7 = (aux >> (7u * (l >> 1u))) & 0x7Fu;
+        const uint s8 = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
+        const uvec2 gp = g16[qs];
+        const uvec2 m = sgn[(s8 >> (4u * (l & 1u))) & 0xFu];
+        h[2u * l] = mulh2(gp.x ^ m.x, s2);
+        h[2u * l + 1u] = mulh2(gp.y ^ m.y, s2);
+    }
+#elif H11_FMT == 22
+    const uint qs4 = r[0], qh = r[1], sg4 = r[2], s8 = r[3];
+    const float d = unpack_f16(r[5] & 0xFFFFu) * 0.125;
+    const f16vec2 sa = f16vec2(float16_t(d * float(2u * (s8 & 0xFu) + 1u)));
+    const f16vec2 sb2 = f16vec2(float16_t(d * float(2u * (s8 >> 4u) + 1u)));
+    [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+        const uint gi = ((qs4 >> (8u * l)) & 0xFFu) | (((qh >> (2u * l)) & 3u) << 8u);
+        const uint sgb = (sg4 >> (8u * l)) & 0xFFu;
+        const uvec2 g0 = g16[2u * gi], g1 = g16[2u * gi + 1u];
+        const uvec2 m0 = sgn[sgb & 0xFu], m1 = sgn[sgb >> 4u];
+        const f16vec2 s2 = l < 2u ? sa : sb2;
+        h[4u * l] = mulh2(g0.x ^ m0.x, s2);
+        h[4u * l + 1u] = mulh2(g0.y ^ m0.y, s2);
+        h[4u * l + 2u] = mulh2(g1.x ^ m1.x, s2);
+        h[4u * l + 3u] = mulh2(g1.y ^ m1.y, s2);
+    }
+#elif H11_FMT == 23
+    const uint sh = r[5] >> 16u, sl = r[4];
+    const uint ls = ((sl >> (4u * (io & 1u))) & 0xFu) | (((sh >> (2u * io)) & 3u) << 4u);
+    const float d = unpack_f16(r[5] & 0xFFFFu) * float(int(ls) - 32);
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+        const uint w4 = r[q];
+        [[unroll]] for (uint k = 0u; k < 4u; k += 2u) {
+            const uint b0 = (w4 >> (8u * k)) & 0xFFu, b1 = (w4 >> (8u * (k + 1u))) & 0xFFu;
+            h[2u * q + k / 2u] = packHalf2x16(vec2(float(IQ_KVALUES_IQ4NL[b0 & 15u]) * d, float(IQ_KVALUES_IQ4NL[b1 & 15u]) * d));
+            h[8u + 2u * q + k / 2u] = packHalf2x16(vec2(float(IQ_KVALUES_IQ4NL[b0 >> 4u]) * d, float(IQ_KVALUES_IQ4NL[b1 >> 4u]) * d));
+        }
+    }
+#elif H11_FMT == 20
+    const float d = unpack_f16(r[5] & 0xFFFFu);
+    [[unroll]] for (uint q = 0u; q < 4u; ++q) {
+        const uint w4 = r[q];
+        [[unroll]] for (uint k = 0u; k < 4u; k += 2u) {
+            const uint b0 = (w4 >> (8u * k)) & 0xFFu, b1 = (w4 >> (8u * (k + 1u))) & 0xFFu;
+            h[2u * q + k / 2u] = packHalf2x16(vec2(float(IQ_KVALUES_IQ4NL[b0 & 15u]) * d, float(IQ_KVALUES_IQ4NL[b1 & 15u]) * d));
+            h[8u + 2u * q + k / 2u] = packHalf2x16(vec2(float(IQ_KVALUES_IQ4NL[b0 >> 4u]) * d, float(IQ_KVALUES_IQ4NL[b1 >> 4u]) * d));
+        }
+    }
+#elif H11_FMT == 42
+    const float d = unpack_f16(r[5] & 0xFFFFu);
+    [[unroll]] for (uint q = 0u; q < 2u; ++q) {
+        const uint w4 = r[q];
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            const uint c = w4 >> (4u * k);
+            h[8u * q + k] = packHalf2x16(vec2(float(int(c & 3u) - 1) * d, float(int((c >> 2u) & 3u) - 1) * d));
+        }
+    }
+#endif
+}
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
@@ -177,6 +292,54 @@ void main() {
         [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) acc[mt][nt] = CMF(0.0);
     barrier();   // the codebook and masks
 
+#ifdef H11_PF
+    uint wr6[6];
+    uint xd = 0u;
+    uvec4 xw0 = uvec4(0u), xw1 = uvec4(0u);
+    w_load(blob, woff, wj, wr6);
+    if (x_live) {
+        const uint yb = xrow + wj * 36u;
+        xd = iq_w1(x, yb);
+        xw0 = iq_g4(x, yb + 4u);
+        xw1 = iq_g4(x, yb + 20u);
+    }
+    for (uint s = 0u; 2u * s < nsb; ++s) {
+        const uint sb = 2u * s + wj;
+        {
+            uint h[16];
+            w_decode(wr6, sb, h);
+            const uint o = WT0 + wr * LD + 4u * wj;
+            pool[o] = uvec4(h[0], h[1], h[2], h[3]);
+            pool[o + 1u] = uvec4(h[4], h[5], h[6], h[7]);
+            pool[o + 2u] = uvec4(h[8], h[9], h[10], h[11]);
+            pool[o + 3u] = uvec4(h[12], h[13], h[14], h[15]);
+        }
+        {
+            uvec4 a = uvec4(0u), b = uvec4(0u), c = uvec4(0u), d4 = uvec4(0u);
+            if (x_live) {
+                const float d = unpack_f16(xd & 0xFFFFu) / esc[wr];
+                a = uvec4(q8h(xw0.x, d), q8h(xw0.y, d));
+                b = uvec4(q8h(xw0.z, d), q8h(xw0.w, d));
+                c = uvec4(q8h(xw1.x, d), q8h(xw1.y, d));
+                d4 = uvec4(q8h(xw1.z, d), q8h(xw1.w, d));
+            }
+            const uint o = XT0 + wr * LD + 4u * wj;
+            pool[o] = a;
+            pool[o + 1u] = b;
+            pool[o + 2u] = c;
+            pool[o + 3u] = d4;
+        }
+        barrier();
+        if (2u * s + 2u < nsb) {   // the next stage's words, in flight during the products
+            w_load(blob, woff, sb + 2u, wr6);
+            if (x_live) {
+                const uint yb = xrow + (sb + 2u) * 36u;
+                xd = iq_w1(x, yb);
+                xw0 = iq_g4(x, yb + 4u);
+                xw1 = iq_g4(x, yb + 20u);
+            }
+        }
+#else
     for (uint s = 0u; 2u * s < nsb; ++s) {
         const uint sb = 2u * s + wj;
         {   // W: sub-block sb (32 values) of row r as 16 half pairs (the layouts of dot_iq3_s / dot_iq3_xxs / dot_iq2_s)
@@ -420,6 +583,7 @@ void main() {
             }
         }
         barrier();
+#endif
         if (nlive > 0) {
             [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {   // 16 values (2 uvec4) a step
                 CMA A[2];
