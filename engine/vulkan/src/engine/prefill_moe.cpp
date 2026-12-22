@@ -186,7 +186,11 @@ bool comb4_default() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_VK_COMB4");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
+#if defined(STRATA_HAVE_Q4S)
+        return std::string_view(strata::gpu::device_gfx(0)).substr(0, 5) == "gfx12";
+#else
         return false;
+#endif
     }();
     return on;
 }
