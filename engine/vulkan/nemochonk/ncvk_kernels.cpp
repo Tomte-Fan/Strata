@@ -105,11 +105,17 @@ bool gemv_rows(Stream q, int code, const uint8_t* W, int N, int K, const float* 
     static const bool dflt = !std::getenv("NCVK_OLD_GEMV") && !std::getenv("NCVK_G1R") && (!std::getenv("NCVK_G1U") || std::atoi(std::getenv("NCVK_G1U")) == 4);
     const int E = code == C_S8R ? 16 : 8;
     if (!dflt || M < 2 || M > 8 || (code != C_S8R && code != C_BF16) || K % (32 * E) != 0) return false;
-    static vk::Pipeline pp[2][9] = {};
-    vk::Pipeline& p = pp[code == C_S8R][M];
-    if (!p) p = pipe(("nc_g1m_" + std::to_string(code) + "_m" + std::to_string(M)).c_str());
+    // rows of W a subgroup: 4 from M = 4 rows, else 1 (NCVK_G1M_R=1|2|4|8 for every M).  Each row's sums are the same whatever R is; R only
+    // changes how often a step's activations are read.  bench-window look4 p0, ms a window T = 2 / 4 / 8, R = 1 -> 2 -> 4, 2026-12-22:
+    // RX 9070 XT 19.10 / 29.90 / 54.73 -> 19.20 / 29.42 / 49.89 -> 19.30 / 29.50 / 49.35; R = 4 -> 8 (another run): 20.52 / 29.75 / 49.47
+    // -> 20.82 / 31.39 / 51.28
+    static const int gr_env = [] { const char* e = std::getenv("NCVK_G1M_R"); const int v = e ? std::atoi(e) : 0; return v == 1 || v == 2 || v == 4 || v == 8 ? v : 0; }();
+    const int gr = gr_env ? gr_env : (M >= 4 ? 4 : 1);
+    static vk::Pipeline pp[4][2][9] = {};
+    vk::Pipeline& p = pp[gr == 1 ? 0 : (gr == 2 ? 1 : (gr == 4 ? 2 : 3))][code == C_S8R][M];
+    if (!p) p = pipe(("nc_g1m_" + std::to_string(code) + "_m" + std::to_string(M) + (gr > 1 ? "_r" + std::to_string(gr) : std::string())).c_str());
     struct { uint64_t W, X, Y; int32_t N, K; } pc{addr(W), addr(X), addr(Y), N, K};
-    launch(q, p, pc, cdiv(static_cast<size_t>(N), 4));
+    launch(q, p, pc, cdiv(static_cast<size_t>(N), 4 * gr));
     return true;
 }
 
