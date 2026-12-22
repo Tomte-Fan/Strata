@@ -288,6 +288,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (serve_mtp && (!mtp_req || e.mtp->gate_closed())) mtp_drafter_vram(e, false);
                 else if (serve_mtp) mtp_drafter_vram(e, true);
             }
+            if (e.cache_check_wanted()) e.cache_check(spec_req ? "greedy request start" : "sampled request start");
             if (best) {
                 ckpt_restore(e, *best, mtp_resume);
                 reused = static_cast<int>(best->toks.size());
@@ -430,6 +431,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             }
             const double tg_ms = (now_s() - tg0) * 1000.0;
             add_ckpt(mtp_req && mtp_live);  // end of generation (covers the prompt and every token fed back)
+            if (e.cache_check_wanted()) e.cache_check("request end");
             e.fold_counters();
             // <mtp_acc> <mtp_drafted>: the DMTP-5 drafter's drafts (as the CUDA engine's DONE); the lookup's are on stderr
             std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, static_cast<unsigned long long>(st.mtp_accepted),
