@@ -312,6 +312,7 @@ Every one of these is a measurement or rollback switch; the defaults are the mea
 | `STRATA_VK_MMQ_CM=0` | the prompt's expert products on the plain int8 kernel |
 | `STRATA_VK_MMQ_H11=0` | the prompt's gate/up and down products on the matrix cores in int8, not FLOAT16 |
 | `STRATA_VK_MMQ_H11_DOWN=0` | only the prompt's down products in int8; gate/up stay in FLOAT16 |
+| `STRATA_VK_H11_FMT=0` | RX 7000 and 9000: the prompt's fused expert products on the one FLOAT16 kernel for every format, not the format's own copy of it (the same results; the format's copy is about 4% faster on a 16K prompt's experts) |
 | `STRATA_VK_FUSED=0` | RX 7000 and 9000: the prompt's experts sorted by expert on the CPU, as on RX 6000, not on the card |
 | `STRATA_PREFILL_COPY_EVENT_EVERY=1`, `STRATA_PREFILL_COPY_WAIT_DEDUPE=0` | an event for every expert the prompt streams (the default is one for every 16th, and one wait per release) |
 | `STRATA_PREFILL_CPU_SHARE=auto` | RX 7000 and 9000: the CPU takes some of a short prompt's experts, as on RX 6000 (off there by default) |
