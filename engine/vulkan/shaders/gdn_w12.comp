@@ -1,0 +1,248 @@
+// gdn_w12.comp - the prompt's GDN scan in chunks of 16 tokens with its elementwise steps in registers: HIP's
+// gdn_w12_scan_kernel<LB, H16> (src/prefill/gdn_wmma12.inc), the scan of its gfx12 fused path (gdn_fused_impl).
+//
+// The same algebra as gdn_chunk.comp (the WY form of the gated delta rule, FLOAT16 operands, FLOAT32 accumulators and
+// state, the output norm and the z gate fused), with HIP's data flow: h is the FLOAT16 conv output (gdn_conv16.comp),
+// every elementwise step reads and writes the accumulators' elements where they are, an accumulator becomes the next
+// product's B operand without a trip through shared memory, and a chunk costs two workgroup barriers.  gdn_chunk.comp
+// sends every elementwise step through shared memory (KHR cooperative matrices name no element's position); this
+// kernel takes the positions from the device's measured element order (prefill_gdn.cpp checks cm_probe's maps):
+//   BL 8 (RDNA4): accumulator lane l holds column l & 15, rows 8 (l >> 4) + i; the B operand the same 8 elements.
+//   BL 16 (RDNA3): accumulator lane l holds column l & 15, rows 2 i + (l >> 4); the B operand rows 0 .. 15 (both
+//                  halves of the subgroup alike), so the other half's rows come by one shuffle.
+// One workgroup a value head, 8 subgroups of 32, subgroup w owns the state's value columns 16 w .. 16 w + 15.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef STRATA_DOT4_HW   // the build's _dot4 twin (no dp4a here)
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+#ifndef BL
+#define BL 8
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {   // gdn_chunk.comp's push block; zld in its first pad word
+    int T;
+    int HV;
+    int HK;
+    int C;        // h's row: the conv channels
+    int ld16;     // y16's row stride in elements (a multiple of 8)
+    float eps;
+    int zld;      // z's row stride in floats (a multiple of 4)
+    int pad1;
+    uint64_t state, h, gate, beta, z, gamma, tp, y16;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+
+#define S 128u
+#define CK 16u
+#define NW 8u
+#define KPV 17u   // sk / sq row pitch in uvec4: 128 halves + 8 (bank spread)
+
+#define CMA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CMB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CMF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+shared uvec4 sk[CK * KPV], sq[CK * KPV];   // the chunk's k and q rows as FLOAT16 [token][128 + 8]
+shared float16_t skt[S * CK];              // K^T [dimension][token]: the state update's A operand
+shared uvec4 stp[64];                      // T (32 uvec4) then P, FLOAT16 16 x 16 row-major
+shared float sv[CK * S];                   // the chunk's v rows
+shared float so[CK * S];                   // the previous chunk's normalized output (before the z gate)
+shared float sn[CK * NW];                  // the output's sums of squares [token][subgroup]
+shared float sg[CK], sb[CK], sgam[S];
+
+float sigm(float x) { return 1.0 / (1.0 + exp(-x)); }
+
+// element i's row (the token in the chunk)
+uint erow(uint i, uint hi) {
+#if BL == 8
+    return 8u * hi + i;
+#else
+    return 2u * i + hi;
+#endif
+}
+
+// an accumulator as a FLOAT16 B operand (rows: the accumulator's rows, columns: its columns)
+CMB acc_to_b(CMF x, uint hi) {
+    CMB b;
+#if BL == 8
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) b[i] = float16_t(x[i]);
+#else
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const float own = x[i];
+        const float oth = subgroupShuffleXor(own, 16u);   // the same column's row 2 i + 1 - hi
+        b[2u * i] = float16_t(hi == 0u ? own : oth);
+        b[2u * i + 1u] = float16_t(hi == 0u ? oth : own);
+    }
+#endif
+    return b;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex, vh = gl_WorkGroupID.x;
+    const uint T = uint(pc.T), HV = uint(pc.HV), HK = uint(pc.HK), C = uint(pc.C);
+    const uint qh = vh % HK, w = gl_SubgroupID, l = gl_SubgroupInvocationID, c = l & 15u, hi = l >> 4u;
+    const uint col = 16u * w + c;
+    const uint rs = HV * S;
+    F32 St = F32(pc.state), G = F32(pc.gate), Bt = F32(pc.beta);
+    UV4 H = UV4(pc.h);
+    U32 TP = U32(pc.tp);
+    UV4 Y = UV4(pc.y16);
+    V4 Z = V4(pc.z);
+
+    CMF s[8];   // the state: key rows 16 j .., this subgroup's 16 value columns
+    [[unroll]] for (uint j = 0u; j < 8u; ++j)
+        coopMatLoad(s[j], St.f, 16u * j * rs + vh * S + 16u * w, rs, gl_CooperativeMatrixLayoutRowMajor);
+    if (tid < S) sgam[tid] = F32(pc.gamma).f[tid];
+    const float out_scale = inversesqrt(float(S));
+
+    // the next chunk in registers: thread token st, dimensions sr .. sr + 7 of k, q, v (one 16-byte load each); one
+    // uint of T / P; threads < 16 the gate and beta
+    const uint st = tid >> 4u, sr = (tid & 15u) * 8u;
+    uvec4 nk, nq, nv;
+    uint ntp;
+    float ng = 0.0, nb = 0.0;
+#define LOAD_CHUNK(T0) {                                                                       \
+        const uint rb = min((T0) + st, T - 1u) * C;                                            \
+        nk = H.v[(rb + HK * S + qh * S + sr) >> 3u];                                           \
+        nq = H.v[(rb + qh * S + sr) >> 3u];                                                    \
+        nv = H.v[(rb + 2u * HK * S + vh * S + sr) >> 3u];                                      \
+        ntp = TP.u[((T0) / CK * HV + vh) * 256u + tid];                                        \
+        if (tid < CK) {                                                                        \
+            const uint tl = min((T0) + tid, T - 1u);                                           \
+            ng = G.f[tl * HV + vh];                                                            \
+            nb = Bt.f[tl * HV + vh];                                                           \
+        }                                                                                      \
+    }
+    LOAD_CHUNK(0u)
+    vec4 z0 = vec4(0.0), z1 = vec4(0.0);   // the z rows of the chunk whose output is stored at the next step
+
+    for (uint t0 = 0u; t0 < T; t0 += CK) {
+        {   // stage this chunk
+            sk[st * KPV + sr / 8u] = nk;
+            sq[st * KPV + sr / 8u] = nq;
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const f16vec2 kh = unpackFloat2x16(nk[i]);
+                skt[(sr + 2u * i) * CK + st] = kh.x;
+                skt[(sr + 2u * i + 1u) * CK + st] = kh.y;
+                const vec2 vv = vec2(unpackFloat2x16(nv[i]));
+                sv[st * S + sr + 2u * i] = vv.x;
+                sv[st * S + sr + 2u * i + 1u] = vv.y;
+            }
+            stp[tid >> 2u][tid & 3u] = ntp;
+            if (tid < CK) {   // past the end: gate 0, beta 0
+                const bool ok = t0 + tid < T;
+                float g = ok ? ng : 0.0;
+                [[unroll]] for (uint o = 1u; o < CK; o <<= 1u) {
+                    const float u = subgroupShuffleUp(g, o);
+                    if (tid >= o) g += u;
+                }
+                sg[tid] = g;
+                sb[tid] = ok ? nb : 0.0;
+            }
+        }
+        if (t0 + CK < T) LOAD_CHUNK(t0 + CK)
+        barrier();   // (1) this chunk staged; the previous chunk's normalized output in so
+        if (t0 > 0u && t0 - CK + st < T) {   // the previous chunk's rows, z-gated, as FLOAT16
+            const uint b = st * S + sr;
+            const vec4 a0 = vec4(so[b], so[b + 1u], so[b + 2u], so[b + 3u]);
+            const vec4 a1 = vec4(so[b + 4u], so[b + 5u], so[b + 6u], so[b + 7u]);
+            const vec4 r0 = a0 * vec4(sigm(z0.x), sigm(z0.y), sigm(z0.z), sigm(z0.w));
+            const vec4 r1 = a1 * vec4(sigm(z1.x), sigm(z1.y), sigm(z1.z), sigm(z1.w));
+            Y.v[((t0 - CK + st) * uint(pc.ld16) + vh * S + sr) >> 3u] =
+                uvec4(packFloat2x16(f16vec2(r0.xy)), packFloat2x16(f16vec2(r0.zw)), packFloat2x16(f16vec2(r1.xy)),
+                      packFloat2x16(f16vec2(r1.zw)));
+        }
+        {
+            const uint zb = (min(t0 + st, T - 1u) * uint(pc.zld) + vh * S + sr) >> 2u;
+            z0 = Z.v[zb];
+            z1 = Z.v[zb + 1u];
+        }
+        CMF x = CMF(0.0), qs = CMF(0.0);   // K S0 and Q S0, this subgroup's columns
+        [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+            const CMB b = acc_to_b(s[j], hi);
+            CMA ka, qa;
+            coopMatLoad(ka, sk, 2u * j, KPV, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(qa, sq, 2u * j, KPV, gl_CooperativeMatrixLayoutRowMajor);
+            x = coopMatMulAdd(ka, b, x);
+            qs = coopMatMulAdd(qa, b, qs);
+        }
+        CMF y = CMF(0.0), o = CMF(0.0);
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {   // y = beta (v - exp(g) x); O_init = exp(g) qs
+            const uint t = erow(i, hi);
+            const float eg = exp(sg[t]);
+            y[i] = sb[t] * (sv[t * S + col] - eg * x[i]);
+            o[i] = eg * qs[i];
+        }
+        CMF d;
+        {   // D = T y
+            CMA ta;
+            coopMatLoad(ta, stp, 0u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            d = coopMatMulAdd(ta, acc_to_b(y, hi), CMF(0.0));
+        }
+        {   // O = P D + O_init
+            CMA pa;
+            coopMatLoad(pa, stp, 32u, 2u, gl_CooperativeMatrixLayoutRowMajor);
+            o = coopMatMulAdd(pa, acc_to_b(d, hi), o);
+        }
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {   // the output's sum of squares per token over the subgroup's columns
+            o[i] = o[i] * out_scale;
+            float p = o[i] * o[i];
+            p += subgroupShuffleXor(p, 1u);
+            p += subgroupShuffleXor(p, 2u);
+            p += subgroupShuffleXor(p, 4u);
+            p += subgroupShuffleXor(p, 8u);
+            if (c == 0u) sn[erow(i, hi) * NW + w] = p;
+        }
+        {   // S = exp(g_last) S + K^T (exp(g_last - g) D)
+            const float gl = sg[CK - 1u];
+            CMF dd = CMF(0.0);
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) dd[i] = exp(gl - sg[erow(i, hi)]) * d[i];
+            const CMB db = acc_to_b(dd, hi);
+            const float eg = exp(gl);
+            [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+                CMA kt;
+                coopMatLoad(kt, skt, 16u * j * CK, CK, gl_CooperativeMatrixLayoutRowMajor);   // K^T rows 16 j ..
+                s[j] = coopMatMulAdd(kt, db, s[j] * eg);
+            }
+        }
+        barrier();   // (2) the sums; every subgroup is done with this chunk's sk / sq / skt / sv / stp / sg
+        const float g_col = sgam[col];
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            const uint t = erow(i, hi);
+            float ss = 0.0;
+            [[unroll]] for (uint k = 0u; k < NW; ++k) ss += sn[t * NW + k];
+            so[t * S + col] = o[i] * inversesqrt(ss * (1.0 / float(S)) + pc.eps) * g_col;
+        }
+    }
+    barrier();
+    {   // the last chunk's rows
+        const uint c0 = (T - 1u) / CK * CK;
+        if (c0 + st < T) {
+            const uint b = st * S + sr;
+            const vec4 a0 = vec4(so[b], so[b + 1u], so[b + 2u], so[b + 3u]);
+            const vec4 a1 = vec4(so[b + 4u], so[b + 5u], so[b + 6u], so[b + 7u]);
+            const vec4 r0 = a0 * vec4(sigm(z0.x), sigm(z0.y), sigm(z0.z), sigm(z0.w));
+            const vec4 r1 = a1 * vec4(sigm(z1.x), sigm(z1.y), sigm(z1.z), sigm(z1.w));
+            Y.v[((c0 + st) * uint(pc.ld16) + vh * S + sr) >> 3u] =
+                uvec4(packFloat2x16(f16vec2(r0.xy)), packFloat2x16(f16vec2(r0.zw)), packFloat2x16(f16vec2(r1.xy)),
+                      packFloat2x16(f16vec2(r1.zw)));
+        }
+    }
+    [[unroll]] for (uint j = 0u; j < 8u; ++j)
+        coopMatStore(s[j], St.f, 16u * j * rs + vh * S + 16u * w, rs, gl_CooperativeMatrixLayoutRowMajor);
+}

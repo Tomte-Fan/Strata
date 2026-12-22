@@ -251,6 +251,10 @@
 #include "iq_mmq_h11_spv.h"
 #include "gdn_chunk_spv.h"
 #include "gdn_chunk_prep_spv.h"
+#include "gdn_chunk_prep16_spv.h"
+#include "gdn_w12_spv.h"
+#include "gdn_w12_16_spv.h"
+#include "gdn_conv16_spv.h"
 #include "qsa_prompt_attn_r_spv.h"
 #include "qsa_prompt_attn_r16_spv.h"
 #include "qsa_prompt_attn_rf_spv.h"
@@ -907,6 +911,10 @@ constexpr ShaderEntry kShaders[] = {
     {"iq_mmq_h11", "iq_mmq_h11", iq_mmq_h11_spv, sizeof(iq_mmq_h11_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk", "gdn_chunk", gdn_chunk_spv, sizeof(gdn_chunk_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk_prep", "gdn_chunk", gdn_chunk_prep_spv, sizeof(gdn_chunk_prep_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=1
+    {"gdn_chunk_prep16", "gdn_chunk", gdn_chunk_prep16_spv, sizeof(gdn_chunk_prep16_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=2
+    {"gdn_w12", "gdn_w12", gdn_w12_spv, sizeof(gdn_w12_spv), false, 32, 256, kNeedCmF16},
+    {"gdn_w12_16", "gdn_w12", gdn_w12_16_spv, sizeof(gdn_w12_16_spv), false, 32, 256, kNeedCmF16},   // -DBL=16
+    {"gdn_conv16", "gdn_conv16", gdn_conv16_spv, sizeof(gdn_conv16_spv), false, 32, 128},
     {"qsa_prompt_attn_r", "qsa_prompt_attn_r", qsa_prompt_attn_r_spv, sizeof(qsa_prompt_attn_r_spv), false, 32, 128, kNeedCmF16},
     {"qsa_prompt_attn_r16", "qsa_prompt_attn_r", qsa_prompt_attn_r16_spv, sizeof(qsa_prompt_attn_r16_spv), false, 32, 128, kNeedCmF16},   // -DBL=16
     {"qsa_prompt_attn_rf", "qsa_prompt_attn_rf", qsa_prompt_attn_rf_spv, sizeof(qsa_prompt_attn_rf_spv), false, 32, 128, kNeedCmF16},
