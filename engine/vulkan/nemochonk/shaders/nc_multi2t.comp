@@ -1,0 +1,169 @@
+// nc_multi2t.comp - nc_multi2.comp for the experts of a VERIFY WINDOW: an item is one expert slab and up to 4 of the window's tokens that
+// routed to it (nc_moe_vdedup.comp groups them), so the slab is read once for all of them.  Item y: for each of its cnt tokens s,
+// y_s[n] = W[n] . x_s.  Every token's row is computed as nc_multi2.comp computes the one row of a decode step: the same lanes, the same
+// steps, the same order of the products and sums, only the weight loads are shared.  So a window's expert rows are the decode step's bits.
+// The item count is on the device (*cntp): workgroups past it leave at once.  pad >> 1: the item class, as in nc_multi2.comp.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+struct VItem { uint64_t W; uint64_t x[4]; uint64_t y[4]; int code; int pad; int cnt; int pad2; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer VItems { VItem it[]; };
+layout(push_constant) uniform P {
+    uint64_t items, e8p, d255, cntp;
+    int nitems, N, K, pad;
+} p;
+
+shared uint s_e8p[512];
+shared float s_d255[256];
+
+const int RW = 4;   // rows a subgroup
+const int NT = 4;   // tokens an item at most
+#ifndef KSPLIT
+#define KSPLIT 0
+#endif
+#if KSPLIT
+shared float s_red[8][RW * NT];
+#endif
+
+void main() {
+    if (gl_WorkGroupID.y >= U32(p.cntp).v[0]) return;
+    const uint sel = (uint(p.pad) >> 1u) & 3u;
+    if (sel != 0u) {
+        const int cls = VItems(p.items).it[gl_WorkGroupID.y].pad;
+        if ((sel == 1u && cls != 0) || (sel == 2u && cls == 0)) return;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < 512u; i += 256u) s_e8p[i] = U32(p.e8p).v[i];
+    s_d255[tid] = F32(p.d255).v[tid];
+    barrier();
+    const uint64_t mW = VItems(p.items).it[gl_WorkGroupID.y].W;
+    const int mcode = VItems(p.items).it[gl_WorkGroupID.y].code;
+    const int cnt = VItems(p.items).it[gl_WorkGroupID.y].cnt;
+    uint64_t mx[NT];
+    [[unroll]] for (int t = 0; t < NT; ++t) mx[t] = t < cnt ? VItems(p.items).it[gl_WorkGroupID.y].x[t] : 0ul;
+    const uint l = gl_SubgroupInvocationID;
+    const uint N = uint(p.N), K = uint(p.K);
+#if KSPLIT
+    const uint n0 = gl_WorkGroupID.x * uint(RW);
+    const uint i_first = gl_SubgroupID, i_step = gl_NumSubgroups;
+#else
+    const uint n0 = gl_WorkGroupID.x * 32u + gl_SubgroupID * uint(RW);
+    const uint i_first = 0u, i_step = 1u;
+#endif
+    const uint nsb = K >> 8u;
+    float acc[NT][RW];
+    [[unroll]] for (int t = 0; t < NT; ++t) [[unroll]] for (int r = 0; r < RW; ++r) acc[t][r] = 0.0;
+    if (mcode == C_E8P) {
+        for (uint i = i_first; i < nsb; i += i_step) {
+            uint w[RW], dh[RW], sc[RW];
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint64_t bp = mW + uint64_t(((n0 + uint(r)) * nsb + i) * 70u);
+                w[r] = u16_at(bp + uint64_t(6u + 2u * l));
+                dh[r] = u16_at(bp);
+                sc[r] = u8_at(bp + uint64_t(2u + (l >> 3u)));
+            }
+            [[unroll]] for (int t = 0; t < NT; ++t) {
+                if (t >= cnt) break;
+                const uint64_t xa = mx[t] + uint64_t((i * 256u + 8u * l) * 4u);
+                const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
+                const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+                [[unroll]] for (int r = 0; r < RW; ++r) {
+                    const uint idx8 = w[r] & 255u, sgn8 = w[r] >> 8u;
+                    const uint mlo = s_e8p[idx8 * 2u], mhi = s_e8p[idx8 * 2u + 1u];
+                    float s = 0.0;
+                    [[unroll]] for (int k = 0; k < 8; ++k) {
+                        const uint mag = ((k < 4 ? mlo : mhi) >> (8 * (k & 3))) & 255u;
+                        s += float(mag) * xsign(xv[k], (sgn8 >> k) & 1u);
+                    }
+                    acc[t][r] += s * (unpackHalf2x16(dh[r]).x * s_d255[sc[r]]);
+                }
+            }
+        }
+    } else if (mcode == C_S3K) {
+        for (uint i = i_first; i < nsb; i += i_step) {
+            uint lo[RW], hi[RW], dh[RW], sc[RW];
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint64_t bp = mW + uint64_t(((n0 + uint(r)) * nsb + i) * 102u);
+                lo[r] = u16_at(bp + uint64_t(6u + 2u * l));
+                hi[r] = u8_at(bp + uint64_t(70u + l));
+                dh[r] = u16_at(bp);
+                sc[r] = u8_at(bp + uint64_t(2u + (l >> 3u)));
+            }
+            [[unroll]] for (int t = 0; t < NT; ++t) {
+                if (t >= cnt) break;
+                const uint64_t xa = mx[t] + uint64_t((i * 256u + 8u * l) * 4u);
+                const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
+                const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+                const float sx = ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                [[unroll]] for (int r = 0; r < RW; ++r) {
+                    float s = 0.0;
+                    [[unroll]] for (int k = 0; k < 8; ++k) s += float(((lo[r] >> (2 * k)) & 3u) | (((hi[r] >> k) & 1u) << 2)) * xv[k];
+                    acc[t][r] += (s - 3.5 * sx) * (unpackHalf2x16(dh[r]).x * s_d255[sc[r]]);
+                }
+            }
+        }
+    } else if (mcode == C_MXFP4) {
+        const uint64_t sbase = mW + uint64_t(N) * uint64_t(K >> 1u);
+        for (uint i = i_first; i < nsb; i += i_step) {
+            uint q[RW], e[RW];
+            [[unroll]] for (int r = 0; r < RW; ++r) {
+                const uint n = n0 + uint(r);
+                q[r] = U32(mW + uint64_t(n * (K >> 1u) + i * 128u + 4u * l)).v[0];
+                e[r] = u8_at(sbase + uint64_t(n * (K >> 5u) + i * 8u + (l >> 2u)));
+            }
+            [[unroll]] for (int t = 0; t < NT; ++t) {
+                if (t >= cnt) break;
+                const uint64_t xa = mx[t] + uint64_t((i * 256u + 8u * l) * 4u);
+                const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
+                const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+                [[unroll]] for (int r = 0; r < RW; ++r) {
+                    float s = 0.0;
+                    [[unroll]] for (int k = 0; k < 8; ++k) s += mx_half((q[r] >> (4 * k)) & 15u) * xv[k];
+                    acc[t][r] += s * (ue8m0(e[r]) * 16384.0);
+                }
+            }
+        }
+    } else {
+        for (uint i = i_first; i < nsb; i += i_step) {
+            [[unroll]] for (int t = 0; t < NT; ++t) {
+                if (t >= cnt) break;
+                const uint64_t x = mx[t];
+                [[unroll]] for (int r = 0; r < RW; ++r) {
+                    const uint n = n0 + uint(r);
+                    float s = 0.0;
+                    if (mcode == C_BF16) {
+                        for (int k = 0; k < 8; ++k) s += bf16f(u16_at(mW + uint64_t((n * K + i * 256u + 8u * l + uint(k)) * 2u))) * F32(x).v[i * 256u + 8u * l + uint(k)];
+                    } else if (mcode == C_F32) {
+                        for (int k = 0; k < 8; ++k) s += F32(mW).v[n * K + i * 256u + 8u * l + uint(k)] * F32(x).v[i * 256u + 8u * l + uint(k)];
+                    } else {
+                        const uint64_t bp = mW + uint64_t((n * nsb + i) * uint(sb_bytes(mcode)));
+                        const float eff = half_at(bp) * s_d255[u8_at(bp + uint64_t(2u + (l >> 3u)))];
+                        for (int k = 0; k < 8; ++k) s += sb_weight(mcode, bp + 6u, int(8u * l) + k, eff, p.e8p) * F32(x).v[i * 256u + 8u * l + uint(k)];
+                    }
+                    acc[t][r] += s;
+                }
+            }
+        }
+    }
+#if KSPLIT
+    [[unroll]] for (int t = 0; t < NT; ++t) [[unroll]] for (int r = 0; r < RW; ++r) {
+        const float s = subgroupAdd(acc[t][r]);
+        if (l == 0u) s_red[gl_SubgroupID][t * RW + r] = s;
+    }
+    barrier();
+    if (gl_SubgroupID == 0u && l < uint(RW * cnt)) {
+        float sum = 0.0;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) sum += s_red[g][l];
+        F32(VItems(p.items).it[gl_WorkGroupID.y].y[l / uint(RW)]).v[n0 + (l % uint(RW))] = sum;
+    }
+#else
+    [[unroll]] for (int t = 0; t < NT; ++t) {
+        if (t >= cnt) break;
+        const uint64_t yt = VItems(p.items).it[gl_WorkGroupID.y].y[t];
+        [[unroll]] for (int r = 0; r < RW; ++r) {
+            const float s = subgroupAdd(acc[t][r]);
+            if (l == 0u) F32(yt).v[n0 + uint(r)] = s;
+        }
+    }
+#endif
+}

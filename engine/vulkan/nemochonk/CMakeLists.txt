@@ -65,6 +65,10 @@ _nc_shader(nc_gdp_h nc_gdp "-DGHIST=1")
 _nc_shader(nc_g1rot nc_g1rot "")
 _nc_shader(nc_g1rot_r nc_g1rot "-DGRELU=1")
 _nc_shader(nc_norm_r nc_norm "-DNROWS=1")
+# a verify window's experts grouped by expert: one slab read for up to 4 tokens
+_nc_shader(nc_moe_vdedup nc_moe_vdedup "")
+_nc_shader(nc_multi2t nc_multi2t "")
+_nc_shader(nc_multi2t_ks nc_multi2t "-DKSPLIT=1")
 add_custom_target(ncvk_shader_headers DEPENDS ${_nc_hdrs})
 
 find_package(Threads REQUIRED)
