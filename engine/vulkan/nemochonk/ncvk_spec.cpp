@@ -97,12 +97,15 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
             k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th cycle still drafts)
             ++st.mtp_gated;
         } else if (m && max_win > 0) {
-            // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain
-            mtp_draft(E, y, eff_d);
+            // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain.
+            // Policy 1 runs it only as deep as the time model could use it (every 32nd cycle the whole depth: the times stay measured).
+            int dd = eff_d;
+            if (m->policy == 1 && m->adapt && ((m->cycles + 1) & 31u) != 0) dd = std::min(eff_d, std::max(1, m->useful_depth()));
+            mtp_draft(E, y, dd);
             m->mpos += 1;  // step 0's cell (y_cur, h_prev) is committed
             k = 0;
             chain[k++] = m->res_h[0].tok;
-            for (int d = 1; d < eff_d; ++d) {
+            for (int d = 1; d < dd; ++d) {
                 if (m->res_h[d - 1].tok == EOS || m->res_h[d - 1].prob < m->dcut) break;
                 chain[k++] = m->res_h[d].tok;
             }
@@ -112,7 +115,7 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
                 k = m->choose_k(pr, k);
             }
             used_mtp = true;
-            st.mtp_steps += static_cast<uint64_t>(eff_d);
+            st.mtp_steps += static_cast<uint64_t>(dd);
         } else {
             k = 0;
         }

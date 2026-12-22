@@ -141,6 +141,10 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
                 100.0 * tot.mtp_accepted / std::max<uint64_t>(1, tot.mtp_drafted), static_cast<unsigned long long>(tot.mtp_steps),
                 tot.mtp_steps && E.mtp ? 1e3 * E.mtp->t_step / static_cast<double>(E.mtp->steps) : 0.0, static_cast<unsigned long long>(tot.look_cycles),
                 static_cast<unsigned long long>(tot.look_drafted), static_cast<unsigned long long>(tot.look_accepted), 100.0 * tot.look_accepted / std::max<uint64_t>(1, tot.look_drafted));
+    if (E.mtp && E.mtp->times)
+        std::printf("SPEC DMTP-5 draft time %.1f ms in %llu drafts: catch-up %.1f ms (%llu cells), context rows %.1f ms, the steps %.1f ms (%llu)\n", 1e3 * E.mtp->t_step,
+                    static_cast<unsigned long long>(tot.mtp_cycles + tot.mtp_plain), 1e3 * E.mtp->t_flush, static_cast<unsigned long long>(E.mtp->n_flush),
+                    1e3 * E.mtp->t_ctx, 1e3 * (E.mtp->t_step - E.mtp->t_flush - E.mtp->t_ctx), static_cast<unsigned long long>(E.mtp->steps));
     std::printf("SPEC DMTP-5 accepted by depth (checked):");
     for (int d = 0; d < 8; ++d) if (tot.d_tried[d]) std::printf(" d%d %.1f%% (%llu)", d, 100.0 * tot.d_acc[d] / tot.d_tried[d], static_cast<unsigned long long>(tot.d_tried[d]));
     std::printf("\nSPEC DMTP-5 accepted by draft probability:");
@@ -151,6 +155,12 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
     std::printf("SPEC WINDOW ms by rows (spec runs, verify + argmax readback):");
     for (int t = 1; t <= Engine::kHistSlots; ++t) if (tot.win_n[t]) std::printf(" T%d %.2f (%llu)", t, tot.win_ms[t] / tot.win_n[t], static_cast<unsigned long long>(tot.win_n[t]));
     std::printf("\n");
+    if (E.win_stat && E.ws[0] > 0) {
+        const double w = E.ws[0];
+        std::printf("SPEC WINDOW stats (%d windows): rows %.2f, items %.1f (%.2f pairs an item), misses %.1f: step ring %.1f, layer ring %.1f, read from RAM %.1f\n",
+                    static_cast<int>(w), E.ws[1] / w / (10.0 * E.moe_lids.size()), E.ws[2] / w, E.ws[1] / std::max(1.0, E.ws[2]), E.ws[3] / w,
+                    (E.ws[3] - E.ws[4] - E.ws[5]) / w, E.ws[4] / w, E.ws[5] / w);
+    }
     return ident == nprompt ? 0 : 3;
 }
 
