@@ -127,6 +127,8 @@ set(STRATA_SHADER_SOURCES
   pf_gemm_big.comp
   # the hyper-connection's batched kernels (broadcast, norm, silu, mix, write)
   pf_gr.comp
+  # the prompt's MoE combine on 16-byte rows
+  pf_comb4.comp
   # native GGUF blocks -> BF16 for the prompt's quantized-weight GEMMs
   pf_dequant.comp
   # the PLE's batched kernels (broadcast, conv+residual, history)

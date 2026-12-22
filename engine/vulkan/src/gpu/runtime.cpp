@@ -244,6 +244,7 @@
 #include "pf_hcd_cm_spv.h"
 #include "pf_gemm_red_hcd_spv.h"
 #include "pf_gr_w4_spv.h"
+#include "pf_comb4_spv.h"
 #include "pf_gemm_red_spv.h"
 
 #include <algorithm>
@@ -779,6 +780,7 @@ constexpr ShaderEntry kShaders[] = {
     // tree), so it PINS 32; the rest are elementwise maps.
     {"pf_gr", "pf_gr", pf_gr_spv, sizeof(pf_gr_spv), false, 32, 256},
     {"pf_gr_w4", "pf_gr", pf_gr_w4_spv, sizeof(pf_gr_w4_spv), false, 32, 256},   // -DGRW4=1: gr_write_norm_rs's 16-byte form
+    {"pf_comb4", "pf_comb4", pf_comb4_spv, sizeof(pf_comb4_spv), false, 0, 256},   // moe_combine on 16-byte rows (no subgroup operation)
     // The prompt's weight dequantizer: one thread a 32-element group, a byte-wise decode, no subgroup operation.
     {"pf_dequant", "pf_dequant", pf_dequant_spv, sizeof(pf_dequant_spv), false, 0, 256},
     // The PLE's batched kernels: elementwise maps and a per-channel history walk, no subgroup operation.

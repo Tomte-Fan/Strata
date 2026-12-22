@@ -15,13 +15,16 @@
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
+#include "strata/prefill/vulkan_forms.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
+#include <string_view>
 
 namespace strata::prefill {
 namespace {
@@ -163,8 +166,63 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
 }
 
 // kernels.cu: sum of the routed experts' rows, then the shared expert, gated by its sigmoid
+// ---- pf_comb4: moe_combine a workgroup a token on 16-byte rows (pf_comb4.comp; the bits of pf_moe's combine) ----------
+namespace {
+struct PcComb4 {
+    int32_t T, t0, pad0, pad1;
+    uint64_t Dm, slot, w, shared_, sg, bo;
+};
+static_assert(sizeof(PcComb4) == 64, "pf_comb4.comp's push block");
+
+bool aligned_addr(const void* p, uint64_t* a, uint64_t align) {
+    return p != nullptr && device_address(p, a) && *a % align == 0;
+}
+
+// On by default where it was measured faster: the Qwen4 build (q4_lite, STRATA_HAVE_Q4S) on an RX 9000 card (gfx12).
+// A 4,095-token Qwen4 prompt under STRATA_VK_PROFILE=2, 2026-12-22: RX 9070 XT, the 40 combines 24.5 ms on pf_comb4
+// against 31-33 ms on pf_moe; RX 7900 XTX 18.3 against ~18 ms and RX 6900 XT 34.4 against ~34 ms, no gain, so off there.
+// Flash-Next's shape was not measured, so off.  STRATA_VK_COMB4=0 / 1 overrides.
+bool comb4_default() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_VK_COMB4");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        return false;
+    }();
+    return on;
+}
+}  // namespace
+
+bool vk_combine4(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+                 int64_t T, void* stream, bool any_card) {
+    if (!(any_card || comb4_default()) || T <= 0 || T * int64_t(N) >= (int64_t(1) << 32) || N % 4 != 0) return false;
+    PcComb4 pc{};
+    pc.T = int32_t(T);
+    if (!aligned_addr(Dm, &pc.Dm, 16) || !aligned_addr(shared, &pc.shared_, 16) || !aligned_addr(bo, &pc.bo, 16) ||
+        !aligned_addr(slot, &pc.slot, 4) || !aligned_addr(w, &pc.w, 4) || !aligned_addr(sg, &pc.sg, 4))
+        return false;
+    for (int64_t t0 = 0; t0 < T; t0 += 65535) {   // one workgroup a token, at most 65535 a launch
+        pc.t0 = int32_t(t0);
+        Grid g;
+        g.x = uint32_t(std::min<int64_t>(65535, T - t0));
+        const Error e = dispatch((Stream) stream, module_pipe("pf_comb4"), &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
+        if (e != kSuccess) {
+            std::fprintf(stderr, "prefill/moe_combine (pf_comb4): dispatch failed (%d)\n", int(e));
+            std::exit(1);
+        }
+    }
+    return true;
+}
+
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
                  int64_t T, void* stream, const float* row_sd) {
+    if (T <= 0) return;
+    // pf_comb4 where it is on and applies (no row_sd, aligned rows); pf_moe's form otherwise
+    if (row_sd == nullptr && vk_combine4(Dm, slot, w, shared, sg, bo, T, stream)) return;
+    moe_combine_first_form(Dm, slot, w, shared, sg, bo, T, stream, row_sd);
+}
+
+void moe_combine_first_form(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                            float* bo, int64_t T, void* stream, const float* row_sd) {
     if (T <= 0) return;
     const char* what = "prefill/moe_combine";
     PcMoe pc{};
