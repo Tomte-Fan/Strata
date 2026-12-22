@@ -16,4 +16,11 @@ void gr_mix_r_first_form(const float* R, const float* rs, const float* w_norm, c
 // card, unless STRATA_VK_UPMIX=0 (=1 asks for it on any card that has one).
 bool vk_upmix_default();
 
+// prefill.cpp's pf_hcdown() where STRATA_PF_HCDOWN is not set: whether strata_pf_hcdown_bf16 (prefill_hcd.cpp) runs
+// the fused down + inject product on this card, unless STRATA_VK_HCDOWN=0 (=1 asks for it on any card).
+bool vk_hcdown_default();
+
+// the split-k partials' scratch of a stream (prefill_gemm.cpp): its address, and its size in *bytes
+void* vk_split_scratch(void* stream, size_t* bytes);
+
 }  // namespace strata::prefill

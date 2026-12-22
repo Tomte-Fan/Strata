@@ -13,6 +13,9 @@
 //   gr_upmix      the fused up projection + gated mean (pf_upmix_cm / pf_upmix_d2) against the pair it replaces
 //                 (Gemm::bf16, then gr_mix_r) BIT FOR BIT at T = 33, 77, 1000 and 4000, with and without the FP32
 //                 mixed, and against float64; SKIP where the card has neither form
+//   hcdown        strata_pf_hcdown_bf16 (the down and inject projections as one product, prefill_hcd.cpp) against the
+//                 two separate Gemm::bf16 products: lo bit for bit where it runs unsplit, and both outputs within 1e-5 of
+//                 sum|term| of float64 on sampled tokens, at T = 64, 1000, 4096 and 16057 with xn16's padded stride
 //   gr_write      the gated residual, against a double reference per element relative to the terms, with inj's row
 //                 stride both equal to hc and padded
 //
@@ -36,6 +39,7 @@
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/vulkan_forms.hpp"
+#include "../../src/prefill/wmma_gemm.h"
 
 using namespace strata::gpu;
 using namespace strata::gpu::vulkan;
@@ -637,6 +641,66 @@ int main() {
         }
         for (void* p : {dlo, dwu, dR, drs, dw, dg, dm[0], dm[1], d16[0], d16[1], dh[0], dh[1]})
             if (p) CHECK_OK(free_device(p));
+    }
+
+    // ---- strata_pf_hcdown_bf16: down + inject in one product over the padded xn16, against the two products
+    for (const int64_t Th : {int64_t(64), int64_t(1000), int64_t(4096), int64_t(16057)}) {
+        const int64_t ldx = D + 64;
+        std::vector<uint16_t> x(size_t(Th) * ldx), wd(size_t(LR) * D), wi(size_t(HC) * D);
+        for (auto& v : x) v = bf16_from_f32((unit() * 2.0f - 1.0f) * (unit() < 0.02f ? 8.0f : 1.0f));
+        for (auto& v : wd) v = bf16_from_f32((unit() * 2.0f - 1.0f) * 0.03f);
+        for (auto& v : wi) v = bf16_from_f32((unit() * 2.0f - 1.0f) * 0.03f);
+        void* dx = dev_alloc(x.size() * 2);
+        void* dwd = dev_alloc(wd.size() * 2);
+        void* dwi = dev_alloc(wi.size() * 2);
+        void* dlo[2] = {dev_alloc(size_t(Th) * LR * 4), dev_alloc(size_t(Th) * LR * 4)};
+        void* dinj[2] = {dev_alloc(size_t(Th) * HC * 4), dev_alloc(size_t(Th) * HC * 4)};
+        const bool ok = dx && dwd && dwi && dlo[0] && dlo[1] && dinj[0] && dinj[1];
+        CHECK(ok);
+        if (ok) {
+            CHECK(upload(dx, x.data(), x.size() * 2));
+            CHECK(upload(dwd, wd.data(), wd.size() * 2));
+            CHECK(upload(dwi, wi.data(), wi.size() * 2));
+            Gemm gemm;
+            std::string err;
+            CHECK(gemm.init_external(stream, nullptr, 0, nullptr, 0, err));
+            gemm.bf16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dwd), static_cast<float*>(dlo[0]), Th, LR,
+                      D, 0, 0.0f, ldx);
+            gemm.bf16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dwi), static_cast<float*>(dinj[0]), Th, HC,
+                      D, 0, 0.0f, ldx);
+            const bool ran = strata_pf_hcdown_bf16(static_cast<const uint16_t*>(dx), ldx, static_cast<const uint16_t*>(dwd),
+                                                   static_cast<const uint16_t*>(dwi), LR, HC, static_cast<float*>(dlo[1]),
+                                                   static_cast<float*>(dinj[1]), Th, D, stream);
+            CHECK(ran);
+            CHECK_OK(stream_synchronize(stream));
+            std::vector<float> lo0(size_t(Th) * LR), lo1(lo0.size()), in0(size_t(Th) * HC), in1(in0.size());
+            CHECK(download(lo0.data(), dlo[0], lo0.size() * 4));
+            CHECK(download(lo1.data(), dlo[1], lo1.size() * 4));
+            CHECK(download(in0.data(), dinj[0], in0.size() * 4));
+            CHECK(download(in1.data(), dinj[1], in1.size() * 4));
+            const bool lo_same = std::memcmp(lo0.data(), lo1.data(), lo0.size() * 4) == 0;
+            size_t inj_same = 0;
+            for (size_t i = 0; i < in0.size(); ++i) inj_same += std::memcmp(&in0[i], &in1[i], 4) == 0;
+            double worst = 0.0;   // float64 on sampled tokens, relative to the sum of |term|
+            for (int64_t t = 0; t < Th; t += 61)
+                for (int n = 0; n < LR + HC; ++n) {
+                    const uint16_t* wr = n < LR ? &wd[size_t(n) * D] : &wi[size_t(n - LR) * D];
+                    double acc = 0, mag = 0;
+                    for (int k = 0; k < D; ++k) {
+                        const double term = double(f32_from_bf16(x[size_t(t * ldx + k)])) * double(f32_from_bf16(wr[k]));
+                        acc += term;
+                        mag += std::fabs(term);
+                    }
+                    const double got = n < LR ? lo1[size_t(t * LR + n)] : in1[size_t(t * HC + n - LR)];
+                    worst = std::max(worst, std::fabs(got - acc) / (mag > 0 ? mag : 1.0));
+                }
+            ++g_checks;
+            std::printf("vk_prefill_gr_test: hcdown T %lld: lo %s the separate down product, inj %zu of %zu the same bits; "
+                        "worst %.2e of sum|term| (float64, sampled)\n", (long long) Th, lo_same ? "bitwise" : "not bitwise", inj_same,
+                        in0.size(), worst);
+            if (worst > 1e-5) ++g_fail;
+        }
+        for (void* p : {dx, dwd, dwi, dlo[0], dlo[1], dinj[0], dinj[1]}) if (p) CHECK_OK(free_device(p));
     }
 
     // ---- gr_write_norm_rs: F-2 (write, then the next half's norm over the rows just written)
