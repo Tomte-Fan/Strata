@@ -90,8 +90,8 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
     const char* label = mtp ? "dmtp5" : "look";
     std::printf("SPEC drafter: %s%s%s, windows of up to %d rows, a window from %d LOOK drafts\n", look_on ? "LOOK 4/5-gram" : "", look_on && mtp ? " + " : "",
                 mtp ? "DMTP-5" : (look_on ? "" : "none"), so.max_window, std::max(1, so.look_min));
-    if (mtp) std::printf("SPEC DMTP-5: depth %d, dcut %.2f, top-%d of %d hot experts, head %d rows, window W=%d\n", E.mtp->max_depth, E.mtp->dcut, E.mtp->topk,
-                         E.mtp->n_hot, E.mtp->head_rows, E.mtp->W);
+    if (mtp) std::printf("SPEC DMTP-5: depth %d, dcut %.2f, top-%d of %d hot experts, head %d rows, window W=%d, %s\n", E.mtp->max_depth, E.mtp->dcut, E.mtp->topk,
+                         E.mtp->n_hot, E.mtp->head_rows, E.mtp->W, E.mtp->policy == 1 ? "drafts per window by the time model" : "drafts per window by dcut");
     for (int pi = first; pi < static_cast<int>(P.size()) && static_cast<int>(nprompt) < maxp; ++pi, ++nprompt) {
         const Prompt& pr = P[static_cast<size_t>(pi)];
         std::vector<int32_t> o1, o2;
@@ -122,6 +122,7 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
         tot.emitted += st.emitted; tot.t_draft += st.t_draft; tot.t_verify += st.t_verify; tot.t_post += st.t_post;
         tot.mtp_cycles += st.mtp_cycles; tot.mtp_drafted += st.mtp_drafted; tot.mtp_accepted += st.mtp_accepted; tot.mtp_steps += st.mtp_steps;
         tot.look_cycles += st.look_cycles; tot.look_drafted += st.look_drafted; tot.look_accepted += st.look_accepted;
+        tot.mtp_plain += st.mtp_plain; tot.mtp_gated += st.mtp_gated;
         for (int d = 0; d < 8; ++d) { tot.d_tried[d] += st.d_tried[d]; tot.d_acc[d] += st.d_acc[d]; }
         for (int b = 0; b < 10; ++b) { tot.p_tried[b] += st.p_tried[b]; tot.p_acc[b] += st.p_acc[b]; }
         for (int t = 0; t <= Engine::kHistSlots; ++t) { tot.win_ms[t] += st.win_ms[t]; tot.win_n[t] += st.win_n[t]; }
@@ -135,8 +136,8 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
                 (ntp - nprompt) / dp, (nts - nprompt) / ds, ((nts - nprompt) / ds) / ((ntp - nprompt) / dp), static_cast<unsigned long long>(ident),
                 static_cast<unsigned long long>(nprompt), static_cast<unsigned long long>(tot.drafted), static_cast<unsigned long long>(tot.accepted),
                 100.0 * tot.accepted / std::max<uint64_t>(1, tot.drafted), static_cast<unsigned long long>(tot.windows), static_cast<unsigned long long>(tot.plain_steps));
-    std::printf("SPEC SOURCES dmtp5 cycles %llu drafted %llu accepted %llu (%.1f%%), steps %llu (%.3f ms a step) | look cycles %llu drafted %llu accepted %llu (%.1f%%)\n",
-                static_cast<unsigned long long>(tot.mtp_cycles), static_cast<unsigned long long>(tot.mtp_drafted), static_cast<unsigned long long>(tot.mtp_accepted),
+    std::printf("SPEC SOURCES dmtp5 cycles %llu (+ %llu that became plain steps, %llu plain steps not drafted) drafted %llu accepted %llu (%.1f%%), steps %llu (%.3f ms a step) | look cycles %llu drafted %llu accepted %llu (%.1f%%)\n",
+                static_cast<unsigned long long>(tot.mtp_cycles), static_cast<unsigned long long>(tot.mtp_plain), static_cast<unsigned long long>(tot.mtp_gated), static_cast<unsigned long long>(tot.mtp_drafted), static_cast<unsigned long long>(tot.mtp_accepted),
                 100.0 * tot.mtp_accepted / std::max<uint64_t>(1, tot.mtp_drafted), static_cast<unsigned long long>(tot.mtp_steps),
                 tot.mtp_steps && E.mtp ? 1e3 * E.mtp->t_step / static_cast<double>(E.mtp->steps) : 0.0, static_cast<unsigned long long>(tot.look_cycles),
                 static_cast<unsigned long long>(tot.look_drafted), static_cast<unsigned long long>(tot.look_accepted), 100.0 * tot.look_accepted / std::max<uint64_t>(1, tot.look_drafted));
