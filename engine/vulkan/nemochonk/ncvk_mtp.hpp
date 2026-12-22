@@ -1,0 +1,91 @@
+#pragma once
+// ncvk_mtp.hpp - the DMTP-5 drafter ("Fast Partial-MTP") of the Vulkan NemoChonk engine: one MTP block (mtp_layers.0 of the
+// NemoChonk-...-DMTP5.strata shard) that proposes the next tokens from the trunk's last hidden row; the trunk's verify window
+// (Engine::verify) keeps the ones it would have produced itself, so the answer does not change.
+// The port of ncsy_mtp.{hpp,cpp} (engine/src/nemochonk/sycl/ncsy, f3d70331e .. c7084cf8f) with the algorithm and defaults of the HIP/CUDA
+// engine ncx (ncx_dmtp.inc, ncx_arch.hpp: RDNA3 / RDNA4 depth 3, dcut 0.35):
+//   - weights: mtp_linear split into W_e / W_h, the other S8_K matrices repacked to S8R, the 64 hot MXFP4 experts (by p_hit) with a
+//     residency mask for a top-6 router, an INT8 K/V window of W = 8192 positions (no RoPE, no indexer);
+//   - the draft head: the trunk's lm_head rows of the pack's 32768-token draft subset plus 512 rows for the request's own rare tokens
+//     (the last 384 of the prompt, a ring of 128 for the answer), as exact S8R rows: one product over 33280 rows, then the top-1 and its
+//     softmax probability over those rows (upstream scores a 2-bit proxy of the same rows and rescores its top 64 exactly);
+//   - a cycle: depth 0 from (y_cur, h_prev) writes window cell mpos; depth d from (draft d-1, the last step's output) writes a provisional
+//     cell.  The steps run back to back on the card (each step's token feeds the next one's embedding there), one readback after the last;
+//     the chain is cut on the host at the first draft below dcut (or EOS), so the drafts equal those of a step-by-step chain.
+#include "ncvk_engine.hpp"
+
+#include <string>
+#include <vector>
+
+namespace ncvk {
+
+struct MtpLin {
+    uint8_t* dev = nullptr;
+    int code = C_S8R, rows = 0, cols = 0;
+    bool fwht = false;
+};
+
+struct MtpState {
+    static constexpr int kMaxDepth = 7;
+    static constexpr int kCtx = 512, kCtxPrompt = 384;
+    bool loaded = false;
+    int topk = 6, hot = 64, W = 8192, max_depth = 3, scratch_rows = 128, head_base = 32768;
+    float dcut = 0.35f;
+    bool exp_rot = false;          // (NCVK_MTP_EXP_ROT=1, a test) the hot experts' inputs rotated as the shard's expert flags say
+    int mpos = 0, mpos_lo = 0;
+    void reset_ring(int p = 0) { mpos = p; mpos_lo = p; }
+
+    float *norm_e = nullptr, *norm_h = nullptr, *norm_out = nullptr, *attn_norm = nullptr, *ffn_norm = nullptr, *sc_norm = nullptr, *router_bias = nullptr;
+    MtpLin lin_e, lin_h, wq, wk, wv, wo, gate, down, up, sh_w1, sh_w2;
+    uint8_t* exp_arena = nullptr;
+    uint8_t* res_mask = nullptr;
+    ExpDev* dir = nullptr;
+    int n_hot = 0;
+    // the INT8 window
+    int8_t *kc = nullptr, *vc = nullptr;
+    float *ks = nullptr, *vs = nullptr, *split_o = nullptr, *split_ml = nullptr;
+    // the draft head: head_rows exact S8R rows of output.weight, row r -> token map_h[r] (-1: empty)
+    int head_rows = 0;
+    uint8_t* head = nullptr;
+    int32_t* map_d = nullptr;
+    std::vector<int32_t> map_h;
+    std::vector<uint8_t> in_sub;   // [V]: 0 not in the head, 1 base row, 2 context row
+    std::vector<int32_t> ctx_ids;  // [kCtx]
+    int ctx_prompt_used = 0, ctx_reply_cursor = 0;
+    std::vector<int32_t> pend_rows;
+    uint8_t* stage = nullptr;      // pinned staging of context rows (kCtx S8R rows)
+    float *head_logits = nullptr, *head_part = nullptr;
+    static constexpr int kHeadG = 64;
+    // per draft step results (pinned readback) and the chain's tokens on the card
+    MtpRes *res_d = nullptr, *res_h = nullptr;
+    int32_t* tok_d = nullptr;      // [kMaxDepth + 1]: tok_d[d] feeds step d
+    int32_t *btok_d = nullptr, *btok_h = nullptr;  // the catch-up batch's tokens [scratch_rows]
+    // scratch (scratch_rows rows for the catch-up batch, one row for a draft step)
+    float *emb = nullptr, *pe = nullptr, *ph = nullptr, *u0e = nullptr, *u0 = nullptr, *xat = nullptr, *kb = nullptr, *vb = nullptr, *rot = nullptr;
+    float *qb = nullptr, *ao = nullptr, *mix = nullptr, *u1 = nullptr, *xsc = nullptr, *xff = nullptr, *glog = nullptr, *zin = nullptr, *eo = nullptr, *zn = nullptr;
+    float *routed = nullptr, *shh = nullptr, *sho = nullptr, *wts = nullptr, *hexp = nullptr;
+    int32_t* idx = nullptr;
+    MultiItem* items = nullptr;
+    float* h_prev = nullptr;       // the trunk's last final hidden row (unrotated)
+    float* outs = nullptr;         // [kMaxDepth][D] each step's output row
+    float* hid_all = nullptr;      // [CH][D] a prompt chunk's final hidden rows (the window catch-up)
+    // the prompt being read (forward_prompt)
+    const int32_t* pr_ids = nullptr;
+    int pr_n = 0;
+    bool have_prev = false;
+    // stats
+    uint64_t steps = 0;
+    double t_step = 0;
+};
+
+// load the shard (Opts::dmtp5); called by Engine::load before the expert pool is sized.  false: drafting off (said on stderr)
+bool mtp_load(Engine& E, const std::string& path);
+// the prompt through the trunk with the window catch-up of its last W positions and h_prev; then the request's context rows
+void mtp_forward_prompt(Engine& E, const int32_t* ids, int n);
+// the K / V of N (token, hidden) pairs into window cells mpos.. (commit: mpos += N)
+void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N, bool commit);
+void mtp_note_tokens(Engine& E, const int32_t* toks, int n);
+// up to `depth` chained draft steps from y_cur (all on the card, one readback): res_h[0..depth)
+void mtp_draft(Engine& E, int32_t y_cur, int depth);
+
+}  // namespace ncvk
