@@ -93,6 +93,9 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
         bool used_look = false, used_mtp = false;
         if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
             used_look = true;
+        } else if (m && max_win > 0 && m->gate_on && m->gain < 0.0 && (++m->gated & 7u) != 0) {
+            k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th cycle still drafts)
+            ++st.mtp_gated;
         } else if (m && max_win > 0) {
             // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain
             mtp_draft(E, y, eff_d);
@@ -102,6 +105,11 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
             for (int d = 1; d < eff_d; ++d) {
                 if (m->res_h[d - 1].tok == EOS || m->res_h[d - 1].prob < m->dcut) break;
                 chain[k++] = m->res_h[d].tok;
+            }
+            if (m->policy == 1 && (++m->cycles & 31u) != 0) {  // (every 32nd cycle keeps the whole cut chain: the window times stay measured)
+                float pr[MtpState::kMaxDepth];
+                for (int d = 0; d < k; ++d) pr[d] = m->res_h[d].prob;
+                k = m->choose_k(pr, k);
             }
             used_mtp = true;
             st.mtp_steps += static_cast<uint64_t>(eff_d);
@@ -118,13 +126,18 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
             lk.append(&y, 1);
             if (m) {
                 mtp_note_tokens(E, &y, 1);
-                mtp_forward_batch(E, &y0, m->h_prev, 1, true);  // the cell (y_cur, h_prev), then h_prev from this step
+                if (!used_mtp) mtp_defer_cell(E, y0, m->h_prev);  // the cell (y_cur, h_prev) (a draft step 0 wrote it), then h_prev
                 if (hfin_raw1) E.q.memcpy(m->h_prev, E.hfin, static_cast<size_t>(E.D) * 4);
                 else m = nullptr;  // (no unrotated row to continue from: LOOK only from here)
             }
             ++st.plain_steps;
             ++st.emitted;
             const double dt = now_s() - tv0;
+            if (m) m->note_window(1, 1e3 * dt);
+            if (used_mtp) {
+                ++st.mtp_plain;
+                m->gain = 0.9 * m->gain - 0.1 * 1e3 * (tv0 - td0);  // the draft time, nothing saved
+            }
             st.t_verify += dt;
             st.win_ms[1] += 1e3 * dt;
             ++st.win_n[1];
@@ -141,6 +154,8 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
         const double tp = now_s();
         st.t_verify += tp - tv0;
         st.win_ms[T] += 1e3 * (tp - tv0);
+        if (m) m->note_window(T, 1e3 * (tp - tv0));
+        if (used_mtp) m->gain = 0.9 * m->gain + 0.1 * ((n_acc + 1) * m->plain_ms() - 1e3 * (tp - td0));
         ++st.win_n[T];
         ++st.windows;
         st.drafted += static_cast<uint64_t>(k);
@@ -151,6 +166,7 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
                 const int pb = std::max(0, std::min(9, static_cast<int>(m->res_h[d].prob * 10.f)));
                 ++st.d_tried[d]; ++st.p_tried[pb];
                 if (d < n_acc) { ++st.d_acc[d]; ++st.p_acc[pb]; }
+                m->note_draft(m->res_h[d].prob, d < n_acc);
             }
         }
         if (used_look) { ++st.look_cycles; st.look_drafted += static_cast<uint64_t>(k); st.look_accepted += static_cast<uint64_t>(n_acc); }

@@ -32,6 +32,23 @@ struct MtpState {
     int topk = 6, hot = 64, W = 8192, max_depth = 3, scratch_rows = 128, head_base = 32768;
     float dcut = 0.35f;
     bool exp_rot = false;          // (NCVK_MTP_EXP_ROT=1, a test) the hot experts' inputs rotated as the shard's expert flags say
+    // how many drafts go into the window (policy 1, the default; NCVK_MTP_POLICY=0: the dcut cut alone): the k of the chain that gives the
+    // most tokens a millisecond, (1 + sum of the chances that drafts 0..j-1 are all accepted) / (the window's time for k + 1 rows); k = 0
+    // is a plain step.  The chance of a draft comes from its probability through a table per tenth of probability (a start from the
+    // RX 9070 XT, 2026-12-22, nc-prompts8, then counted); the window times are measured (moving averages), the start is from the same card.
+    int policy = 1;
+    double cal_n[10] = {}, cal_a[10] = {};
+    double cw[9] = {};             // ms a window of T rows (T = 1: a plain step), 0 = not measured
+    uint64_t cycles = 0;
+    // whether to draft at all: a moving average of the milliseconds a DMTP-5 cycle saved against plain steps for the same tokens (its draft
+    // time counted); below zero only every 8th cycle drafts (to keep measuring), the others are plain steps (NCVK_MTP_GATE=0: always draft)
+    int gate_on = 1;
+    double gain = 0.0;
+    uint64_t gated = 0;
+    double plain_ms() const { return cw[1] > 0 ? cw[1] : 16.6; }
+    int choose_k(const float* prob, int n) const;
+    void note_window(int T, double ms);
+    void note_draft(float prob, bool accepted);
     int mpos = 0, mpos_lo = 0;
     void reset_ring(int p = 0) { mpos = p; mpos_lo = p; }
 
@@ -68,6 +85,8 @@ struct MtpState {
     MultiItem* items = nullptr;
     float* h_prev = nullptr;       // the trunk's last final hidden row (unrotated)
     float* outs = nullptr;         // [kMaxDepth][D] each step's output row
+    float* pend_h = nullptr;       // [scratch_rows][D] the hidden rows of cells not written yet (plain steps), tokens in pend_tok
+    std::vector<int32_t> pend_tok;
     float* hid_all = nullptr;      // [CH][D] a prompt chunk's final hidden rows (the window catch-up)
     // the prompt being read (forward_prompt)
     const int32_t* pr_ids = nullptr;
@@ -84,6 +103,8 @@ bool mtp_load(Engine& E, const std::string& path);
 void mtp_forward_prompt(Engine& E, const int32_t* ids, int n);
 // the K / V of N (token, hidden) pairs into window cells mpos.. (commit: mpos += N)
 void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N, bool commit);
+// the same for one cell, later: it goes in with the next batch, draft or prompt (a plain step's cell costs no launch of its own)
+void mtp_defer_cell(Engine& E, int32_t tok, const float* hidden);
 void mtp_note_tokens(Engine& E, const int32_t* toks, int n);
 // up to `depth` chained draft steps from y_cur (all on the card, one readback): res_h[0..depth)
 void mtp_draft(Engine& E, int32_t y_cur, int depth);

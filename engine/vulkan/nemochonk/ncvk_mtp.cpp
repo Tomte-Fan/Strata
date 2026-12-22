@@ -228,6 +228,8 @@ bool mtp_load(Engine& E, const std::string& path) {
     auto envi = [](const char* n, int d) { const char* e = std::getenv(n); return e ? std::atoi(e) : d; };
     m.topk = std::max(1, std::min(10, envi("NCVK_MTP_TOPK", m.topk)));
     m.exp_rot = envi("NCVK_MTP_EXP_ROT", 0) != 0;
+    m.policy = envi("NCVK_MTP_POLICY", m.policy);
+    m.gate_on = envi("NCVK_MTP_GATE", m.policy == 1 ? 1 : 0);
     m.max_depth = std::max(1, std::min(MtpState::kMaxDepth, envi("NCVK_MTP_DEPTH", m.max_depth)));
     if (const char* e = std::getenv("NCVK_MTP_DCUT")) m.dcut = static_cast<float>(std::atof(e));
     if (E.o.mtp_depth > 0) m.max_depth = std::max(1, std::min(MtpState::kMaxDepth, E.o.mtp_depth));
@@ -389,6 +391,8 @@ bool mtp_load(Engine& E, const std::string& path) {
     m.h_prev = E.dalloc<float>(D);
     m.outs = E.dalloc<float>(static_cast<size_t>(MtpState::kMaxDepth) * D);
     m.hid_all = E.dalloc<float>(static_cast<size_t>(E.CH) * D);
+    m.pend_h = E.dalloc<float>(static_cast<size_t>(m.scratch_rows) * D);
+    m.pend_tok.reserve(static_cast<size_t>(m.scratch_rows));
     m.res_d = E.dalloc<MtpRes>(MtpState::kMaxDepth);
     m.res_h = E.halloc<MtpRes>(MtpState::kMaxDepth);
     m.tok_d = E.dalloc<int32_t>(MtpState::kMaxDepth + 1);
@@ -403,8 +407,30 @@ bool mtp_load(Engine& E, const std::string& path) {
     return true;
 }
 
+static void forward_cells(Engine& E, MtpState& m, const int32_t* tok, const float* hidden, int N, bool commit);
+
+// the cells of plain steps wait (token on the host, hidden row on the card) and go in as one batch before the next use of the window
+static void flush_cells(Engine& E, MtpState& m) {
+    if (m.pend_tok.empty()) return;
+    const int n = static_cast<int>(m.pend_tok.size());
+    forward_cells(E, m, m.pend_tok.data(), m.pend_h, n, true);
+    m.pend_tok.clear();
+}
+
+void mtp_defer_cell(Engine& E, int32_t tok, const float* hidden) {
+    MtpState& m = *E.mtp;
+    if (static_cast<int>(m.pend_tok.size()) >= m.scratch_rows) flush_cells(E, m);
+    E.q.memcpy(m.pend_h + m.pend_tok.size() * static_cast<size_t>(E.D), hidden, static_cast<size_t>(E.D) * 4);
+    m.pend_tok.push_back(tok);
+}
+
 void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N, bool commit) {
     MtpState& m = *E.mtp;
+    flush_cells(E, m);
+    forward_cells(E, m, tok, hidden, N, commit);
+}
+
+static void forward_cells(Engine& E, MtpState& m, const int32_t* tok, const float* hidden, int N, bool commit) {
     const int D = E.D;
     const Tensor& te = E.T("tok_embeddings.weight");
     for (int done = 0; done < N;) {
@@ -432,6 +458,7 @@ void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N
 void mtp_forward_prompt(Engine& E, const int32_t* ids, int n) {
     MtpState& m = *E.mtp;
     m.reset_ring(0);
+    m.pend_tok.clear();
     m.have_prev = false;
     m.pr_ids = ids;
     m.pr_n = n;
@@ -460,6 +487,7 @@ void mtp_draft(Engine& E, int32_t y_cur, int depth) {
     MtpState& m = *E.mtp;
     depth = std::max(1, std::min(depth, MtpState::kMaxDepth));
     const double t0 = now_s();
+    flush_cells(E, m);
     flush_ctx(E, m);
     E.q.memcpy(m.tok_d, &y_cur, 4);
     const int p0 = m.mpos;
@@ -473,6 +501,40 @@ void mtp_draft(Engine& E, int32_t y_cur, int depth) {
     E.q.wait();
     m.steps += static_cast<uint64_t>(depth);
     m.t_step += now_s() - t0;
+}
+
+// the start of the tables: RX 9070 XT, 2026-12-22, spec nc-prompts8 --gen 200, depth 3, dcut 0.35 (accepted share per tenth of probability;
+// window ms by rows from bench-window, T = 1 the plain step)
+static const double kCal0[10] = {0.04, 0.09, 0.17, 0.27, 0.26, 0.33, 0.36, 0.46, 0.57, 0.75};
+static const double kCw0[9] = {0, 16.6, 24.5, 32.0, 41.5, 52.3, 63.8, 73.5, 84.7};
+static constexpr double kCalW = 20.0;  // the start counts as 20 drafts in each tenth
+
+int MtpState::choose_k(const float* prob, int n) const {
+    // the measured times scale the ones not measured yet (another card, another context)
+    double scale = 1.0;
+    if (cw[1] > 0) scale = cw[1] / kCw0[1];
+    auto t_of = [&](int T) { return cw[T] > 0 ? cw[T] : kCw0[T] * scale; };
+    int best = 0;
+    double best_v = 1.0 / t_of(1), pa = 1.0, e = 1.0;
+    for (int k = 1; k <= n && k + 1 <= 8; ++k) {
+        const int b = std::max(0, std::min(9, static_cast<int>(prob[k - 1] * 10.f)));
+        pa *= (kCal0[b] * kCalW + cal_a[b]) / (kCalW + cal_n[b]);
+        e += pa;
+        const double v = e / t_of(k + 1);
+        if (v > best_v) { best_v = v; best = k; }
+    }
+    return best;
+}
+
+void MtpState::note_window(int T, double ms) {
+    if (T < 1 || T > 8) return;
+    cw[T] = cw[T] > 0 ? 0.9 * cw[T] + 0.1 * ms : ms;
+}
+
+void MtpState::note_draft(float prob, bool accepted) {
+    const int b = std::max(0, std::min(9, static_cast<int>(prob * 10.f)));
+    cal_n[b] += 1.0;
+    if (accepted) cal_a[b] += 1.0;
 }
 
 }  // namespace ncvk
