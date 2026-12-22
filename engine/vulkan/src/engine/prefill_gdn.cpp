@@ -107,14 +107,19 @@ static_assert(sizeof(PcChunk) == 96, "gdn_chunk.comp's push block");
 // Unset: on in the Qwen4-35B-A3B build (q4_lite) where the device has float16 matrices, measured there with the other
 // prompt kernels of 2026-12-16, UD-Q4_K_XL, tok/s serial -> chunked: RX 7900 XTX 961 / 3,965 / 15,863 tokens 2,793-2,796 ->
 // 2,893-2,945, 4,916-4,929 -> 5,199-5,250, 4,798 -> 5,100-5,118; RX 9070 XT 3,965 / 15,863 tokens 3,245-3,277 -> 3,372-3,385,
-// 3,464-3,470 -> 3,647 (with STRATA_PREFILL_TIMING).  Off elsewhere (Flash-Next: not measured); the bits differ from the
-// serial scan's (state and output within 4.3e-4 relative, vk_prefill_gdn_test).
+// 3,464-3,470 -> 3,647 (with STRATA_PREFILL_TIMING).  On in the Flash-Next build (flash_next, 48 v heads over 16 k heads) too,
+// 2026-12-22, IQ3_S, a 16,057-token prompt read in one chunk, the recurrence stage summed over the prompt, serial -> chunked:
+// RX 7900 XTX 560 -> 225 ms (HIP 0.2.37: 410), RX 9070 XT 631 -> 201 ms; the prompt 2,659 -> 2,974 and 2,633 -> 2,969 tok/s.
+// Off in other builds (not measured); the bits differ from the serial scan's (state and output within 4.3e-4 relative,
+// vk_prefill_gdn_test; Flash-Next's shapes 3.2e-4 state, 4.3e-4 output).
 }  // namespace
 int g_gdn_chunked_force = -1;   // vk_prefill_gdn_test: 0 / 1 in place of the variable
 namespace {
 bool chunked_on(int64_t T) {
     static const int env_v = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED"); return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e); }();
-    static const bool by_default = std::string_view(strata::core::kGeometryName) == "q4_lite" && device_has_coopmat(false, true);
+    static const bool by_default = (std::string_view(strata::core::kGeometryName) == "q4_lite" ||
+                                    std::string_view(strata::core::kGeometryName) == "flash_next") &&
+                                   device_has_coopmat(false, true);
     const int env = g_gdn_chunked_force >= 0 ? g_gdn_chunked_force : env_v;
     if ((env < 0 ? !by_default : env == 0) || T < 64) return false;
     static const bool ok = [] {
