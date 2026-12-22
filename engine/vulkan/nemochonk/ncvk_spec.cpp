@@ -75,7 +75,8 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     } else if (m && max_win > 0 && m->gate_on && m->since_plain >= 64) {
         k = 0;  // a plain step after 64 cycles without one: plain_ms stays measured (else slow cold first steps could hold the gate open)
         forced_plain = true;
-    } else if (m && max_win > 0 && m->gate_closed() && (++m->gated & ((8u << m->explore) - 1u)) != 0) {
+    } else if (m && max_win > 0 && m->gate_closed() &&
+               (E.lg[Engine::kLoanDraftStep].cache ? (++m->gated % m->loan_explore) != 0 : (++m->gated & ((8u << m->explore) - 1u)) != 0)) {
         k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th, 16th or 32nd cycle still drafts: MtpState::explore)
         ++st.mtp_gated;
     } else if (m && max_win > 0) {
@@ -104,6 +105,9 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     const double tv0 = now_s();
     st.t_draft += tv0 - td0;
     if (m) m->since_plain = k == 0 ? 0 : m->since_plain + 1;
+    // a closed gate lends the draft-step weights to the expert cache (an exploring cycle takes them back: mtp_draft)
+    if (m && m->gate_closed() && E.lg[Engine::kLoanDraftStep].on && !E.lg[Engine::kLoanDraftStep].cache) mtp_drafter_vram(E, false);
+    if (k == 0 && E.hist_loan && ++since_win >= E.hist_idle && !E.lg[Engine::kLoanHist].cache) E.loan_give(Engine::kLoanHist);
     if (k == 0) {  // no draft: a plain decode step
         E.forward(&y, 1, nullptr, 1);
         const int32_t y0 = y;
@@ -132,6 +136,8 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
         return 1;
     }
     const int T = k + 1;
+    since_win = 0;
+    if (E.lg[Engine::kLoanHist].cache) E.loan_take(Engine::kLoanHist);  // (the GDP history was lent between windows: NCVK_HIST_LOAN)
     vt[0] = y;
     for (int i = 0; i < k; ++i) vt[i + 1] = chain[i];
     E.verify(vt, T);
