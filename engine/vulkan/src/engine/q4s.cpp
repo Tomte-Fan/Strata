@@ -217,8 +217,8 @@ bool mm_on() {
 }
 // The prompt's tiles on the FP16 matrix cores (q4s_mm2.comp, HIP's k_q4s_hw arithmetic): the weights as exact integers in FP16.
 //   1 q4s_mm2: 128 rows x 64 entries a workgroup; each 64-value group's products are scaled by the row's scale in FP32 (the
-//     accumulator's element map measured by cm_probe).  Gate/up rel rms 4.15e-4 against the FP32 decode kernels (q4s_mm 7.7e-4).
-//   2 q4s_mm2f: 128 rows x 128 entries; the row's scale folded into the FP16 weights (one more rounding: rel rms 4.6e-4).
+//     accumulator's element map measured by cm_probe).  Gate/up rel rms 2.1e-4 against the FP32 decode kernels (q4s_mm 7.7e-4).
+//   2 q4s_mm2f: 128 rows x 128 entries; the row's scale folded into the FP16 weights (one more rounding: rel rms 2.9e-4).
 //   0 q4s_mm (the kernel before).
 // STRATA_VK_Q4S_MM2=0 / 1 / 2 picks one.  The default is 2 on RX 9000 (gfx12) and 1 elsewhere (measured 2026-12-22, Qwen4 Compact
 // 16K prompt, gemm gate/up stage: RX 9070 XT 724 ms with 1, 676 ms with 2; RX 7900 XTX 645 ms with 1, 647 ms with 2).
