@@ -21,6 +21,7 @@
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
+#include "strata/kernels/coopmat.hpp"
 #include "q4_codec.hpp"   // src/q4lite: build_e8p_codebook
 
 #include <algorithm>
@@ -214,6 +215,30 @@ bool mm_on() {
     }();
     return v;
 }
+// The prompt's tiles on the FP16 matrix cores (q4s_mm2.comp, HIP's k_q4s_hw arithmetic): the weights as exact integers in FP16.
+//   1 q4s_mm2: 128 rows x 64 entries a workgroup; each 64-value group's products are scaled by the row's scale in FP32 (the
+//     accumulator's element map measured by cm_probe).  Gate/up rel rms 4.15e-4 against the FP32 decode kernels (q4s_mm 7.7e-4).
+//   2 q4s_mm2f: 128 rows x 128 entries; the row's scale folded into the FP16 weights (one more rounding: rel rms 4.6e-4).
+//   0 q4s_mm (the kernel before).
+// STRATA_VK_Q4S_MM2=0 / 1 / 2 picks one.  The default is 2 on RX 9000 (gfx12) and 1 elsewhere (measured 2026-12-22, Qwen4 Compact
+// 16K prompt, gemm gate/up stage: RX 9070 XT 724 ms with 1, 676 ms with 2; RX 7900 XTX 645 ms with 1, 647 ms with 2).
+int mm2_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_VK_Q4S_MM2");
+        const bool gfx12 = std::string(strata::gpu::device_gfx(0)).rfind("gfx12", 0) == 0;
+        const int want = e ? std::atoi(e) : gfx12 ? 2 : 1;
+        if (want <= 0 || !mm_cm()) return 0;
+        if (want == 1 && !(coopmat_layout().ok && coopmat_layout().elems == 8)) return 0;
+        return want >= 2 ? 2 : 1;
+    }();
+    return v;
+}
+bool mm2_on() { return mm2_mode() != 0; }
+struct PcMm2 {
+    uint64_t x, y, tiles, ent, e8p, trit, cmap;
+    int32_t N, K, ntiles, flags;
+};
+static_assert(sizeof(PcMm2) == 72, "q4s_mm2.comp's push block");
 // below this many entries a call stays on the decode kernels (a 64-row tile would be mostly empty)
 int mm_min_entries() {
     static const int v = [] { const char* e = std::getenv("STRATA_VK_Q4S_MM_MIN"); return e ? std::atoi(e) : 32; }();
@@ -229,14 +254,27 @@ void mm_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, con
     uint64_t tok_a = 0, dst_a = 0;
     if (ent_tok) need(device_address(ent_tok, &tok_a), what, "ent_tok is not a device allocation");
     if (ent_dst) need(device_address(ent_dst, &dst_a), what, "ent_dst is not a device allocation");
+    const bool m2 = mm2_on();
+    uint64_t cmap_a = 0;
+    if (mm2_mode() == 1) cmap_a = addr(coopmat_layout().dev, what);
     auto run = [&](const char* mod, uint64_t x, uint64_t y, uint64_t ent, int N, int K) {
+        const bool is2 = std::strncmp(mod, "q4s_mm2", 7) == 0;
         for (int t0 = 0; t0 < ntiles; t0 += 65535) {
             const int nt = std::min(65535, ntiles - t0);
-            const PcMm pc{x, y, tiles_a + uint64_t(t0) * sizeof(Tile), ent, T.e8p_a, T.trit_a, N, K, nt, ent ? 2 : 0};
-            launched(mod, dispatch((Stream) stream, module_pipe(mod), &pc, sizeof pc, nullptr, 0,
-                                   Grid{uint32_t((N + 127) / 128), uint32_t(nt), 1}, Grid{256, 1, 1}));
+            const uint64_t ta = tiles_a + uint64_t(t0) * sizeof(Tile);
+            if (is2) {
+                const PcMm2 pc{x, y, ta, ent, T.e8p_a, T.trit_a, cmap_a, N, K, nt, ent ? 2 : 0};
+                launched(mod, dispatch((Stream) stream, module_pipe(mod), &pc, sizeof pc, nullptr, 0,
+                                       Grid{uint32_t((N + 127) / 128), uint32_t(nt), 1}, Grid{256, 1, 1}));
+            } else {
+                const PcMm pc{x, y, ta, ent, T.e8p_a, T.trit_a, N, K, nt, ent ? 2 : 0};
+                launched(mod, dispatch((Stream) stream, module_pipe(mod), &pc, sizeof pc, nullptr, 0,
+                                       Grid{uint32_t((N + 127) / 128), uint32_t(nt), 1}, Grid{256, 1, 1}));
+            }
         }
     };
+    const char* gu_mod = mm2_mode() == 2 ? "q4s_mm2f" : m2 ? "q4s_mm2" : mm_cm() ? "q4s_mm" : "q4s_mm_d2";
+    const char* dn_mod = mm2_mode() == 2 ? "q4s_mm2f_dn" : m2 ? "q4s_mm2_dn" : mm_cm() ? "q4s_mm_dn" : "q4s_mm_d2_dn";
     // STRATA_VK_Q4S_MM_STAGES (measurement): 1 gate/up on the tiles, 2 down on the tiles, 3 both (the default); a step not on the tiles takes
     // the decode kernel over the same groups
     static const int stages = [] { const char* e = std::getenv("STRATA_VK_Q4S_MM_STAGES"); return e ? std::atoi(e) : 3; }();
@@ -246,7 +284,7 @@ void mm_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, con
         launched(mod, dispatch((Stream) stream, module_pipe(mod), &pc, sizeof pc, b, 4,
                                Grid{uint32_t((N + 31) / 32), uint32_t(std::min(n_groups, 65535)), 1}, Grid{256, 1, 1}));
     };
-    if (stages & 1) run(mm_cm() ? "q4s_mm" : "q4s_mm_d2", addr(xr_f32, what), gu_a, tok_a, 2 * n_ff, n_embd);
+    if (stages & 1) run(gu_mod, addr(xr_f32, what), gu_a, tok_a, 2 * n_ff, n_embd);
     else gemv("q4s_gemv", addr(xr_f32, what), gu_a, ent_tok, 2 * n_ff, n_embd);
     // SwiGLU + FWHT a workgroup a tile (STRATA_VK_Q4S_ACT_TILES=0: a workgroup a group, which leaves a big group to one workgroup,
     // one entry after the other: 7.9 ms a call for one group of 12288 entries on the RX 7900 XTX, 1.5 ms a tile; 2026-12-22)
@@ -264,7 +302,7 @@ void mm_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, con
         launched("q4s_prefill/act", dispatch((Stream) stream, module_pipe("q4s_act"), &pc, sizeof pc, b, 3,
                                              Grid{uint32_t(std::min(n_groups, 65535)), 1, 1}, Grid{256, 1, 1}));
     }
-    if (stages & 2) run(mm_cm() ? "q4s_mm_dn" : "q4s_mm_d2_dn", act_a, addr(out_f32, what), dst_a, n_embd, n_ff);
+    if (stages & 2) run(dn_mod, act_a, addr(out_f32, what), dst_a, n_embd, n_ff);
     else gemv("q4s_gemv_dn", act_a, addr(out_f32, what), ent_dst, n_embd, n_ff);
     // STRATA_VK_Q4S_MM_CHECK=N (diagnostic): for the first N calls, each step on the tiles and on the decode kernel over the same inputs,
     // and how far apart they are (the decode kernel's sums are FP32 throughout)
@@ -297,10 +335,10 @@ void mm_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, con
             std::fprintf(stderr, "q4s check %d %s: %d entries, rel rms %.3e, worst entry %d rel %.3e, max |diff| %.3e of max %.3e\n", checked, step,
                          n_entries, sb > 0 ? std::sqrt(se / sb) : 0.0, we, wr, md, mb);
         };
-        run(mm_cm() ? "q4s_mm" : "q4s_mm_d2", addr(xr_f32, what), addr(ta, what), tok_a, 2 * n_ff, n_embd);
+        run(gu_mod, addr(xr_f32, what), addr(ta, what), tok_a, 2 * n_ff, n_embd);
         gemv("q4s_gemv", addr(xr_f32, what), addr(tb, what), ent_tok, 2 * n_ff, n_embd);
         cmp("gate/up", gn, 2 * n_ff);
-        run(mm_cm() ? "q4s_mm_dn" : "q4s_mm_d2_dn", act_a, addr(ta, what), 0, n_embd, n_ff);
+        run(dn_mod, act_a, addr(ta, what), 0, n_embd, n_ff);
         gemv("q4s_gemv_dn", act_a, addr(tb, what), nullptr, n_embd, n_ff);
         cmp("down", dn, n_embd);
         {   // the inputs' ranges
@@ -420,6 +458,7 @@ void q4s_prefill_grouped_host(const uint64_t* host_grp_ptr, const int32_t* host_
     const size_t ptr_bytes = (size_t) n_groups * 8, start_bytes = ((size_t) n_groups + 1) * 4;
     const size_t tile_off = (ptr_bytes + start_bytes + 15) & ~(size_t) 15;
     const bool tiles_on = mm_on() && n_entries >= mm_min_entries();
+    const int32_t tile_rows = mm2_mode() == 2 ? 128 : kTileRows;   // q4s_mm2f: 128 entries a tile
     std::vector<uint8_t> rec(tile_off);
     std::vector<Tile> tiles;
     for (int g = 0; g < n_groups; ++g) {
@@ -431,8 +470,8 @@ void q4s_prefill_grouped_host(const uint64_t* host_grp_ptr, const int32_t* host_
         }
         std::memcpy(rec.data() + 8 * (size_t) g, &a, 8);
         if (tiles_on && a != 0)
-            for (int32_t e0 = host_grp_start[g]; e0 < host_grp_start[g + 1]; e0 += kTileRows)
-                tiles.push_back(Tile{a, e0, std::min<int32_t>(kTileRows, host_grp_start[g + 1] - e0)});
+            for (int32_t e0 = host_grp_start[g]; e0 < host_grp_start[g + 1]; e0 += tile_rows)
+                tiles.push_back(Tile{a, e0, std::min<int32_t>(tile_rows, host_grp_start[g + 1] - e0)});
     }
     std::memcpy(rec.data() + ptr_bytes, host_grp_start, start_bytes);
     rec.resize(tile_off + tiles.size() * sizeof(Tile));
@@ -440,6 +479,13 @@ void q4s_prefill_grouped_host(const uint64_t* host_grp_ptr, const int32_t* host_
     uint8_t* d = static_cast<uint8_t*>(table_for(stream, rec.size()));
     need(gpu::memcpy_async(d, rec.data(), rec.size(), gpu::kHostToDevice, (Stream) stream) == kSuccess, "q4s_prefill_grouped_host",
          "the group table copy failed");
+    static const bool stats = [] { const char* e = std::getenv("STRATA_VK_Q4S_MM_STATS"); return e && e[0] == '1'; }();
+    if (stats) {   // STRATA_VK_Q4S_MM_STATS=1 (measurement): each call's groups, entries and tiles
+        int full = 0, small = 0;
+        for (const Tile& t : tiles) { full += t.nrows == tile_rows; small += t.nrows <= 16; }
+        std::fprintf(stderr, "q4s mm stats: %d groups, %d entries, %d tokens, %zu tiles (%d full, %d of <= 16)\n", n_groups, n_entries,
+                     n_tok, tiles.size(), full, small);
+    }
     if (tiles_on) {
         if (tiles.empty()) return;
         mm_grouped(reinterpret_cast<const unsigned long long*>(d), reinterpret_cast<const int32_t*>(d + ptr_bytes), d + tile_off,

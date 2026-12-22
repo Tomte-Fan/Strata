@@ -1,0 +1,445 @@
+// q4s_mm2.comp - the prompt's Qwen4 .strata (Q4S) experts on the FP16 matrix cores (VK_KHR_cooperative_matrix 16x16x16, FP16 in,
+// FP32 sums), the arithmetic of HIP's k_q4s_hw (q4s_expert_hip_wmma.inc) with the tile of iq_mmq_h11.comp.  It replaces q4s_mm.comp
+// on the RX 7000 / 9000 cards:
+//   gate/up (Q4S_DN 0): tile i = (blob, entries [row0, row0 + nrows)):  gu[e][n]          = W_gu[n] . x[ent_tok[e]]   N = 2 n_ff, K = n_embd
+//   down    (Q4S_DN 1):                                                  out[ent_dst[e]][n] = W_dn[n] . act[e]         N = n_embd, K = n_ff
+//
+// The weights are staged as exact small integers in FP16: 2 q for the signed codecs (S1.5, E8P, S8), 2 u - (2^bits - 1) for the
+// unsigned ones (u - half the range, doubled), so no weight is rounded.  Each 64-value K step is one scale group of the superblock:
+// its product sums into a zeroed FP32 tile, which is added to the output tile times the row's D * u / 255 / 2 (u / 255 correctly
+// rounded, as q4s_gemv.comp's div255).  The activations are FP32 rounded to FP16 as they are staged, as q4s_mm.comp's.  So the only
+// rounding against the decode kernels' FP32 sums is the activations' (q4s_mm.comp also rounded each weight D * u / 255 * q to FP16).
+// Which row of the tile an accumulator element is belongs to the implementation: coopmat_layout()'s measured map (push block `cmap`).
+//
+// The decode is integer bit work: a codec's 8 codes become two words of 4 bytes (weights 0, 2, 4, 6 and 1, 3, 5, 7), each byte
+// pair (w, w + 4) one FP16 pair 1024 + 2 u by a mask and an OR, and one packed subtract takes off 1024 + (2^bits - 1).  So a row's
+// 8 values sit in the stage as (w0 w4) (w2 w6) (w1 w5) (w3 w7), and the activations are staged in the same order (a dot product
+// does not depend on the order of its terms).  E8P reads its 8 magnitudes, doubled and in that order, from a table in shared
+// memory and XORs the sign bits in.
+//
+// 256 invocations = 8 subgroups of 32 (pinned): 128 weight rows x 64 entries a workgroup, subgroup sg owns rows 32 (sg & 3) .. +31
+// and entries 32 (sg >> 2) .. +31 as 2 x 2 FP32 tiles.  A step stages 64 values of every row and entry in shared memory: thread t
+// decodes 32 values of row t >> 1 and converts 16 values of entry t >> 2; the next step's global loads are in registers while
+// this step's products run.
+//
+// Q4S_FOLD 1 (q4s_mm2f, the default on RX 9000): 128 entries a workgroup (4 x 2 FP32 tiles a subgroup), and the row's scale is
+// multiplied into the FP16 weights as they are staged (one rounding of each weight, as iq_mmq_h11.comp), so the products sum
+// straight into the output tiles.  Q4S_CFG (bit 0 Q4S_DN, bit 1 Q4S_FOLD) names both in one define.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifdef Q4S_CFG   // one define for a variant with both: bit 0 Q4S_DN, bit 1 Q4S_FOLD
+#define Q4S_DN (Q4S_CFG & 1)
+#define Q4S_FOLD ((Q4S_CFG >> 1) & 1)
+#endif
+#ifndef Q4S_DN
+#define Q4S_DN 0
+#endif
+
+layout(push_constant) uniform Pc {
+    uint64_t x, y, tiles, ent, e8p, trit, cmap;
+    int N, K, ntiles, flags;   // flags 2: ent is live (gate/up: ent_tok; down: ent_dst), else the entry itself
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W1 { uint v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W2 { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer W4 { uvec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer BU8 { uint8_t v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F4 { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32s { int v; };
+struct Tile { uint64_t blob; int row0, nrows; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Tiles { Tile t[]; };
+
+#ifndef Q4S_FOLD
+#define Q4S_FOLD 0
+#endif
+#if Q4S_FOLD
+const uint BE = 128u, NTS = 4u;   // entries a workgroup, 16-entry sub-tiles a subgroup
+#else
+const uint BE = 64u, NTS = 2u;
+#endif
+const uint BR = 128u, ESG = BE / 2u;       // weight rows a workgroup, entries a subgroup
+const uint XPT = BE / 4u, XV = XPT / 4u;   // activations a thread stages a step (16 or 32), as vec4
+const uint LD = 9u;   // uvec4 a staged row: 64 halves = 8 uvec4, + 1 (bank spread)
+const uint WT0 = 0u, XT0 = BR * LD;
+shared uvec4 pool[(BR + BE) * LD];   // weights [row][64 halves], then activations [entry][64 halves]; the output tile at the end
+shared uvec4 e8h[256];               // E8P: point i's 8 magnitudes, doubled, as 4 FP16 pairs in the stage's order
+#if !Q4S_FOLD
+shared float effs[BR];               // the step's row scales D * u / 255 / 2
+#endif
+
+#define CMA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CMB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CMF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+int sb_bytes(int code) {
+    return code == 1 ? 58 : code == 2 ? 70 : code == 3 ? 102 : code == 4 ? 134 : code == 5 ? 166 : code == 6 ? 198 : code == 7 ? 70 :
+           code == 8 ? 262 : 0;
+}
+// u / 255 correctly rounded (q4s_gemv.comp's div255)
+float div255(uint u) {
+    const float uf = uintBitsToFloat(u | 0x4B000000u) - 8388608.0;
+    const float rcp = 1.0 / 255.0;
+    const float q = uf * rcp;
+    const float r = fma(-q, 255.0, uf);
+    return fma(r, rcp, q);
+}
+
+// the weights: base wb4 (4-byte aligned) + a 32-bit byte offset (off already includes wbase's misalignment); a read at a 2-aligned
+// offset is the aligned words around it and a funnel shift.  The extra word of a misaligned read is the next one, of an aligned read
+// the first again (never past the data).
+uint64_t g_wb4;
+// the funnel of two words (sh 0 or 16): v_alignbit
+uint fsh(uint lo, uint hi, uint sh) { return sh == 0u ? lo : (lo >> sh) | (hi << (32u - sh)); }
+// the raw words of a read, the shift applied later (where the words are used, so the load is not waited for at once)
+struct R16 { uvec4 v; uint t; };
+struct R8 { uvec2 v; uint t; };
+R16 ld16(uint off) {
+    const uint a = off & ~3u;
+    R16 r;
+    r.v = W4(g_wb4 + uint64_t(a)).v;
+    r.t = W1(g_wb4 + uint64_t((off & 3u) != 0u ? a + 16u : a)).v;
+    return r;
+}
+R8 ld8(uint off) {
+    const uint a = off & ~3u;
+    R8 r;
+    r.v = W2(g_wb4 + uint64_t(a)).v;
+    r.t = W1(g_wb4 + uint64_t((off & 3u) != 0u ? a + 8u : a)).v;
+    return r;
+}
+uvec4 sh16(R16 r, uint sh) { return uvec4(fsh(r.v.x, r.v.y, sh), fsh(r.v.y, r.v.z, sh), fsh(r.v.z, r.v.w, sh), fsh(r.v.w, r.t, sh)); }
+uvec2 sh8(R8 r, uint sh) { return uvec2(fsh(r.v.x, r.v.y, sh), fsh(r.v.y, r.t, sh)); }
+uvec4 rd16(uint off) {
+    const uint a = off & ~3u, sh = 8u * (off & 3u);
+    const uvec4 v = W4(g_wb4 + uint64_t(a)).v;
+    const uint t = W1(g_wb4 + uint64_t(sh != 0u ? a + 16u : a)).v;
+    if (sh == 0u) return v;
+    return uvec4((v.x >> sh) | (v.y << (32u - sh)), (v.y >> sh) | (v.z << (32u - sh)), (v.z >> sh) | (v.w << (32u - sh)),
+                 (v.w >> sh) | (t << (32u - sh)));
+}
+uvec2 rd8(uint off) {
+    const uint a = off & ~3u, sh = 8u * (off & 3u);
+    const uvec2 v = W2(g_wb4 + uint64_t(a)).v;
+    const uint t = W1(g_wb4 + uint64_t(sh != 0u ? a + 8u : a)).v;
+    if (sh == 0u) return v;
+    return uvec2((v.x >> sh) | (v.y << (32u - sh)), (v.y >> sh) | (t << (32u - sh)));
+}
+uint rd4(uint off) {
+    const uint a = off & ~3u, sh = 8u * (off & 3u);
+    const uint v = W1(g_wb4 + uint64_t(a)).v;
+    const uint t = W1(g_wb4 + uint64_t(sh != 0u ? a + 4u : a)).v;
+    return sh == 0u ? v : (v >> sh) | (t << (32u - sh));
+}
+uint u8w(uint off) { return uint(BU8(g_wb4 + uint64_t(off)).v); }
+
+// 2-bit fields at bits 0, 4, 8, 12 of t to the low bits of bytes 0..3
+uint spread2(uint t) {
+    t = (t | (t << 8u)) & 0x00FF00FFu;
+    return (t | (t << 4u)) & 0x0F0F0F0Fu;
+}
+// the 4 FP16 pairs 1024 + 2 u of the byte words E (weights 0, 2, 4, 6) and O (1, 3, 5, 7), in the stage's order
+uvec4 pairs(uint E, uint O) {
+    return uvec4(((E << 1u) & 0x01FE01FEu) | 0x64006400u, ((E >> 7u) & 0x01FE01FEu) | 0x64006400u,
+                 ((O << 1u) & 0x01FE01FEu) | 0x64006400u, ((O >> 7u) & 0x01FE01FEu) | 0x64006400u);
+}
+// signed bytes (natural order: weights 0..3 in w0, 4..7 in w1) to (E, O) biased by 128
+uvec2 eo_signed(uint w0, uint w1) {
+    w0 ^= 0x80808080u;
+    w1 ^= 0x80808080u;
+    const uint E = (w0 & 0xFFu) | ((w0 >> 8u) & 0xFF00u) | ((w1 & 0xFFu) << 16u) | ((w1 << 8u) & 0xFF000000u);
+    const uint O = ((w0 >> 8u) & 0xFFu) | ((w0 >> 16u) & 0xFF00u) | ((w1 << 8u) & 0xFF0000u) | (w1 & 0xFF000000u);
+    return uvec2(E, O);
+}
+
+// S1.5 (code 1): chunk l (8 values) of the superblock payload at byte offset pl: five trits a byte, the table words hold each byte's
+// five as signed bytes (rare: byte reads), as (E, O)
+uvec2 trits8(uint pl, uint l) {
+    const uint pp = 8u * l, k0 = pp / 5u, o = pp - 5u * k0;
+    uint wv[2] = uint[2](0u, 0u);
+    [[unroll]] for (uint j = 0u; j < 8u; ++j) {
+        const uint t = o + j, b = u8w(pl + k0 + t / 5u), jj = t % 5u;
+        const uint word = W1(pc.trit + uint64_t((2u * b + (jj >> 2u)) * 4u)).v;
+        wv[j >> 2u] |= ((word >> (8u * (jj & 3u))) & 255u) << (8u * (j & 3u));
+    }
+    return eo_signed(wv[0], wv[1]);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint wm = sg & 3u, wn = sg >> 2u;
+    const Tile tl = Tiles(pc.tiles).t[gl_WorkGroupID.y];
+    const uint hw = W1(tl.blob + 4ul).v;
+    const int code = int(Q4S_DN != 0 ? (hw >> 8u) & 255u : hw & 255u);
+    const uint sbb = uint(sb_bytes(code));
+    const uint64_t wbase = tl.blob + 256ul + uint64_t(W1(tl.blob + uint64_t(Q4S_DN != 0 ? 8u : 20u)).v);
+    g_wb4 = wbase & ~3ul;
+    const uint wmis = uint(wbase & 3ul);
+    const uint row0 = uint(tl.row0), nrows = uint(tl.nrows);
+    const uint K = uint(pc.K), N = uint(pc.N), nsb = K >> 8u, ns = K >> 6u;
+    const uint n0 = gl_WorkGroupID.x * BR;
+    // the code: the unsigned codecs' offset 2^bits - 1, 256 for the signed ones (biased by 128)
+    const float16_t cofs = float16_t(code == 2 ? 1027.0 : code == 3 ? 1031.0 : code == 4 ? 1039.0 : code == 5 ? 1055.0 :
+                                     code == 6 ? 1087.0 : 1280.0);
+
+    if (code == 7) {   // E8P: the 256 points' magnitudes, doubled, as FP16 pairs (w, w + 4) for w = 0, 2, 1, 3
+        const uvec2 m = W2(pc.e8p + uint64_t(tid * 8u)).v;
+        const uint E = (m.x & 0x00FF00FFu) | ((m.y & 0x00FF00FFu) << 8u);       // bytes: weights 0, 4, 2, 6
+        const uint O = ((m.x >> 8u) & 0x00FF00FFu) | (m.y & 0xFF00FF00u);       // 1, 5, 3, 7
+        // E's bytes are w0, w4, w2, w6 and O's w1, w5, w3, w7: p.x = (2 w0, 2 w2), p.y = (2 w4, 2 w6), p.z = (2 w1, 2 w3), p.w = (2 w5, 2 w7)
+        const uvec4 p = uvec4(((E << 1u) & 0x01FE01FEu), ((E >> 7u) & 0x01FE01FEu), ((O << 1u) & 0x01FE01FEu), ((O >> 7u) & 0x01FE01FEu));
+        // regrouped to the stage's pairs (w0 w4) (w2 w6) (w1 w5) (w3 w7), each as FP16 2 m (1024 + 2 m, less 1024: exact)
+        const uint a = p.x, b = p.y, c = p.z, d = p.w;
+        const uint q0 = (a & 0xFFFFu) | (b << 16u), q1 = (a >> 16u) | (b & 0xFFFF0000u);
+        const uint q2 = (c & 0xFFFFu) | (d << 16u), q3 = (c >> 16u) | (d & 0xFFFF0000u);
+        const f16vec2 k1024 = f16vec2(1024.0);
+        e8h[tid] = uvec4(packFloat2x16(unpackFloat2x16(q0 | 0x64006400u) - k1024), packFloat2x16(unpackFloat2x16(q1 | 0x64006400u) - k1024),
+                         packFloat2x16(unpackFloat2x16(q2 | 0x64006400u) - k1024), packFloat2x16(unpackFloat2x16(q3 | 0x64006400u) - k1024));
+    }
+
+#if !Q4S_FOLD
+    // the accumulator elements' rows (the measured map)
+    uint er[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) er[i] = W1(pc.cmap + uint64_t((lane * 8u + i) * 4u)).v >> 4u;
+#endif
+
+    // staging roles: W - values [32 wj, +32) of row wr; X - values [16 xq, +16) of entry xe
+    const uint wr = tid >> 1u, wj = tid & 1u, r = n0 + wr;
+    const bool w_live = r < N;
+    const uint roff = wmis + (w_live ? r : 0u) * nsb * sbb;
+    const uint xe = tid / (256u / BE), xq = tid % (256u / BE);
+    const bool x_live = xe < nrows;
+    uint xrow = row0 + xe;
+#if !Q4S_DN
+    if (x_live && (pc.flags & 2) != 0) xrow = uint(I32s(pc.ent + uint64_t(xrow) * 4ul).v);
+#endif
+    const uint64_t xa = pc.x + uint64_t(x_live ? xrow : 0u) * uint64_t(K) * 4ul + uint64_t(XPT * xq) * 4ul;
+
+    const int nlive = int(nrows) - int(ESG * wn);   // live entries of the subgroup's ESG
+    CMF acc[2][NTS];
+    [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
+        [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) acc[mt][nt] = CMF(0.0);
+
+    // A step's raw words, loaded one step ahead with no branch (ACO waits for a load at the end of its basic block): a, b the
+    // payload (16 bytes each; a codec with 8 bytes for the 4 chunks reads them as .xy of the payload's first 16 bytes, past that as
+    // .zw of the 16 that end with them), h the high bits (8 bytes, or the 4 before them and .y), s the superblock's head (D, the 4
+    // group scales), x0..x3 the 16 activations.  Every read stays inside the superblock (a dummy one reads its head).  Step s: superblock s >> 2, group s & 3; this thread's 4 chunks of
+    // 8 values are l0 .. l0 + 3.
+    const bool c16 = code == 4 || code == 5 || code == 6 || code == 8;   // 16 payload bytes from the chunks' start (code 8: 32)
+    const uint apl = code == 8 ? 8u : (code == 4 || code == 5 || code == 6) ? 4u : code == 1 ? 0u : 2u;   // payload bytes a chunk
+                                                                                                         // (code 1 reads its own)
+    const uint hpl = code == 3 ? 64u : code == 5 || code == 6 ? 128u : 0u;              // the high bits' start in the payload
+    const uint hpc = code == 6 ? 2u : 1u;                                                // their bytes a chunk
+    struct Raw { R16 a, b; R8 h, s; vec4 x[XV]; };
+#define LOAD_STEP(R, S)                                                                                                       \
+    {                                                                                                                         \
+        const uint st_ = min(S, ns - 1u);                                                                                     \
+        const uint sbo = roff + (st_ >> 2u) * sbb, pl = sbo + 6u, l0 = 8u * (st_ & 3u) + 4u * wj;                             \
+        const uint oa = pl + apl * l0;                                                                                        \
+        R.s = ld8(sbo);                                                                                                       \
+        R.a = ld16(c16 || code == 1 || l0 < 4u ? oa : oa - 8u);                                                               \
+        R.b = ld16(code == 8 ? oa + 16u : sbo);                                                                               \
+        R.h = ld8(hpl == 0u ? sbo : hpc == 2u ? pl + hpl + 2u * l0 : pl + hpl + l0 - 4u);                                      \
+        const uint64_t xs = xa + uint64_t(64u * st_) * 4ul;                                                                   \
+        [[unroll]] for (uint q = 0u; q < XV; ++q) R.x[q] = F4(xs + uint64_t(16u * q)).v;                                     \
+    }
+#if Q4S_FOLD
+    // the weights times the row's scale as FP16 (one rounding: the product of the exact integer and the FP32 scale)
+#define FOLD_STEP                                                                                                             \
+    [[unroll]] for (uint c = 0u; c < 4u; ++c)                                                                                 \
+        [[unroll]] for (uint p = 0u; p < 4u; ++p) h[c][p] = packFloat2x16(f16vec2(vec2(unpackFloat2x16(h[c][p])) * eff));
+#define EFF_STORE
+#else
+#define FOLD_STEP
+#define EFF_STORE if (wj == 0u) effs[wr] = eff;
+#endif
+    // decode a step's raw words to the stage: 16 FP16 pairs of row wr, the row's scale, the activations of entry xe
+#define STAGE_STEP(R, S)                                                                                                      \
+    {                                                                                                                         \
+        uvec4 h[4];                                                                                                           \
+        /* the step's reads: the head at the superblock's start (shift shs), the payload's at its start + 6 (16 - shs) */       \
+        const uint S_ = (S);                                                                                                  \
+        const uint shs = 8u * ((roff + (S_ >> 2u) * sbb) & 3u), shp = 16u - shs;                                              \
+        const uvec4 a16 = sh16(R.a, shp);                                                                                     \
+        const uvec2 rs = sh8(R.s, shs);                                                                                       \
+        const uvec2 rh = sh8(R.h, shp);                                                                                       \
+        const uvec4 pa = c16 ? a16 : uvec4(8u * (S_ & 3u) + 4u * wj < 4u ? a16.xy : a16.zw, 0u, 0u);                        \
+        const uvec2 ph = hpc == 2u ? rh : uvec2(rh.y, 0u);                                                                    \
+        const uint gg = S_ & 3u;                                                                                               \
+        const uint ub = gg == 0u ? (rs.x >> 16u) & 255u : gg == 1u ? rs.x >> 24u : gg == 2u ? rs.y & 255u : (rs.y >> 8u) & 255u; \
+        const float eff = w_live ? unpackHalf2x16(rs.x).x * div255(ub) * 0.5 : 0.0;                                         \
+        if (code == 7) {                                                                                               \
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {                                                                       \
+                const uint w16 = ((c < 2u ? pa.x : pa.y) >> (16u * (c & 1u))) & 0xFFFFu;                                     \
+                const uvec4 m = e8h[w16 & 255u];                                                                              \
+                const uint g8 = w16 >> 8u;                                                                                    \
+                h[c] = uvec4(m.x ^ (((g8 & 0x11u) * 0x08008000u) & 0x80008000u), m.y ^ ((((g8 >> 2u) & 0x11u) * 0x08008000u) & 0x80008000u), \
+                             m.z ^ ((((g8 >> 1u) & 0x11u) * 0x08008000u) & 0x80008000u), m.w ^ ((((g8 >> 3u) & 0x11u) * 0x08008000u) & 0x80008000u)); \
+            }                                                                                                                 \
+        } else {                                                                                                              \
+            const f16vec2 kf = f16vec2(cofs);                                                                                 \
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {                                                                       \
+                uint E = 0u, O = 0u;                                                                                          \
+                if (code == 4 || code == 5 || code == 6) {                                                                    \
+                    const uint w = pa[c];                                                                                     \
+                    E = w & 0x0F0F0F0Fu;                                                                                      \
+                    O = (w >> 4u) & 0x0F0F0F0Fu;                                                                              \
+                    if (code == 5) {                                                                                          \
+                        const uint hb = (ph.x >> (8u * c)) & 0xFFu;                                                           \
+                        E |= ((hb & 0x55u) * 0x00410410u) & 0x10101010u;                                                      \
+                        O |= (((hb >> 1u) & 0x55u) * 0x00410410u) & 0x10101010u;                                              \
+                    } else if (code == 6) {                                                                                   \
+                        const uint h16 = ((c < 2u ? ph.x : ph.y) >> (16u * (c & 1u))) & 0xFFFFu;                              \
+                        E |= spread2(h16 & 0x3333u) << 4u;                                                                    \
+                        O |= spread2((h16 >> 2u) & 0x3333u) << 4u;                                                            \
+                    }                                                                                                         \
+                } else if (code == 3 || code == 2) {                                                                          \
+                    const uint l16 = ((c < 2u ? pa.x : pa.y) >> (16u * (c & 1u))) & 0xFFFFu;                                  \
+                    E = spread2(l16 & 0x3333u);                                                                               \
+                    O = spread2((l16 >> 2u) & 0x3333u);                                                                       \
+                    if (code == 3) {                                                                                          \
+                        const uint hb = (ph.x >> (8u * c)) & 0xFFu;                                                           \
+                        E |= ((hb & 0x55u) * 0x00104104u) & 0x04040404u;                                                      \
+                        O |= (((hb >> 1u) & 0x55u) * 0x00104104u) & 0x04040404u;                                              \
+                    }                                                                                                         \
+                } else if (code == 8) {                                                                                       \
+                    const uvec4 v = c < 2u ? a16 : sh16(R.b, shp);                                                            \
+                    const uvec2 eo = eo_signed(v[2u * (c & 1u)], v[2u * (c & 1u) + 1u]);                                      \
+                    E = eo.x;                                                                                                 \
+                    O = eo.y;                                                                                                 \
+                } else if (code == 1) {                                                                                       \
+                    const uvec2 eo = trits8(roff + (S_ >> 2u) * sbb + 6u, 8u * (S_ & 3u) + 4u * wj + c);                     \
+                    E = eo.x;                                                                                                 \
+                    O = eo.y;                                                                                                 \
+                }                                                                                                             \
+                const uvec4 p = pairs(E, O);                                                                                  \
+                h[c] = uvec4(packFloat2x16(unpackFloat2x16(p.x) - kf), packFloat2x16(unpackFloat2x16(p.y) - kf),             \
+                             packFloat2x16(unpackFloat2x16(p.z) - kf), packFloat2x16(unpackFloat2x16(p.w) - kf));            \
+            }                                                                                                                 \
+        }                                                                                                                     \
+        FOLD_STEP                                                                                                             \
+        /* 8 activations as (x0 x4) (x2 x6) (x1 x5) (x3 x7) */                                                                \
+        uvec4 xh[XV / 2u];                                                                                                    \
+        [[unroll]] for (uint q = 0u; q < XV / 2u; ++q)                                                                        \
+            xh[q] = uvec4(packHalf2x16(vec2(R.x[2u * q].x, R.x[2u * q + 1u].x)), packHalf2x16(vec2(R.x[2u * q].z, R.x[2u * q + 1u].z)), \
+                          packHalf2x16(vec2(R.x[2u * q].y, R.x[2u * q + 1u].y)), packHalf2x16(vec2(R.x[2u * q].w, R.x[2u * q + 1u].w))); \
+        barrier(); /* the previous step's products have read the stage */                                                     \
+        const uint o = WT0 + wr * LD + 4u * wj;                                                                               \
+        pool[o] = h[0];                                                                                                       \
+        pool[o + 1u] = h[1];                                                                                                  \
+        pool[o + 2u] = h[2];                                                                                                  \
+        pool[o + 3u] = h[3];                                                                                                  \
+        EFF_STORE                                                                                                             \
+        const uint ox = XT0 + xe * LD + (XV / 2u) * xq;                                                                       \
+        [[unroll]] for (uint q = 0u; q < XV / 2u; ++q) pool[ox + q] = xh[q];                                                  \
+        barrier();                                                                                                            \
+    }
+    // the stage's products: 4 x 16 values into zeroed group tiles, the A / B fragments of the next 16 loaded before the products of
+    // these; then the group tiles times the rows' scales into the output tiles.  NT2: both 16-entry sub-tiles (else the first only)
+#define MMA_LOAD(A, B, KK, NTN)                                                                                               \
+    {                                                                                                                         \
+        [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)                                                                          \
+            coopMatLoad(A[mt], pool, WT0 + (32u * wm + 16u * mt) * LD + 2u * (KK), LD, gl_CooperativeMatrixLayoutRowMajor);  \
+        [[unroll]] for (uint nt = 0u; nt < NTN; ++nt)                                                                         \
+            coopMatLoad(B[nt], pool, XT0 + (ESG * wn + 16u * nt) * LD + 2u * (KK), LD, gl_CooperativeMatrixLayoutColumnMajor); \
+    }
+#if Q4S_FOLD
+#define GACC acc
+#else
+#define GACC g
+#endif
+#define MMA_DO(A, B, NTN)                                                                                                     \
+    [[unroll]] for (uint nt = 0u; nt < NTN; ++nt)                                                                             \
+        [[unroll]] for (uint mt = 0u; mt < 2u; ++mt) GACC[mt][nt] = coopMatMulAdd(A[mt], B[nt], GACC[mt][nt]);
+#if Q4S_FOLD
+#define G_INIT(NTN)
+#define G_SCALE(NTN)
+#else
+#define G_INIT(NTN)                                                                                                           \
+        CMF g[2][NTN];                                                                                                        \
+        [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)                                                                          \
+            [[unroll]] for (uint nt = 0u; nt < NTN; ++nt) g[mt][nt] = CMF(0.0);
+#define G_SCALE(NTN)                                                                                                          \
+        [[unroll]] for (uint mt = 0u; mt < 2u; ++mt) {                                                                        \
+            float ev[8];                                                                                                      \
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) ev[i] = effs[32u * wm + 16u * mt + er[i]];                              \
+            [[unroll]] for (uint nt = 0u; nt < NTN; ++nt)                                                                     \
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) acc[mt][nt][i] = fma(ev[i], g[mt][nt][i], acc[mt][nt][i]);         \
+        }
+#endif
+#define PRODUCTS(NTN)                                                                                                         \
+    {                                                                                                                         \
+        G_INIT(NTN)                                                                                                           \
+        CMA A0[2], A1[2];                                                                                                     \
+        CMB B0[NTN], B1[NTN];                                                                                                 \
+        MMA_LOAD(A0, B0, 0u, NTN)                                                                                             \
+        MMA_LOAD(A1, B1, 1u, NTN)                                                                                             \
+        MMA_DO(A0, B0, NTN)                                                                                                   \
+        MMA_LOAD(A0, B0, 2u, NTN)                                                                                             \
+        MMA_DO(A1, B1, NTN)                                                                                                   \
+        MMA_LOAD(A1, B1, 3u, NTN)                                                                                             \
+        MMA_DO(A0, B0, NTN)                                                                                                   \
+        MMA_DO(A1, B1, NTN)                                                                                                   \
+        G_SCALE(NTN)                                                                                                          \
+    }
+
+    if (code == 7) barrier();   // the E8P table
+    Raw r0;
+    LOAD_STEP(r0, 0u)
+    for (uint s = 0u; s < ns; ++s) {   // the next step's loads are in flight while this step's products run
+        STAGE_STEP(r0, s)
+        LOAD_STEP(r0, s + 1u)
+#if Q4S_FOLD
+        if (nlive > 48) PRODUCTS(4u)
+        else if (nlive > 32) PRODUCTS(3u)
+        else
+#endif
+        if (nlive > 16) PRODUCTS(2u)
+        else if (nlive > 0) PRODUCTS(1u)
+    }
+    barrier();   // the pool is free: the output tiles that cannot go straight out go through it
+
+    [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
+        [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) {
+            const uint el = ESG * wn + 16u * nt;   // the tile's first entry in the workgroup
+            const uint rl = n0 + 32u * wm + 16u * mt;
+            if (int(el) >= int(nrows) || rl >= N) continue;
+#if Q4S_DN
+            const bool direct = (pc.flags & 2) == 0;
+#else
+            const bool direct = true;
+#endif
+            if (direct && el + 16u <= nrows && rl + 16u <= N) {   // element (row n, entry e) at e * N + n
+                coopMatStore(acc[mt][nt], FOUT(pc.y + uint64_t(row0 + el) * uint64_t(N) * 4ul).f, rl, N,
+                             gl_CooperativeMatrixLayoutColumnMajor);
+            } else {
+                coopMatStore(acc[mt][nt], pool, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);   // [entry][row], 16 floats a column
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                for (uint i = lane; i < 256u; i += 32u) {
+                    const uint ec = i >> 4u, rr = i & 15u;
+                    if (el + ec >= nrows || rl + rr >= N) continue;
+                    uint orow = row0 + el + ec;
+#if Q4S_DN
+                    if ((pc.flags & 2) != 0) orow = uint(I32s(pc.ent + uint64_t(orow) * 4ul).v);
+#endif
+                    FOUT(pc.y + (uint64_t(orow) * uint64_t(N) + uint64_t(rl + rr)) * 4ul).f[0] = uintBitsToFloat(pool[sg * 64u + (i >> 2u)][i & 3u]);
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+            }
+        }
+}
