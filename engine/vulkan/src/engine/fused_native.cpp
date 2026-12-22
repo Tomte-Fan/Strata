@@ -73,6 +73,30 @@ Pipeline h11_pipe() {
     return p;
 }
 
+// The format's own module (iq_mmq_h11.comp -DH11_FMT=<type>: one decode compiled, the codebook array that format's size,
+// so three workgroups a WGP fit in an RX 7000's shared memory where the generic module's 16 KB codebook let two), or the
+// generic h11_pipe() where there is none.  The same bits (vk-fused compares it with the walk's generic module).
+// STRATA_VK_H11_FMT=0 keeps the generic module.
+Pipeline h11_fmt_pipe(int fmt) {
+    static const bool on = [] { const char* e = std::getenv("STRATA_VK_H11_FMT"); return !(e && e[0] == '0'); }();
+    const Pipeline g = h11_pipe();
+    if (!on || !g || fmt < 0 || fmt >= 64) return g;
+    static std::mutex mu;
+    static Pipeline cache[64] = {};
+    static bool tried[64] = {};
+    std::lock_guard<std::mutex> lk(mu);
+    if (!tried[fmt]) {
+        tried[fmt] = true;
+        const std::string name = "iq_mmq_h11_f" + std::to_string(fmt);
+        for (int i = 0; i < shader_count(); ++i)
+            if (name == shader_info(i).name) {
+                cache[fmt] = find_pipe(name.c_str(), false);
+                break;
+            }
+    }
+    return cache[fmt] ? cache[fmt] : g;
+}
+
 void fail(const char* what, const char* why) {
     std::fprintf(stderr, "vulkan fused experts: %s: %s\n", what, why);
     std::exit(1);
@@ -201,14 +225,14 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                        uint32_t(g.up_off), 2, int32_t(n_embd / 32 * 36), int32_t(n_embd), n_expert,
                        addr_of(xa, "experts_native: xa"), addr_of(ha, "experts_native: ha"), range};
         grid.x = uint32_t(n_ff / 64);
-        launched("experts_native/gu", dispatch((Stream) stream, h, &pc, sizeof pc, binds, 4, grid, Grid{256, 1, 1}));
+        launched("experts_native/gu", dispatch((Stream) stream, h11_fmt_pipe(g.gu_type), &pc, sizeof pc, binds, 4, grid, Grid{256, 1, 1}));
     }
     {   // down: H's rows in, Dm's rows out
         const PcMmq pc{g.d_type, int32_t(n_ff / 32), int32_t(n_embd), int32_t(n_ff), uint32_t(g.d_row),
                        uint32_t(g.down_off), 3, int32_t(n_ff / 32 * 36), int32_t(n_embd), n_expert,
                        addr_of(ha, "experts_native: ha"), addr_of(dm, "experts_native: dm"), range};
         grid.x = uint32_t(n_embd / 128);
-        launched("experts_native/down", dispatch((Stream) stream, h, &pc, sizeof pc, binds, 4, grid, Grid{256, 1, 1}));
+        launched("experts_native/down", dispatch((Stream) stream, h11_fmt_pipe(g.d_type), &pc, sizeof pc, binds, 4, grid, Grid{256, 1, 1}));
     }
 }
 
