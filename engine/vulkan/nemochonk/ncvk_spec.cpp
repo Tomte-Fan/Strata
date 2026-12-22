@@ -71,6 +71,8 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     bool used_look = false, used_mtp = false;
     if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
         used_look = true;
+    } else if (m && max_win > 0 && m->gate_on && m->since_plain >= 64) {
+        k = 0;  // a plain step after 64 cycles without one: plain_ms stays measured (else slow cold first steps could hold the gate open)
     } else if (m && max_win > 0 && m->gate_on && m->gain < 0.0 && m->win_ratio() > m->gate_ratio && (++m->gated & 7u) != 0) {
         k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th cycle still drafts)
         ++st.mtp_gated;
@@ -99,6 +101,7 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     }
     const double tv0 = now_s();
     st.t_draft += tv0 - td0;
+    if (m) m->since_plain = k == 0 ? 0 : m->since_plain + 1;
     if (k == 0) {  // no draft: a plain decode step
         E.forward(&y, 1, nullptr, 1);
         const int32_t y0 = y;
