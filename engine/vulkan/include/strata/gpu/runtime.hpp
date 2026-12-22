@@ -61,6 +61,10 @@ inline constexpr unsigned kHostRegisterReadOnly = 8;
 inline constexpr unsigned kEventDefault = 0;
 inline constexpr unsigned kEventBlockingSync = 1;
 inline constexpr unsigned kEventDisableTiming = 2;
+// A timing-only event (STRATA_PREFILL_TIMING's marks): its record writes a GPU timestamp into the stream's open command
+// buffer and does NOT submit; elapsed / query / synchronize submit the stream first.  For events that only time a stream:
+// a wait on one from another stream blocks the host (runtime.cpp, kWaitEvent).  STRATA_VK_LAZY_MARKS=0: an ordinary event.
+inline constexpr unsigned kEventLazyTiming = 0x100;
 inline constexpr unsigned kStreamNonBlocking = 1;
 
 struct Caps {

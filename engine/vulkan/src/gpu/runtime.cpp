@@ -1002,6 +1002,10 @@ struct EventImpl {
     VkSemaphore tsem = VK_NULL_HANDLE;
     uint64_t tval = 0;
     VkQueue tq = VK_NULL_HANDLE;   // the queue of the last record (a record on another queue waits for it first)
+    // kEventLazyTiming: the record is a timestamp in `lazy_st`'s open command buffer (no submit, no signal); whoever reads
+    // the event submits that stream first
+    bool lazy = false;
+    StreamImpl* lazy_st = nullptr;
 };
 
 struct StreamImpl {
@@ -3290,6 +3294,7 @@ bool record_fill(StreamImpl* s, const Rec& r) {
 }
 
 void submit_stream(StreamImpl* s, bool force);   // below
+bool lazy_landed(EventImpl* e, bool wait);          // below, with the events
 
 // STRATA_VK_GPU_EVENTS=0: the fence path (every cross-stream wait blocks the host until the event's work is done)
 bool gpu_events() {
@@ -3800,6 +3805,12 @@ Error exec_rec_inner(StreamImpl* s, const Rec& r) {
             if (r.fn) r.fn(r.fn_arg);
             return kSuccess;
         case Rec::kWaitEvent:
+            if (r.event != nullptr && r.event->lazy && r.event->recorded && r.event->lazy_st != nullptr) {
+                // a timing-only event carries no GPU signal: the host waits for its stamp (never on the prompt's path)
+                submit_stream(s);
+                if (r.event->lazy_st != s) lazy_landed(r.event, true);
+                return kSuccess;
+            }
             if (r.event != nullptr && r.event->tsem != VK_NULL_HANDLE && r.event->cap_owner == nullptr) {
                 // an eager record (gpu_events): the next submit of this stream waits for its value on the GPU; the
                 // work recorded so far goes first, in its own segment, so it does not wait
@@ -4675,6 +4686,20 @@ Error event_create(Event* e, unsigned flags) {
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
     auto* ev = new EventImpl();
     ev->timing = (flags & kEventDisableTiming) == 0;
+    // STRATA_PREFILL_TIMING=1 recorded each of its marks as an event of its own, and an event record is a queue submit
+    // here (60-70 us on an RX 9070 XT whose expert arena is in GTT): ~6,900 of the 8,955 compute submits of a 16K Qwen4
+    // prompt were marks, and the expert issuer thread waited behind them for the shared locks (its "host staging" 382 ms
+    // with the marks, 12 ms without).  A lazy mark is a timestamp in the open command buffer.  STRATA_VK_LAZY_MARKS=0: as before.
+    // Default on RDNA4 (RADV's "GFX12" names) only: on an RX 9070 XT every stage matched the eager marks but that staging
+    // and the prompt ran 5213 -> 5418 tok/s with the marks on (16K, 2026-12-22).  An RX 7900 XTX streams no expert here
+    // and was not faster (5490 eager, 5442 lazy).  On an RX 6900 XT the lazy GDN split was wrong (conv+gates 503 /
+    // recurrence 155 ms against 105 / 559, the sum the same, cause not found).  STRATA_VK_LAZY_MARKS=1 / 0 forces it.
+    static const bool lazy_ok = [] {
+        const char* v = std::getenv("STRATA_VK_LAZY_MARKS");
+        if (v && v[0] != '\0') return v[0] != '0';
+        return std::strstr(impl::g_rt.props.deviceName, "GFX12") != nullptr;
+    }();
+    ev->lazy = lazy_ok && ev->timing && (flags & kEventLazyTiming) != 0;
     *e = ev;
     return kSuccess;
 }
@@ -4710,6 +4735,23 @@ Error event_record(Event e, Stream s) {
         return kSuccess;
     }
     e->cap_owner = nullptr;
+    if (e->lazy && e->fence == VK_NULL_HANDLE && e->tsem == VK_NULL_HANDLE) {
+        // a timing-only event: the stamp after everything recorded on the stream so far, in the same command buffer
+        if (e->qp == VK_NULL_HANDLE) e->qp = impl::take_qpool(1);
+        if (e->qp != VK_NULL_HANDLE) {
+            VkCommandBuffer cb = impl::cur_cb(&st);
+            vkCmdResetQueryPool(cb, e->qp, 0, 1);
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
+                                 0, nullptr, 0, nullptr);
+            vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, e->qp, 0);
+            e->stamped = true;
+            e->lazy_st = &st;
+            e->when = std::chrono::steady_clock::now();
+            e->recorded = true;
+            return kSuccess;
+        }
+        e->lazy = false;   // no query pool: an ordinary event from here on
+    }
     if (impl::gpu_events() && e->fence == VK_NULL_HANDLE) {
         // GPU-side: the stream's next submit (made now) signals the event's timeline at the next value, after
         // everything recorded on the stream so far
@@ -4791,8 +4833,21 @@ Error event_record(Event e, Stream s) {
     return kSuccess;
 }
 
+namespace impl {
+// a lazy timing event's stamp: its stream's open work submitted now, then that stream's submits retired (wait) or
+// polled.  Not the query's availability: the pool still holds the last record's stamp until the reset in the new one runs.
+bool lazy_landed(EventImpl* e, bool wait) {
+    StreamImpl* st = e->lazy_st;
+    submit_stream(st);
+    drain_stream(st, wait);
+    std::lock_guard<std::recursive_mutex> lk(st->mu);
+    return st->outstanding.empty();
+}
+}  // namespace impl
+
 Error event_query(Event e) {
     if (!e) return impl::fail(kErrorInvalidValue);
+    if (e->lazy && e->recorded && e->lazy_st != nullptr) return impl::lazy_landed(e, false) ? kSuccess : kNotReady;
     if (e->recorded && e->tsem != VK_NULL_HANDLE && e->cap_owner == nullptr && e->fence == VK_NULL_HANDLE)
         return impl::ev_done(e) ? kSuccess : kNotReady;
     if (!e->recorded || !e->fence) return kSuccess;   // never recorded (or captured): trivially "complete"
@@ -4801,6 +4856,11 @@ Error event_query(Event e) {
 
 Error event_synchronize(Event e) {
     if (!e) return impl::fail(kErrorInvalidValue);
+    if (e->lazy && e->recorded && e->lazy_st != nullptr) {
+        impl::g_rt.n_syncs.fetch_add(1);
+        impl::lazy_landed(e, true);
+        return kSuccess;
+    }
     if (e->recorded && e->tsem != VK_NULL_HANDLE && e->cap_owner == nullptr && e->fence == VK_NULL_HANDLE) {
         impl::g_rt.n_syncs.fetch_add(1);
         impl::ev_wait_host(e);
@@ -4817,6 +4877,8 @@ Error event_elapsed_ms(float* ms, Event a, Event b) {
     if (!ms || !a || !b) return impl::fail(kErrorInvalidValue);
     if (!a->recorded || !b->recorded || !a->timing || !b->timing) return impl::fail(kErrorUnsupported);
     if (!impl::g_ready) return impl::fail(kErrorUnsupported);
+    for (EventImpl* x : {a, b})
+        if (x->lazy && x->lazy_st != nullptr) impl::lazy_landed(x, true);
     if (a->fence) vkprof_wait(impl::g_rt.dev, 1, &a->fence, VK_TRUE, UINT64_MAX);
     if (b->fence) vkprof_wait(impl::g_rt.dev, 1, &b->fence, VK_TRUE, UINT64_MAX);
     impl::ev_wait_host(a);
