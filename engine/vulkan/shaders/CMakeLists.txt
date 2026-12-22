@@ -196,7 +196,7 @@ set(STRATA_SHADER_SOURCES
 )
 # the Qwen4 .strata (Q4S) experts' kernels (src/engine/q4s.cpp): a q4_lite build with STRATA_HAVE_Q4S only
 if(STRATA_HAVE_Q4S_BUILD)
-  list(APPEND STRATA_SHADER_SOURCES q4s_gemv.comp q4s_act.comp q4s_mm.comp q4s_mm_d2.comp)
+  list(APPEND STRATA_SHADER_SOURCES q4s_gemv.comp q4s_act.comp q4s_mm.comp q4s_mm_d2.comp q4s_mm2.comp)
   set(q4s_mm_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q4s_mm_fetch.glsl")
   set(q4s_mm_d2_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q4s_mm_fetch.glsl")
 endif()
@@ -291,7 +291,8 @@ set(STRATA_DEFINE_VARIANTS "mmvq_lds\;mmvq\;-DMMVQ_LDS=1" "mmvq_multi\;mmvq\;-DM
     "iq_mmq_h11_p18\;iq_mmq_h11\;-DH11_PFMT=18" "iq_mmq_h11_p20\;iq_mmq_h11\;-DH11_PFMT=20" "iq_mmq_h11_p21\;iq_mmq_h11\;-DH11_PFMT=21" "iq_mmq_h11_p22\;iq_mmq_h11\;-DH11_PFMT=22" "iq_mmq_h11_p23\;iq_mmq_h11\;-DH11_PFMT=23" "iq_mmq_h11_p42\;iq_mmq_h11\;-DH11_PFMT=42")
 if(STRATA_HAVE_Q4S_BUILD)   # q4s_gemv.comp's down rows, q4s_act.comp's FWHT-128
   list(APPEND STRATA_DEFINE_VARIANTS "q4s_gemv_dn\;q4s_gemv\;-DQ4S_DN=1" "q4s_fwht\;q4s_act\;-DQ4S_FWHT=1" "q4s_act_t\;q4s_act\;-DQ4S_ACT_TILES=1" "q4s_mm_dn\;q4s_mm\;-DQ4S_DN=1"
-       "q4s_mm_d2_dn\;q4s_mm_d2\;-DQ4S_DN=1")
+       "q4s_mm_d2_dn\;q4s_mm_d2\;-DQ4S_DN=1" "q4s_mm2_dn\;q4s_mm2\;-DQ4S_DN=1"
+       "q4s_mm2f\;q4s_mm2\;-DQ4S_FOLD=1" "q4s_mm2f_dn\;q4s_mm2\;-DQ4S_CFG=3")
 endif()
 foreach(entry ${STRATA_DEFINE_VARIANTS})
   list(GET entry 0 vname)
