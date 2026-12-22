@@ -115,6 +115,15 @@ struct MtpState {
 bool mtp_load(Engine& E, const std::string& path);
 // the prompt through the trunk with the window catch-up of its last W positions and h_prev; then the request's context rows
 void mtp_forward_prompt(Engine& E, const int32_t* ids, int n);
+// the same in pieces, for a caller that runs the prompt's chunks itself (the server): begin sets the chunk hook (Engine::chunk_cb) for
+// the prompt ids[0..n) whose first `reused` positions are already in the trunk's state; have_prev: the window and h_prev hold the state
+// after position reused - 1 (a checkpoint's copy), else the window starts empty at `reused`.  Then the prompt's chunks, then end (the
+// hook off, the request's context rows) or abort (the hook off: a stopped prompt)
+void mtp_prompt_begin(Engine& E, const int32_t* ids, int n, int reused, bool have_prev);
+void mtp_prompt_end(Engine& E, const int32_t* ids, int n);
+void mtp_prompt_abort(Engine& E);
+// the cells that wait (mtp_defer_cell) into the window now: afterwards mpos == the trunk's position - 1 (a checkpoint copies the window)
+void mtp_flush(Engine& E);
 // the K / V of N (token, hidden) pairs into window cells mpos.. (commit: mpos += N)
 void mtp_forward_batch(Engine& E, const int32_t* tok, const float* hidden, int N, bool commit);
 // the same for one cell, later: it goes in with the next batch, draft or prompt (a plain step's cell costs no launch of its own)

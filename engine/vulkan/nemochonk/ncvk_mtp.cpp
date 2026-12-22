@@ -487,23 +487,37 @@ static void forward_cells(Engine& E, MtpState& m, const int32_t* tok, const floa
     }
 }
 
-void mtp_forward_prompt(Engine& E, const int32_t* ids, int n) {
+void mtp_prompt_begin(Engine& E, const int32_t* ids, int n, int reused, bool have_prev) {
     MtpState& m = *E.mtp;
-    m.reset_ring(0);
+    if (!have_prev) m.reset_ring(reused);
     m.pend_tok.clear();
-    m.have_prev = false;
+    m.have_prev = have_prev;
     m.pr_ids = ids;
     m.pr_n = n;
     E.chunk_cb = [&E](int pos0, int c) { prefill_tail(E, *E.mtp, pos0, c); };
+}
+
+void mtp_prompt_abort(Engine& E) {
+    E.chunk_cb = nullptr;
+    E.mtp->pr_ids = nullptr;
+}
+
+void mtp_prompt_end(Engine& E, const int32_t* ids, int n) {
+    mtp_prompt_abort(E);
+    begin_request(E, *E.mtp, ids, n);
+}
+
+void mtp_flush(Engine& E) { flush_cells(E, *E.mtp); }
+
+void mtp_forward_prompt(Engine& E, const int32_t* ids, int n) {
+    mtp_prompt_begin(E, ids, n, 0, false);
     try {
         E.forward(ids, n, nullptr, 1);
     } catch (...) {
-        E.chunk_cb = nullptr;
+        mtp_prompt_abort(E);
         throw;
     }
-    E.chunk_cb = nullptr;
-    m.pr_ids = nullptr;
-    begin_request(E, m, ids, n);
+    mtp_prompt_end(E, ids, n);
 }
 
 void mtp_note_tokens(Engine& E, const int32_t* toks, int n) {

@@ -49,6 +49,129 @@ int Look::propose(int32_t y_cur, int max_k, int32_t* out) const {
     return k;
 }
 
+void SpecRun::begin(const int32_t* prompt, int n, int32_t y0, bool mtp) {
+    m = mtp ? E.mtp : nullptr;
+    // h_prev after a one-row step: the decode step leaves its final hidden row unrotated in hfin when the lm_head takes the fused rotation
+    const Tensor& lmw = E.T("output.weight");
+    hfin_raw1 = !lmw.fwht || gemv_fwht_shape(lmw.code, lmw.cols, false);
+    y = y0;
+    lk.reset(prompt, n);
+    lk.append(&y, 1);
+    if (m) mtp_note_tokens(E, &y, 1);
+}
+
+int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
+    const int32_t EOS = so.eos;
+    int32_t chain[Engine::kHistSlots], vt[Engine::kHistSlots];
+    ++st.cycles;
+    const double td0 = now_s();
+    const int max_win = std::min(std::min(std::min(so.max_window, max_rows), Engine::kHistSlots) - 1, budget - 1);
+    const int eff_d = m ? std::max(1, std::min(m->max_depth, max_win)) : 0;
+    int k = max_win > 0 ? lk.propose(y, max_win, chain) : 0;
+    bool used_look = false, used_mtp = false;
+    if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
+        used_look = true;
+    } else if (m && max_win > 0 && m->gate_on && m->gain < 0.0 && m->win_ratio() > m->gate_ratio && (++m->gated & 7u) != 0) {
+        k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th cycle still drafts)
+        ++st.mtp_gated;
+    } else if (m && max_win > 0) {
+        // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain.
+        // Policy 1 runs it only as deep as the time model could use it (every 32nd cycle the whole depth: the times stay measured).
+        int dd = eff_d;
+        if (m->policy == 1 && m->adapt && ((m->cycles + 1) & 31u) != 0) dd = std::min(eff_d, std::max(1, m->useful_depth()));
+        mtp_draft(E, y, dd);
+        m->mpos += 1;  // step 0's cell (y_cur, h_prev) is committed
+        k = 0;
+        chain[k++] = m->res_h[0].tok;
+        for (int d = 1; d < dd; ++d) {
+            if (m->res_h[d - 1].tok == EOS || m->res_h[d - 1].prob < m->dcut) break;
+            chain[k++] = m->res_h[d].tok;
+        }
+        if (m->policy == 1 && (++m->cycles & 31u) != 0) {  // (every 32nd cycle keeps the whole cut chain: the window times stay measured)
+            float pr[MtpState::kMaxDepth];
+            for (int d = 0; d < k; ++d) pr[d] = m->res_h[d].prob;
+            k = m->choose_k(pr, k);
+        }
+        used_mtp = true;
+        st.mtp_steps += static_cast<uint64_t>(dd);
+    } else {
+        k = 0;
+    }
+    const double tv0 = now_s();
+    st.t_draft += tv0 - td0;
+    if (k == 0) {  // no draft: a plain decode step
+        E.forward(&y, 1, nullptr, 1);
+        const int32_t y0 = y;
+        y = E.next_token_greedy();
+        em[0] = y;
+        lk.append(&y, 1);
+        if (m) {
+            mtp_note_tokens(E, &y, 1);
+            if (!used_mtp) mtp_defer_cell(E, y0, m->h_prev);  // the cell (y_cur, h_prev) (a draft step 0 wrote it), then h_prev
+            if (hfin_raw1) E.q.memcpy(m->h_prev, E.hfin, static_cast<size_t>(E.D) * 4);
+            else m = nullptr;  // (no unrotated row to continue from: LOOK only from here)
+        }
+        ++st.plain_steps;
+        ++st.emitted;
+        const double dt = now_s() - tv0;
+        if (m) m->note_window(1, 1e3 * dt);
+        if (used_mtp) {  // (E.mtp: m is null here when the step above had no unrotated row)
+            ++st.mtp_plain;
+            E.mtp->gain = 0.9 * E.mtp->gain - 0.1 * 1e3 * (tv0 - td0);  // the draft time, nothing saved
+        }
+        st.t_verify += dt;
+        st.win_ms[1] += 1e3 * dt;
+        ++st.win_n[1];
+        return 1;
+    }
+    const int T = k + 1;
+    vt[0] = y;
+    for (int i = 0; i < k; ++i) vt[i + 1] = chain[i];
+    E.verify(vt, T);
+    int n_acc = 0;
+    while (n_acc < k && E.am_h[n_acc] == chain[n_acc]) ++n_acc;
+    for (int j = 0; j < n_acc; ++j) if (chain[j] == EOS) { n_acc = j; break; }
+    if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
+    const double tp = now_s();
+    st.t_verify += tp - tv0;
+    st.win_ms[T] += 1e3 * (tp - tv0);
+    if (m) m->note_window(T, 1e3 * (tp - tv0));
+    if (used_mtp) m->gain = 0.9 * m->gain + 0.1 * ((n_acc + 1) * m->plain_ms() - 1e3 * (tp - td0));
+    ++st.win_n[T];
+    ++st.windows;
+    st.drafted += static_cast<uint64_t>(k);
+    st.accepted += static_cast<uint64_t>(n_acc);
+    if (used_mtp) {
+        ++st.mtp_cycles; st.mtp_drafted += static_cast<uint64_t>(k); st.mtp_accepted += static_cast<uint64_t>(n_acc);
+        for (int d = 0; d < k && d <= n_acc && d < 8; ++d) {
+            const int pb = std::max(0, std::min(9, static_cast<int>(m->res_h[d].prob * 10.f)));
+            ++st.d_tried[d]; ++st.p_tried[pb];
+            if (d < n_acc) { ++st.d_acc[d]; ++st.p_acc[pb]; }
+            m->note_draft(m->res_h[d].prob, d < n_acc);
+        }
+    }
+    if (used_look) { ++st.look_cycles; st.look_drafted += static_cast<uint64_t>(k); st.look_accepted += static_cast<uint64_t>(n_acc); }
+    E.rollback(n_acc);
+    // the accepted drafts (none is EOS: the accept stops before one) and the window's next token (the bonus): n_acc + 1 <= budget tokens
+    for (int j = 0; j < n_acc; ++j) em[j] = chain[j];
+    const int32_t bonus = E.am_h[n_acc];
+    em[n_acc] = bonus;
+    st.emitted += static_cast<uint64_t>(n_acc) + 1;
+    if (n_acc > 0) lk.append(chain, n_acc);
+    lk.append(&bonus, 1);
+    if (m) {
+        // the drafter's window: the accepted cells (draft j, the trunk's hidden row j), h_prev = the trunk's row n_acc
+        if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
+        mtp_note_tokens(E, &bonus, 1);
+        if (used_look) mtp_forward_batch(E, &y, m->h_prev, 1, true);  // (LOOK skipped step 0, which writes the cell (y_cur, h_prev))
+        if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
+        E.q.memcpy(m->h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
+    }
+    y = bonus;
+    st.t_post += now_s() - tp;
+    return n_acc + 1;
+}
+
 int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, std::vector<int32_t>& out, bool use_spec, Look& lk, SpecStats& st,
                   const SpecOpts& so, double* t_prefill) {
     const int32_t EOS = so.eos;
@@ -75,127 +198,12 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
         }
         return static_cast<int>(out.size());
     }
-    MtpState* m = mtp ? E.mtp : nullptr;
-    // h_prev after a one-row step: the decode step leaves its final hidden row unrotated in hfin when the lm_head takes the fused rotation
-    const Tensor& lmw = E.T("output.weight");
-    const bool hfin_raw1 = !lmw.fwht || gemv_fwht_shape(lmw.code, lmw.cols, false);
-    lk.reset(prompt.data(), static_cast<int>(prompt.size()));
-    lk.append(&y, 1);
-    if (m) mtp_note_tokens(E, &y, 1);
-    int32_t chain[Engine::kHistSlots], vt[Engine::kHistSlots];
-    while (static_cast<int>(out.size()) < max_new && y != EOS) {
-        ++st.cycles;
-        const int budget = max_new - static_cast<int>(out.size());
-        const double td0 = now_s();
-        const int max_win = std::min(std::min(so.max_window, Engine::kHistSlots) - 1, budget - 1);
-        const int eff_d = m ? std::max(1, std::min(m->max_depth, max_win)) : 0;
-        int k = max_win > 0 ? lk.propose(y, max_win, chain) : 0;
-        bool used_look = false, used_mtp = false;
-        if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
-            used_look = true;
-        } else if (m && max_win > 0 && m->gate_on && m->gain < 0.0 && m->win_ratio() > m->gate_ratio && (++m->gated & 7u) != 0) {
-            k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th cycle still drafts)
-            ++st.mtp_gated;
-        } else if (m && max_win > 0) {
-            // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain.
-            // Policy 1 runs it only as deep as the time model could use it (every 32nd cycle the whole depth: the times stay measured).
-            int dd = eff_d;
-            if (m->policy == 1 && m->adapt && ((m->cycles + 1) & 31u) != 0) dd = std::min(eff_d, std::max(1, m->useful_depth()));
-            mtp_draft(E, y, dd);
-            m->mpos += 1;  // step 0's cell (y_cur, h_prev) is committed
-            k = 0;
-            chain[k++] = m->res_h[0].tok;
-            for (int d = 1; d < dd; ++d) {
-                if (m->res_h[d - 1].tok == EOS || m->res_h[d - 1].prob < m->dcut) break;
-                chain[k++] = m->res_h[d].tok;
-            }
-            if (m->policy == 1 && (++m->cycles & 31u) != 0) {  // (every 32nd cycle keeps the whole cut chain: the window times stay measured)
-                float pr[MtpState::kMaxDepth];
-                for (int d = 0; d < k; ++d) pr[d] = m->res_h[d].prob;
-                k = m->choose_k(pr, k);
-            }
-            used_mtp = true;
-            st.mtp_steps += static_cast<uint64_t>(dd);
-        } else {
-            k = 0;
-        }
-        const double tv0 = now_s();
-        st.t_draft += tv0 - td0;
-        if (k == 0) {  // no draft: a plain decode step
-            E.forward(&y, 1, nullptr, 1);
-            const int32_t y0 = y;
-            y = E.next_token_greedy();
-            out.push_back(y);
-            lk.append(&y, 1);
-            if (m) {
-                mtp_note_tokens(E, &y, 1);
-                if (!used_mtp) mtp_defer_cell(E, y0, m->h_prev);  // the cell (y_cur, h_prev) (a draft step 0 wrote it), then h_prev
-                if (hfin_raw1) E.q.memcpy(m->h_prev, E.hfin, static_cast<size_t>(E.D) * 4);
-                else m = nullptr;  // (no unrotated row to continue from: LOOK only from here)
-            }
-            ++st.plain_steps;
-            ++st.emitted;
-            const double dt = now_s() - tv0;
-            if (m) m->note_window(1, 1e3 * dt);
-            if (used_mtp) {  // (E.mtp: m is null here when the step above had no unrotated row)
-                ++st.mtp_plain;
-                E.mtp->gain = 0.9 * E.mtp->gain - 0.1 * 1e3 * (tv0 - td0);  // the draft time, nothing saved
-            }
-            st.t_verify += dt;
-            st.win_ms[1] += 1e3 * dt;
-            ++st.win_n[1];
-            continue;
-        }
-        const int T = k + 1;
-        vt[0] = y;
-        for (int i = 0; i < k; ++i) vt[i + 1] = chain[i];
-        E.verify(vt, T);
-        int n_acc = 0;
-        while (n_acc < k && E.am_h[n_acc] == chain[n_acc]) ++n_acc;
-        for (int j = 0; j < n_acc; ++j) if (chain[j] == EOS) { n_acc = j; break; }
-        if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
-        const double tp = now_s();
-        st.t_verify += tp - tv0;
-        st.win_ms[T] += 1e3 * (tp - tv0);
-        if (m) m->note_window(T, 1e3 * (tp - tv0));
-        if (used_mtp) m->gain = 0.9 * m->gain + 0.1 * ((n_acc + 1) * m->plain_ms() - 1e3 * (tp - td0));
-        ++st.win_n[T];
-        ++st.windows;
-        st.drafted += static_cast<uint64_t>(k);
-        st.accepted += static_cast<uint64_t>(n_acc);
-        if (used_mtp) {
-            ++st.mtp_cycles; st.mtp_drafted += static_cast<uint64_t>(k); st.mtp_accepted += static_cast<uint64_t>(n_acc);
-            for (int d = 0; d < k && d <= n_acc && d < 8; ++d) {
-                const int pb = std::max(0, std::min(9, static_cast<int>(m->res_h[d].prob * 10.f)));
-                ++st.d_tried[d]; ++st.p_tried[pb];
-                if (d < n_acc) { ++st.d_acc[d]; ++st.p_acc[pb]; }
-                m->note_draft(m->res_h[d].prob, d < n_acc);
-            }
-        }
-        if (used_look) { ++st.look_cycles; st.look_drafted += static_cast<uint64_t>(k); st.look_accepted += static_cast<uint64_t>(n_acc); }
-        E.rollback(n_acc);
-        bool stop = false;
-        for (int j = 0; j < n_acc && !stop; ++j) {
-            if (static_cast<int>(out.size()) >= max_new) { stop = true; break; }
-            out.push_back(chain[j]);
-            if (chain[j] == EOS) stop = true;
-        }
-        const int32_t bonus = E.am_h[n_acc];
-        if (!stop && static_cast<int>(out.size()) < max_new) out.push_back(bonus);
-        st.emitted += static_cast<uint64_t>(n_acc) + 1;
-        if (n_acc > 0) lk.append(chain, n_acc);
-        lk.append(&bonus, 1);
-        if (m) {
-            // the drafter's window: the accepted cells (draft j, the trunk's hidden row j), h_prev = the trunk's row n_acc
-            if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
-            mtp_note_tokens(E, &bonus, 1);
-            if (used_look) mtp_forward_batch(E, &y, m->h_prev, 1, true);  // (LOOK skipped step 0, which writes the cell (y_cur, h_prev))
-            if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
-            E.q.memcpy(m->h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
-        }
-        y = bonus;
-        st.t_post += now_s() - tp;
-        if (stop) break;
+    SpecRun R(E, lk, st, so);
+    R.begin(prompt.data(), static_cast<int>(prompt.size()), y, mtp);
+    int32_t em[Engine::kHistSlots];
+    while (static_cast<int>(out.size()) < max_new && R.y != EOS) {
+        const int ne = R.cycle(max_new - static_cast<int>(out.size()), Engine::kHistSlots, em);
+        out.insert(out.end(), em, em + ne);
     }
     return static_cast<int>(out.size());
 }
