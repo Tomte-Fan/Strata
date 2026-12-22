@@ -41,6 +41,24 @@ struct SpecOpts {
     int32_t eos = 2;       // the token that ends the answer (-1: none, max_new tokens always, as the dev program's plain loop)
 };
 
+// one request's speculative greedy decoding, a cycle at a time (spec_generate, the server): begin() after the prompt, with y0 its greedy
+// token (emitted, not fed); then cycle() until the answer ends.  A cycle is a plain step or a window: it feeds y and the accepted drafts
+// and emits n_acc + 1 tokens (the accepted drafts, then the window's next token), at most `budget` and at most max_rows (the most tokens
+// it may feed: the context's room).  The drafter (mtp: E.mtp, its window filled by the prompt) is dropped when a step leaves no unrotated
+// hidden row (then m is null: LOOK only)
+struct SpecRun {
+    Engine& E;
+    Look& lk;
+    SpecStats& st;
+    const SpecOpts& so;
+    MtpState* m = nullptr;
+    bool hfin_raw1 = false;
+    int32_t y = 0;  // the last emitted token (not fed yet)
+    SpecRun(Engine& e, Look& l, SpecStats& s, const SpecOpts& o) : E(e), lk(l), st(s), so(o) {}
+    void begin(const int32_t* prompt, int n, int32_t y0, bool mtp);
+    int cycle(int budget, int max_rows, int32_t* em);
+};
+
 // greedy generation of up to max_new tokens after the prompt (EOS ends it); use_spec = false is the plain decode loop (the same entry
 // point, so the two can be compared).  t_prefill: the prompt's time (seconds).
 int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, std::vector<int32_t>& out, bool use_spec, Look& lk, SpecStats& st,

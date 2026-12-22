@@ -227,11 +227,6 @@ static int strata_entry(int argc, char** argv) {
     if (!serve) { std::fprintf(stderr, "strata-nemochonk: no command (use --serve --model PACK, --info FILE [--kv], --version)\n"); return 1; }
     if (model.empty()) { std::fprintf(stderr, "strata-nemochonk: --serve needs --model PACK\n"); return 1; }
     if (o.chunk != 0 && (o.chunk < 64 || o.chunk > 8192)) o.chunk = 0;
-    if (!o.dmtp5.empty() || o.spec) {  // (the serve loop decodes one token a step: the drafter's VRAM stays with the expert pool)
-        std::fprintf(stderr, "[ncvk] the server does not draft yet: --dmtp5 / --spec not used\n");
-        o.dmtp5.clear();
-        o.spec = false;
-    }
     o.pack = model;
     try {
         Engine E;

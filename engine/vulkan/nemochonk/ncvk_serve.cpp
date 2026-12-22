@@ -1,6 +1,9 @@
 // ncvk_serve.cpp - see ncvk_serve.hpp
 #include "ncvk_serve.hpp"
 
+#include "ncvk_mtp.hpp"
+#include "ncvk_spec.hpp"
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -17,11 +20,38 @@ struct Ckpt {
     std::vector<int> toks;      // tokens covered by the state (size == past)
     std::vector<float> blob;    // per GDP layer: ssm state, conv tails
     uint64_t used = 0;
+    // (a drafting server) the DMTP-5 drafter's state at the same position: its window (INT8 K / V and scales, 4.2 MiB at W = 8192), its
+    // position and h_prev, so a request that resumes here drafts from its first token with the whole window
+    bool has_mtp = false;
+    int mtp_mpos = 0, mtp_mpos_lo = 0;
+    std::vector<uint8_t> mtp;   // h_prev [D] f32, kc [W][256] i8, vc [W][256] i8, ks [W] f32, vs [W] f32
 };
 
 constexpr size_t kSsm = 24 * 64 * 128, kPrev = 3 * 16896;
 
-void ckpt_save(Engine& e, Ckpt& c) {
+// the drafter's part of a checkpoint (queued with the GDP copies; the caller waits).  Only a window that follows the trunk exactly: after
+// the waiting cells went in, its next cell is the trunk's last position (mpos == past - 1), h_prev that position's hidden row
+void ckpt_save_mtp(Engine& e, Ckpt& c) {
+    MtpState& m = *e.mtp;
+    mtp_flush(e);
+    c.has_mtp = m.mpos == e.past - 1;
+    if (!c.has_mtp) {
+        std::fprintf(stderr, "[ncvk] serve: the drafter's window is at %d, the trunk at %d: the checkpoint keeps no window\n", m.mpos, e.past);
+        return;
+    }
+    const size_t W = static_cast<size_t>(m.W), D = static_cast<size_t>(e.D);
+    c.mtp_mpos = m.mpos;
+    c.mtp_mpos_lo = m.mpos_lo;
+    c.mtp.resize(D * 4 + W * 512 + W * 8);
+    uint8_t* b = c.mtp.data();
+    e.q.memcpy(b, m.h_prev, D * 4);
+    e.q.memcpy(b + D * 4, m.kc, W * 256);
+    e.q.memcpy(b + D * 4 + W * 256, m.vc, W * 256);
+    e.q.memcpy(b + D * 4 + W * 512, m.ks, W * 4);
+    e.q.memcpy(b + D * 4 + W * 512 + W * 4, m.vs, W * 4);
+}
+
+void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
     const size_t n = e.gdp_S.size();
     c.blob.resize(n * (kSsm + kPrev));
     for (size_t i = 0; i < n; ++i) {
@@ -29,15 +59,30 @@ void ckpt_save(Engine& e, Ckpt& c) {
         e.q.memcpy(b, e.gdp_S[i], kSsm * 4);
         e.q.memcpy(b + kSsm, e.gdp_prev[i], kPrev * 4);
     }
+    c.has_mtp = false;
+    if (save_mtp) ckpt_save_mtp(e, c);
     e.q.wait();
 }
 
-void ckpt_restore(Engine& e, const Ckpt& c) {
+// restore_mtp: the drafter's window too (the checkpoint has one and the request drafts)
+void ckpt_restore(Engine& e, const Ckpt& c, bool restore_mtp) {
     const size_t n = e.gdp_S.size();
     for (size_t i = 0; i < n; ++i) {
         const float* b = c.blob.data() + i * (kSsm + kPrev);
         e.q.memcpy(e.gdp_S[i], b, kSsm * 4);
         e.q.memcpy(e.gdp_prev[i], b + kSsm, kPrev * 4);
+    }
+    if (restore_mtp) {
+        MtpState& m = *e.mtp;
+        const size_t W = static_cast<size_t>(m.W), D = static_cast<size_t>(e.D);
+        const uint8_t* b = c.mtp.data();
+        e.q.memcpy(m.h_prev, b, D * 4);
+        e.q.memcpy(m.kc, b + D * 4, W * 256);
+        e.q.memcpy(m.vc, b + D * 4 + W * 256, W * 256);
+        e.q.memcpy(m.ks, b + D * 4 + W * 512, W * 4);
+        e.q.memcpy(m.vs, b + D * 4 + W * 512 + W * 4, W * 4);
+        m.mpos = c.mtp_mpos;
+        m.mpos_lo = c.mtp_mpos_lo;
     }
     e.q.wait();
     e.past = static_cast<int>(c.toks.size());
@@ -109,8 +154,16 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
     const int V = e.V;
     const int tmax = e.CH;
-    std::printf("INFO engine=ncvk-serve-0 arch=nemochonk backend=vulkan gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=0 images=0 prefix_cache=%d\n",
-                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>(e.ram_bytes >> 20), so.prefix_cache ? 1 : 0);
+    // SPECULATIVE DECODING (Opts::spec, which --dmtp5 turns on): a greedy request (temperature <= 0) drafts, LOOK first, then the DMTP-5
+    // drafter when it is loaded; a verify window keeps the drafts the trunk itself would have produced, so the answer is the plain one.  A
+    // sampled request decodes one token a step as without drafting.  Only where a window gives the decode step's bits (Engine::window_exact)
+    const bool serve_spec = e.o.spec && e.window_exact();
+    const bool serve_mtp = serve_spec && e.mtp && e.mtp->loaded;
+    if (e.o.spec && !serve_spec)
+        std::fprintf(stderr, "[ncvk] serve: drafting off: the verify window is exact only when every expert is in VRAM or pinned RAM (more --ram-gib)\n");
+    std::printf("INFO engine=ncvk-serve-0 arch=nemochonk backend=vulkan gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
+                V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>(e.ram_bytes >> 20), serve_mtp ? 1 : 0,
+                so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.o.max_ctx);
     std::fflush(stdout);
 
@@ -124,9 +177,16 @@ int run_serve(Engine& e, const ServeOpts& so) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
         }
     };
-    auto add_ckpt = [&]() {
+    // save_mtp: the drafter's window follows the trunk (a drafting request): the checkpoint keeps it
+    auto add_ckpt = [&](bool save_mtp) {
         if (!so.prefix_cache || e.past < 16) return;
-        for (auto& c : cks) if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) { c.used = ++clock; return; }
+        for (auto& c : cks) {
+            if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
+                if (save_mtp && !c.has_mtp) { ckpt_save_mtp(e, c); e.q.wait(); }
+                c.used = ++clock;
+                return;
+            }
+        }
         if (static_cast<int>(cks.size()) >= so.max_ckpts) {
             size_t v = 0;
             for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
@@ -134,7 +194,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
         }
         Ckpt c;
         c.toks.assign(live.begin(), live.begin() + e.past);
-        ckpt_save(e, c);
+        ckpt_save(e, c, save_mtp);
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -174,7 +234,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 else if (k == "seed") seed = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
                 else if (k == "image") has_img = true;
-                // predict= (a draft source of the verify loop in the CUDA engine) is ignored: this engine does not draft
+                // predict= (the client's predicted output, a draft source of the CUDA engine's verify loop) is not used: LOOK finds text the
+                // answer repeats from the prompt
             }
             if (prefill_only) max_new = 0;
             std::vector<int> ids;
@@ -212,8 +273,12 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 }
             }
             const double t0 = now_s();
+            // this request drafts (greedy on a drafting server); with the DMTP-5 drafter: its window follows the prompt
+            const bool spec_req = serve_spec && temp <= 0.f;
+            const bool mtp_req = spec_req && serve_mtp;
+            const bool mtp_resume = mtp_req && best && best->has_mtp;
             if (best) {
-                ckpt_restore(e, *best);
+                ckpt_restore(e, *best, mtp_resume);
                 reused = static_cast<int>(best->toks.size());
                 const_cast<Ckpt*>(best)->used = ++clock;
                 live.resize(static_cast<size_t>(reused));  // KV beyond the resume point is about to be overwritten
@@ -228,6 +293,9 @@ int run_serve(Engine& e, const ServeOpts& so) {
 
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
+            // the drafter's window: its cells for the prompt's last W positions are written chunk by chunk (Engine::chunk_cb), h_prev follows;
+            // from a checkpoint's window when there is one, else it starts empty at the resume point
+            if (mtp_req) mtp_prompt_begin(e, ids.data(), n, reused, mtp_resume);
             int o = reused;
             bool stopped = false;
             double last_pp = t0;
@@ -238,7 +306,12 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (o + T == n) e.forward(ids.data() + o, T, nullptr, 1);  // the last chunk also computes the logits of its last row
                 else { e.prefill_chunk(ids.data() + o, T, false, 0); e.sync(); }
                 o += T;
-                if (o < n && o % 4096 == 0) { std::vector<int> save(live); live.resize(static_cast<size_t>(o)); add_ckpt(); live = std::move(save); }
+                if (o < n && o % 4096 == 0) {
+                    std::vector<int> save(live);
+                    live.resize(static_cast<size_t>(o));
+                    add_ckpt(mtp_req && e.mtp->have_prev);
+                    live = std::move(save);
+                }
                 const double nw = now_s();
                 if (nw - last_pp > 0.25 || o == n) {
                     std::printf("PP %d %d %.2f %.2f\n", o, n, (nw - t0) * 1000.0, (o - reused) / std::max(1e-9, nw - t0));
@@ -246,6 +319,10 @@ int run_serve(Engine& e, const ServeOpts& so) {
                     last_pp = nw;
                 }
                 if (stop_req()) { stopped = true; break; }
+            }
+            if (mtp_req) {
+                if (stopped) mtp_prompt_abort(e);
+                else mtp_prompt_end(e, ids.data(), n);  // (the request's context rows of the draft head)
             }
             const double pp_ms = (now_s() - t0) * 1000.0;
             if (stopped) {
@@ -255,7 +332,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 std::fflush(stdout);
                 continue;
             }
-            add_ckpt();  // end of prompt
+            add_ckpt(mtp_req);  // end of prompt
             e.fold_counters();
             const unsigned long long hits_pp = static_cast<unsigned long long>(e.n_hit - h0), look_pp = static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0);
             if (max_new == 0) {
@@ -274,21 +351,63 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int gen_cnt = 0;
             const char* finish = "length";
             const double tg0 = now_s();
-            while (gen_cnt < max_new) {
-                if (stop_req()) { finish = "stopped"; break; }
-                std::printf("T %d\n", next);
-                std::fflush(stdout);
-                ++gen_cnt;
-                if (next == 2) { finish = "stop"; break; }
-                if (gen_cnt >= max_new || e.past + 1 >= e.o.max_ctx) { finish = "length"; break; }
-                e.forward(&next, 1, nullptr, 1);
-                live.push_back(next);
-                next = pick();
+            SpecStats st;
+            bool mtp_live = false;  // (a drafting request) the drafter's window still follows the answer at the end
+            if (spec_req) {
+                // cycles of the speculative decoder (ncvk_spec.hpp): each feeds the last token and the accepted drafts and emits n_acc + 1
+                // tokens.  A window never runs past the context: max_rows is the room left, the last tokens are plain steps
+                Look lk;
+                const SpecOpts sop;
+                SpecRun R(e, lk, st, sop);
+                R.begin(ids.data(), n, next, mtp_req);
+                int32_t em[Engine::kHistSlots];
+                if (!stop_req()) {
+                    std::printf("T %d\n", next);
+                    std::fflush(stdout);
+                    ++gen_cnt;
+                    if (next == 2) finish = "stop";
+                } else {
+                    finish = "stopped";
+                }
+                while (std::strcmp(finish, "length") == 0 && gen_cnt < max_new) {
+                    if (stop_req()) { finish = "stopped"; break; }
+                    if (e.past + 1 >= e.o.max_ctx) break;
+                    const int ne = R.cycle(max_new - gen_cnt, std::min(Engine::kHistSlots, e.o.max_ctx - 1 - e.past), em);
+                    live.push_back(next);  // the last token was fed, and so were the accepted drafts; the last emitted token is not fed yet
+                    for (int i = 0; i + 1 < ne; ++i) live.push_back(em[i]);
+                    for (int i = 0; i < ne; ++i) std::printf("T %d\n", em[i]);
+                    std::fflush(stdout);
+                    gen_cnt += ne;
+                    next = em[ne - 1];
+                    if (next == 2) finish = "stop";
+                }
+                mtp_live = R.m != nullptr;
+                if (st.look_drafted || st.mtp_drafted || st.mtp_gated || st.mtp_plain)
+                    std::fprintf(stderr, "[ncvk] spec: %d tokens in %llu cycles (%llu windows, %llu plain steps), lookup %llu/%llu accepted, dmtp5 %llu/%llu accepted (%llu cycles, %llu gated, %llu then plain)\n",
+                                 gen_cnt, static_cast<unsigned long long>(st.cycles), static_cast<unsigned long long>(st.windows),
+                                 static_cast<unsigned long long>(st.plain_steps), static_cast<unsigned long long>(st.look_accepted),
+                                 static_cast<unsigned long long>(st.look_drafted), static_cast<unsigned long long>(st.mtp_accepted),
+                                 static_cast<unsigned long long>(st.mtp_drafted), static_cast<unsigned long long>(st.mtp_cycles),
+                                 static_cast<unsigned long long>(st.mtp_gated), static_cast<unsigned long long>(st.mtp_plain));
+            } else {
+                while (gen_cnt < max_new) {
+                    if (stop_req()) { finish = "stopped"; break; }
+                    std::printf("T %d\n", next);
+                    std::fflush(stdout);
+                    ++gen_cnt;
+                    if (next == 2) { finish = "stop"; break; }
+                    if (gen_cnt >= max_new || e.past + 1 >= e.o.max_ctx) { finish = "length"; break; }
+                    e.forward(&next, 1, nullptr, 1);
+                    live.push_back(next);
+                    next = pick();
+                }
             }
             const double tg_ms = (now_s() - tg0) * 1000.0;
-            add_ckpt();  // end of generation (covers the prompt and every token fed back)
+            add_ckpt(mtp_req && mtp_live);  // end of generation (covers the prompt and every token fed back)
             e.fold_counters();
-            std::printf("DONE %d %d %.2f %.2f %s 0 0 %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, reused, static_cast<unsigned long long>(e.n_hit - h0),
+            // <mtp_acc> <mtp_drafted>: the DMTP-5 drafter's drafts (as the CUDA engine's DONE); the lookup's are on stderr
+            std::printf("DONE %d %d %.2f %.2f %s %llu %llu %d %llu %llu 0 0\n", gen_cnt, n, pp_ms, tg_ms, finish, static_cast<unsigned long long>(st.mtp_accepted),
+                        static_cast<unsigned long long>(st.mtp_drafted), reused, static_cast<unsigned long long>(e.n_hit - h0),
                         static_cast<unsigned long long>(e.n_hit - h0 + e.n_miss - m0));
             std::fflush(stdout);
         }
