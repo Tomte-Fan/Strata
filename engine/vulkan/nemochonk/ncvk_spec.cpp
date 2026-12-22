@@ -57,6 +57,12 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
     int32_t y = E.next_token_greedy();
     if (t_prefill) *t_prefill = now_s() - tp0;
     out.push_back(y);
+    if (use_spec && !E.window_exact()) {  // a window would not give the decode step's bits here: plain decode, the same answer
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "[ncvk] drafting off: the verify window is exact only when every expert is in VRAM or pinned RAM (more --ram-gib)\n");
+        said = true;
+        use_spec = false;
+    }
     if (!use_spec) {
         while (static_cast<int>(out.size()) < max_new && y != EOS) {
             E.forward(&y, 1, nullptr, 1);
