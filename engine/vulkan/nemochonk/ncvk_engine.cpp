@@ -814,6 +814,12 @@ void Engine::run_block(int bi, int Tn, int) {
             if (Tn == 1 && ovl && !pw.on && mid != pre) no_barrier_next(q.s);
             state_read_rms(pre, sa, reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn);
             moe_layer(lid, Tn);
+            if (cache_check_on > 1 && !ck_admitted.empty()) {  // (NCVK_CACHE_CHECK=2) the slots admitted at this step's start, after every MoE layer
+                char where[64];
+                std::snprintf(where, sizeof where, "after the MoE of layer %d (T %d)", lid, Tn);
+                q.wait();
+                cache_check(where, &ck_admitted);
+            }
         }
         if (mid == cur) {  // dense-only block: write into the other buffer
             state_write(mid, uf, alt, w, g, Tn);
@@ -925,6 +931,7 @@ void Engine::step_begin() {
     if (promo_h) std::memset(promo_h, 0, moe_lids.size() * promo_w * sizeof(CopyEnt));
     promo_fill = 1;
     promote_step();  // (reads the last step's half of the ring)
+    if (cache_check_on > 1 && !ck_admitted.empty()) { q.wait(); cache_check("right after the admissions", &ck_admitted); }
     if (promo_pipe) {
         ring_half ^= 1;
         copy_slabs(q, promo_h, promo_n(), static_cast<uint32_t>(scratch_bytes));  // MoE layer 0's admissions (the others: moe_layer)
@@ -1167,6 +1174,7 @@ void Engine::lend_end() {
                         ed_h[g].ptr = addr(sl.ptr);
                         ed_h[g].vram = 1;
                         ls_used += 1;
+                        if (cache_check_on > 0) ck_taken.push_back(le.slot);
                         le.slot = -1;
                     } else if (pass == 1 && j >= used) {  // not taken: its expert back, unless the window put that expert elsewhere
                         const int gv = le.expert;
@@ -1188,6 +1196,55 @@ void Engine::lend_end() {
             }
     const uint64_t z[3] = {0, 0, 0};
     q.memcpy(ring_cnt + 8, z, sizeof z);  // (a window with nothing lent reads no table)
+    if (cache_check_wanted() && !ck_taken.empty()) { cache_check("lend_end", &ck_taken); ck_taken.clear(); }
+}
+
+void Engine::cache_check(const char* where, const std::vector<int>* slots_only) {
+    if (!ed_h) return;
+    q.wait();
+    static uint8_t* buf = nullptr;
+    static size_t cap = 0;
+    size_t bad = 0, checked = 0;
+    auto fail = [&](const char* what, int s, int g) {
+        if (bad++ < 8) std::fprintf(stderr, "[ncvk] CACHE-CHECK %s: slot %d (%u B) expert %d (layer %d id %d): %s\n", where, s, s >= 0 ? slots[static_cast<size_t>(s)].bytes : 0u, g, g / 512, g % 512, what);
+    };
+    std::vector<int> all;
+    if (!slots_only) { all.resize(slots.size()); for (size_t s = 0; s < slots.size(); ++s) all[s] = static_cast<int>(s); }
+    for (int s : slots_only ? *slots_only : all) {
+        const Slot& sl = slots[static_cast<size_t>(s)];
+        const int g = sl.expert;
+        if (g < 0) continue;
+        if (exp_slot[static_cast<size_t>(g)] != s) { fail("exp_slot disagrees", s, g); continue; }
+        if (exp_dev[static_cast<size_t>(g)] != sl.ptr) { fail("exp_dev disagrees", s, g); continue; }
+        if (ed_h[g].ptr != addr(sl.ptr) || ed_h[g].vram != 1) { fail("directory disagrees", s, g); continue; }
+        const uint8_t* ref = exp_host[static_cast<size_t>(g)];
+        if (!ref) continue;
+        const size_t nb = ents[static_cast<size_t>(g)].body_bytes;
+        if (nb > cap) { cap = std::max<size_t>(nb, 4u << 20); buf = halloc<uint8_t>(cap); }
+        q.memcpy(buf, sl.ptr, nb).wait();
+        ++checked;
+        if (std::memcmp(buf, ref, nb) != 0) {
+            size_t first = nb, last = 0, nd = 0;
+            for (size_t i = 0; i < nb; ++i) if (buf[i] != ref[i]) { first = std::min(first, i); last = i; ++nd; }
+            const unsigned bv = buf[first], rv = ref[first];
+            q.wait();
+            q.memcpy(buf, sl.ptr, nb).wait();  // read again: a lasting change, or a bad read
+            size_t nd2 = 0;
+            for (size_t i = 0; i < nb; ++i) nd2 += buf[i] != ref[i];
+            char msg[420];
+            std::snprintf(msg, sizeof msg, "CONTENTS DIFFER from the RAM copy: %zu bytes in [%zu, %zu] of %zu (w2_off %u), card %02x RAM %02x; read again: %zu bytes differ; "
+                          "device address 0x%llx (pool offset 0x%llx), tick %llu",
+                          nd, first, last, nb, ents[static_cast<size_t>(g)].w2_off, bv, rv, nd2,
+                          static_cast<unsigned long long>(addr(sl.ptr) + first), static_cast<unsigned long long>(addr(sl.ptr) + first - addr(slots[0].ptr)),
+                          static_cast<unsigned long long>(tick_no));
+            fail(msg, s, g);
+        }
+    }
+    if (!slots_only)
+        for (size_t g = 0; g < exp_slot.size(); ++g)
+            if (exp_slot[g] < 0 && exp_host[g] && (exp_dev[g] || ed_h[g].vram)) fail("not cached but the directory says VRAM", -1, static_cast<int>(g));
+    if (!slots_only || bad) std::fprintf(stderr, "[ncvk] CACHE-CHECK %s: %zu slots compared, %zu bad\n", where, checked, bad);
+    if (bad) throw std::runtime_error("cache check failed");
 }
 
 uint8_t* Engine::dalloc_loan(size_t n, const void* src, int group) {
@@ -1314,6 +1371,7 @@ void Engine::promote_step() {
     const double t0 = now_s();
     hist_ready = false;
     gpu::event_synchronize(ev_hist);
+    if (cache_check_wanted() && !ck_admitted.empty()) { cache_check("admitted", &ck_admitted); ck_admitted.clear(); }
     ++tick_no;
     // the last step's routing: stamp the hits, collect the misses that went through the scratch ring (their slab is in VRAM there now)
     std::vector<std::pair<int, int>> miss;  // (expert, scratch slot)
@@ -1362,6 +1420,20 @@ void Engine::promote_step() {
         exp_slot[g] = s;
         exp_dev[g] = sl.ptr;
         const uint8_t* src = scratch[0] + static_cast<size_t>(ring_base() + mk.second) * scratch_bytes;
+        if (cache_check_on > 0 && exp_host[g]) {  // (NCVK_CACHE_CHECK) the ring slot holds the expert's bytes before it is admitted
+            static uint8_t* rb = nullptr;
+            static size_t rcap = 0;
+            const size_t nb = ents[static_cast<size_t>(g)].body_bytes;
+            if (nb > rcap) { rcap = std::max<size_t>(nb, 4u << 20); rb = halloc<uint8_t>(rcap); }
+            q.memcpy(rb, src, nb).wait();
+            if (std::memcmp(rb, exp_host[g], nb) != 0) {
+                size_t first = nb, last = 0, nd = 0;
+                for (size_t i = 0; i < nb; ++i) if (rb[i] != exp_host[g][i]) { first = std::min(first, i); last = i; ++nd; }
+                std::fprintf(stderr, "[ncvk] CACHE-CHECK ring slot %d (expert %d, layer %d id %d, %s step) differs before its admission: %zu bytes in [%zu, %zu] of %zu (w2_off %u)\n",
+                             mk.second, g, g / 512, g % 512, hist_win ? "window" : "plain", nd, first, last, nb, ents[static_cast<size_t>(g)].w2_off);
+                throw std::runtime_error("cache check failed (ring)");
+            }
+        }
         if (promo_pipe) {
             CopyEnt* row = promo_h + static_cast<size_t>(g / 512) * promo_w;
             int c = 0;
@@ -1371,10 +1443,24 @@ void Engine::promote_step() {
             promo_fill = std::max(promo_fill, c + 1);
         } else {
             q.memcpy(sl.ptr, src, sl.bytes);
+            if (cache_check_on > 0 && exp_host[g]) {  // (NCVK_CACHE_CHECK) the slot right after the copy, and the ring slot again
+                static uint8_t* rb2 = nullptr;
+                static size_t rcap2 = 0;
+                const size_t nb = ents[static_cast<size_t>(g)].body_bytes;
+                if (nb > rcap2) { rcap2 = std::max<size_t>(nb, 4u << 20); rb2 = halloc<uint8_t>(rcap2); }
+                for (int pass = 0; pass < 2; ++pass) {
+                    q.memcpy(rb2, pass ? src : sl.ptr, nb).wait();
+                    size_t nd = 0, first = nb;
+                    for (size_t i = 0; i < nb; ++i) if (rb2[i] != exp_host[g][i]) { ++nd; first = std::min(first, i); }
+                    if (nd) std::fprintf(stderr, "[ncvk] CACHE-CHECK right after the admission copy: %s of expert %d differs: %zu bytes, first %zu (card %02x RAM %02x), slot %p ring %p\n",
+                                         pass ? "the ring slot" : "the cache slot", g, nd, first, rb2[first], exp_host[g][first], static_cast<const void*>(sl.ptr), static_cast<const void*>(src));
+                }
+            }
         }
         ed_h[g].ptr = addr(sl.ptr);
         ed_h[g].vram = 1;
         ++admitted;
+        if (cache_check_on > 0) ck_admitted.push_back(s);
     }
     n_promoted += admitted;
     if (o.prof) { prof.t["promote_host"] += now_s() - t0; prof.n["promote_host"] += 1; }
