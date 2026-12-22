@@ -326,6 +326,46 @@ public:
     double lend_margin = 1.25;         // lent = rate * T * margin + 1 (NCVK_WIN_LEND_MARGIN)
     void lend_begin(int T);
     void lend_end();
+    // MEMORY ON LOAN TO THE EXPERT CACHE.  Some buffers are idle for long stretches; while they are, the decode expert cache carves slots
+    // of its size classes over them, and takes them back (their experts go back to RAM, the buffer's contents are copied back from pinned
+    // RAM where it has some) before the buffer is used again.  A group that is lent rarely is filled at once with the most used experts
+    // the cache does not hold (by the residency prior, from the RAM tier); the others start empty and fill with the step's admissions.
+    //  kLoanHist (NCVK_SPEC_LOAN=0: off): the GDP history of the verify windows (241.5 MiB), lent by a request that does not draft and,
+    //    with NCVK_HIST_LOAN=1, after hist_idle cycles without a window (taken back before the next one: ncvk_spec.cpp).
+    //  kLoanDraftWin (the same switch): the DMTP-5 drafter's weights for its context window (lin_e, lin_h, wk, wv), lent by a request that
+    //    does not draft.
+    //  kLoanDraftStep (the same switch): its weights for a draft step, its hot experts and its head (0.35 GiB): lent by a request that
+    //    does not draft, and while the DMTP-5 gain gate is closed (an exploring cycle takes them back: mtp_draft).
+    //    RX 9070 XT, 2026-12-22, 8 sampled chats x 200: the drafter's VRAM took 3394 -> 3108 resident experts and 67.7 -> 65.6 tok/s (a
+    //    plain server with 0.65 GiB more reserve: 65.5).  Lent: a --dmtp5 server against the plain one, sampled 66.2 / 68.5 -> 69.3 /
+    //    70.3 (with the KV bands and prompt rows lent in both), greedy chat 66.5 / 68.6 -> 69.1 / 70.3.  The rest of the gap stays: a
+    //    sampled-only server 68.6 / 69.6 with 58 slots fewer, where a plain server with 70 fewer gave 69.1; filling the lent slots at once
+    //    changed nothing.
+    //  kLoanPrompt (NCVK_PROMPT_LOAN=0 / 1: off / on; on by default on the RX 9070 XT): a prompt chunk's activation rows past the first 16 (about 0.7 MiB a row, 0.64 GiB with
+    //    1024-row chunks), used only by a prompt chunk (each takes them back); decode steps and verify windows read 8 rows at most.
+    //  kLoanKv0.. (NCVK_KV_LOAN=0 / 1: off / on, on by default on the RX 9070 XT; NCVK_KV_BAND=N positions a band, 8192): the attention layers' KV cache in bands (band 0 is never
+    //    lent): the bands past the conversation's end (kv_lend_from: reset, a resumed request), taken back as it grows into them (kv_need,
+    //    before a step's admissions).  20 KiB a position over the 8 attention layers: 160 MiB a band, 0.47 GiB of --ctx 32768.
+    //    kLoanPrompt and the KV bands: RX 9070 XT, 2026-12-22, plain server, every phase identical, decode tok/s off -> on: --ctx 32768
+    //    chat 68.5 -> 70.3, sampled 68.4 -> 70.3, conversation 65.8 -> 67.9, regenerate 67.2 -> 69.2, a 8599-token prompt 66.5 -> 68.2;
+    //    --ctx 65536 chat 66.1 -> 69.3, sampled 65.9 -> 69.2, conversation 63.3 -> 66.8, 8599-token prompt 64.0 -> 67.4.
+    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanKv0 = 4;
+    struct Loan { uint8_t* ptr; size_t bytes; uint8_t* host; };   // host: the contents to copy back (pinned), or null (none to keep)
+    struct LoanGroup { std::vector<Loan> loans; std::vector<int> slots; bool on = false, cache = false, fill = false; const char* name = ""; };
+    std::vector<LoanGroup> lg = std::vector<LoanGroup>(kLoanKv0);
+    int kv_band = 0;                    // positions a KV band (0: no KV bands); band b is group kLoanKv0 - 1 + b
+    bool hist_loan = false;             // NCVK_HIST_LOAN=1: the history is lent between windows too (SpecRun::cycle)
+    int hist_idle = 16;                 // (NCVK_HIST_IDLE) cycles without a window before it is lent
+    void kv_need(int upto);             // the bands below position upto back from the cache (waits for the device when one is lent)
+    void kv_lend_from(int pos);         // the bands from pos on lent to the cache
+    double loan_ms = 0;                 // the last take back with a copy
+    uint64_t loan_takes = 0, loan_gives = 0;
+    std::vector<int> prior_order;       // the experts by residency prior, most used first (the fill of a lent group)
+    uint8_t* dalloc_loan(size_t n, const void* src, int group);  // a buffer of a group (src: its contents, n bytes; null: none to keep)
+    float* dalloc_rows(size_t rows, size_t per_row);  // a prompt buffer of rows x per_row floats, its rows past 16 in kLoanPrompt
+    bool loan_ok() const;
+    void loan_give(int g);              // the group's slots into the cache
+    void loan_take(int g);              // and out of it (waits for the device)
     float* hfin_raw = nullptr;                          // [kHistSlots][D] the window's final hidden rows, before the lm_head's rotation
     std::vector<float*> gdp_S_hist, gdp_prev_hist;      // per GDP layer [kHistSlots][state]
     CopyEnt* rb_ents = nullptr;                         // [slot][n_rb]: the copies that put the state after token `slot` back

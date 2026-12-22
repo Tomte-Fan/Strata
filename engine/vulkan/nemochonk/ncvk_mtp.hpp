@@ -55,6 +55,9 @@ struct MtpState {
     int gate_on = 1;
     double gain = 0.0;
     uint64_t gated = 0;
+    // while the draft-step weights are lent (Engine::kLoanDraftStep: the gate closed), a closed gate explores only every loan_explore gated cycles
+    // (taking them back copies 0.36 GiB and empties as many cache slots)
+    uint32_t loan_explore = 512;
     int explore = 0;               // the gap between exploring cycles of a closed gate: 8 << explore
     int since_plain = 0;           // cycles since the last plain step (the gate takes one after 64)
     double plain_ms() const { return cw[1] > 0 ? cw[1] : (cw0[1] > 0 ? cw0[1] : 16.6); }
@@ -122,6 +125,8 @@ struct MtpState {
 
 // the start table of the window times for the card of this name (MtpState::cw0, card)
 void mtp_card_table(MtpState& m, const char* dev_name);
+// the drafter's draft-step weights (Engine::kLoanDraftStep) in VRAM (on: taken back from the expert cache, waits for the device) or lent
+void mtp_drafter_vram(Engine& E, bool on);
 // load the shard (Opts::dmtp5); called by Engine::load before the expert pool is sized.  false: drafting off (said on stderr)
 bool mtp_load(Engine& E, const std::string& path);
 // the prompt through the trunk with the window catch-up of its last W positions and h_prev; then the request's context rows

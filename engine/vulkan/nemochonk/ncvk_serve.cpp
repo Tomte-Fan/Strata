@@ -277,12 +277,24 @@ int run_serve(Engine& e, const ServeOpts& so) {
             const bool spec_req = serve_spec && temp <= 0.f;
             const bool mtp_req = spec_req && serve_mtp;
             const bool mtp_resume = mtp_req && best && best->has_mtp;
+            if (serve_spec) {  // (the GDP history and the drafter's weights: theirs, or lent to the expert cache: Engine::lg)
+                if (spec_req) {
+                    e.loan_take(Engine::kLoanDraftWin);
+                    if (!e.hist_loan) e.loan_take(Engine::kLoanHist);  // (else SpecRun takes it back before a window)
+                } else {
+                    e.loan_give(Engine::kLoanHist);
+                    e.loan_give(Engine::kLoanDraftWin);
+                }
+                if (serve_mtp && (!mtp_req || e.mtp->gate_closed())) mtp_drafter_vram(e, false);
+                else if (serve_mtp) mtp_drafter_vram(e, true);
+            }
             if (best) {
                 ckpt_restore(e, *best, mtp_resume);
                 reused = static_cast<int>(best->toks.size());
                 const_cast<Ckpt*>(best)->used = ++clock;
                 live.resize(static_cast<size_t>(reused));  // KV beyond the resume point is about to be overwritten
                 prune();
+                e.kv_lend_from(reused);  // (the KV bands past it: lent to the expert cache until the request grows into them)
                 std::printf("RESUME %d\n", reused);
             } else {
                 e.reset();

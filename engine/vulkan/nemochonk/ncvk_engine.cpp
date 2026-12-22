@@ -423,23 +423,57 @@ void Engine::alloc_state() {
         vc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 256));
         ikc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 128));
     }
+    // the KV bands and the prompt rows are lent by default on the cards they were measured on (Engine::lg): the RX 9070 XT
+    bool loan_card = false;
+    {
+        gpu::DeviceProp dp{};
+        const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
+        for (const char* k : {"GFX1201", "9070"}) if (std::strstr(nm, k)) loan_card = true;
+    }
+    {
+        const char* e = std::getenv("NCVK_KV_LOAN");
+        const char* eb = std::getenv("NCVK_KV_BAND");
+        const int B = eb ? std::max(1024, std::atoi(eb)) : 8192;
+        if ((e ? std::atoi(e) != 0 : loan_card) && di > 0 && o.max_ctx >= 2 * B) {
+            kv_band = B;
+            for (int b = 1; (b + 1) * B <= o.max_ctx; ++b) {
+                LoanGroup G;
+                G.on = true;
+                G.fill = true;
+                G.name = "a band of the KV cache";
+                for (int i = 0; i < di; ++i) {
+                    const size_t p0 = static_cast<size_t>(b) * B;
+                    G.loans.push_back(Loan{reinterpret_cast<uint8_t*>(kc[i] + p0 * 256), static_cast<size_t>(B) * 256 * 4, nullptr});
+                    G.loans.push_back(Loan{reinterpret_cast<uint8_t*>(vc[i] + p0 * 256), static_cast<size_t>(B) * 256 * 4, nullptr});
+                    G.loans.push_back(Loan{reinterpret_cast<uint8_t*>(ikc[i] + p0 * 128), static_cast<size_t>(B) * 128 * 4, nullptr});
+                }
+                lg.push_back(G);
+            }
+        }
+    }
     const size_t C = CH;
-    st_a = dalloc<float>(C * 3 * D); st_b = dalloc<float>(C * 3 * D); st_m = dalloc<float>(C * 3 * D);
-    xa = dalloc<float>(C * D); xb = dalloc<float>(C * D); xt = dalloc<float>(C * 4096);
-    proj = dalloc<float>(C * 18528); co = dalloc<float>(C * 16896);
-    qn = dalloc<float>(C * 24 * 128); kn = dalloc<float>(C * 72 * 128); beta = dalloc<float>(C * 72); decay = dalloc<float>(C * 24);
-    gout = dalloc<float>(C * 24 * 64); gu = dalloc<float>(C * 1536);
-    qd = dalloc<float>(C * 4096); ikr = dalloc<float>(C * 128); ato = dalloc<float>(C * 4096);
+    // (the rows past 16 of the bigger ones: group 1 of the loans, Engine::lg)
+    st_a = dalloc_rows(C, 3 * D); st_b = dalloc_rows(C, 3 * D); st_m = dalloc_rows(C, 3 * D);
+    xa = dalloc_rows(C, D); xb = dalloc_rows(C, D); xt = dalloc_rows(C, 4096);
+    proj = dalloc_rows(C, 18528); co = dalloc_rows(C, 16896);
+    qn = dalloc_rows(C, 24 * 128); kn = dalloc_rows(C, 72 * 128); beta = dalloc<float>(C * 72); decay = dalloc<float>(C * 24);
+    gout = dalloc_rows(C, 24 * 64); gu = dalloc_rows(C, 1536);
+    qd = dalloc_rows(C, 4096); ikr = dalloc<float>(C * 128); ato = dalloc_rows(C, 4096);
     glog = dalloc<float>(C * 512); wts = dalloc<float>(C * 10); zin = dalloc<float>(C * 768);
-    eo = dalloc<float>(C * 10 * 768); zr = dalloc<float>(C * 768); zn = dalloc<float>(C * 768);
-    ur = dalloc<float>(C * 3072); us = dalloc<float>(C * 3072); um = dalloc<float>(C * 3072); uf = dalloc<float>(C * 3072);
-    hbuf = dalloc<float>(C * 12288); xin = dalloc<float>(C * 768); obuf = dalloc<float>(C * 768);
-    emb = dalloc<float>(C * 3072); hfin = dalloc<float>(C * 3072);
+    eo = dalloc_rows(C, 10 * 768); zr = dalloc<float>(C * 768); zn = dalloc<float>(C * 768);
+    ur = dalloc_rows(C, 3072); us = dalloc_rows(C, 3072); um = dalloc_rows(C, 3072); uf = dalloc_rows(C, 3072);
+    hbuf = dalloc_rows(C, 12288); xin = dalloc<float>(C * 768); obuf = dalloc<float>(C * 768);
+    emb = dalloc_rows(C, 3072); hfin = dalloc_rows(C, 3072);
     logits = dalloc<float>(static_cast<size_t>(64) * V);
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
     am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
-    qin = dalloc<float>(C * 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
-    scores = dalloc<float>(C * static_cast<size_t>(o.max_ctx));
+    qin = dalloc_rows(C, 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
+    scores = dalloc_rows(C, static_cast<size_t>(o.max_ctx));
+    lg[kLoanPrompt].name = "the prompt chunk's rows";
+    {
+        const char* e = std::getenv("NCVK_PROMPT_LOAN");
+        lg[kLoanPrompt].on = e ? std::atoi(e) != 0 : loan_card;
+    }
     dpart = dalloc<float>(16 * 32 * 258);
     dsc = dalloc<float>(16 * 2048);
     cur = st_a; alt = st_b;
@@ -452,9 +486,24 @@ void Engine::alloc_state() {
 void Engine::alloc_spec() {
     const size_t nS = 24 * 64 * 128, nP = 3 * 16896;
     std::vector<CopyEnt> ents;
+    const bool spec_loan = !std::getenv("NCVK_SPEC_LOAN") || std::atoi(std::getenv("NCVK_SPEC_LOAN")) != 0;
+    lg[kLoanHist].on = lg[kLoanDraftStep].on = lg[kLoanDraftWin].on = spec_loan;
+    lg[kLoanHist].name = "the GDP history";
+    lg[kLoanDraftStep].name = "the drafter's draft-step weights";
+    lg[kLoanDraftWin].name = "the drafter's window weights";
+    lg[kLoanDraftStep].fill = lg[kLoanDraftWin].fill = true;
+    {
+        const char* e = std::getenv("NCVK_HIST_LOAN");
+        hist_loan = spec_loan && e && std::atoi(e) != 0;
+        if (const char* i = std::getenv("NCVK_HIST_IDLE")) hist_idle = std::max(1, std::atoi(i));
+        lg[kLoanHist].fill = std::getenv("NCVK_HIST_FILL") != nullptr;
+    }
+    // (one buffer each for all the GDP layers: the cache carves its slots over them while a request does not draft)
+    float* sh = reinterpret_cast<float*>(dalloc_loan(gdp_S.size() * kHistSlots * nS * 4, nullptr, kLoanHist));
+    float* ph = reinterpret_cast<float*>(dalloc_loan(gdp_S.size() * kHistSlots * nP * 4, nullptr, kLoanHist));
     for (size_t i = 0; i < gdp_S.size(); ++i) {
-        gdp_S_hist.push_back(dalloc<float>(kHistSlots * nS));
-        gdp_prev_hist.push_back(dalloc<float>(kHistSlots * nP));
+        gdp_S_hist.push_back(sh + i * kHistSlots * nS);
+        gdp_prev_hist.push_back(ph + i * kHistSlots * nP);
     }
     n_rb = static_cast<int>(2 * gdp_S.size());
     rb_max = static_cast<uint32_t>(nS * 4);
@@ -480,6 +529,23 @@ void Engine::reset() {
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
     for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
     q.wait();
+    kv_lend_from(0);
+}
+
+void Engine::kv_need(int upto) {
+    if (!kv_band) return;
+    for (size_t g = kLoanKv0; g < lg.size(); ++g) {
+        const int b = static_cast<int>(g) - kLoanKv0 + 1;
+        if (b * kv_band < upto && lg[g].cache) loan_take(static_cast<int>(g));
+    }
+}
+
+void Engine::kv_lend_from(int pos) {
+    if (!kv_band) return;
+    for (size_t g = kLoanKv0; g < lg.size(); ++g) {
+        const int b = static_cast<int>(g) - kLoanKv0 + 1;
+        if (b * kv_band >= pos) loan_give(static_cast<int>(g));
+    }
 }
 
 uint8_t* Engine::expert_slab(int slot, int e, const ExpertEntry*& en, int scratch_slot) {
@@ -766,6 +832,8 @@ static void trace_state(Engine& E, int lid, int Tn, const char* what) {
 }
 
 void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
+    if (n > 1 && !vexact) loan_take(kLoanPrompt);  // a prompt chunk: its rows back from the cache
+    if (!vexact) kv_need(past + n);
     q.memcpy(ids_d, ids, n * 4);
     const Tensor& te = T("tok_embeddings.weight");
     embed_rows(q, te.code, te.dev, ids_d, emb, n, D);
@@ -848,6 +916,7 @@ bool promo_pipe_wanted(double free_gib_after_fixed) {
 }
 
 void Engine::step_begin() {
+    loan_give(kLoanPrompt);  // (the prompt chunk's rows, after a prompt)
     if (promo_h) std::memset(promo_h, 0, moe_lids.size() * promo_w * sizeof(CopyEnt));
     promo_fill = 1;
     promote_step();  // (reads the last step's half of the ring)
@@ -858,6 +927,7 @@ void Engine::step_begin() {
 }
 
 void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {
+    kv_need(past + n);  // (before the admissions)
     if (n == 1) {
         step_begin();
     } else {
@@ -888,6 +958,7 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
 // its preamble (admissions of the last step's misses), the miss ring from its start, and token 0's routed ids for the next admissions.
 void Engine::verify(const int32_t* vt, int T) {
     if (T < 1 || T > kHistSlots || gdp_S_hist.empty() || !am_h) throw std::runtime_error("verify: a window needs Opts::spec and 1..8 tokens");
+    kv_need(past + T);  // (before the admissions and the lent slots)
     step_begin();
     if (ring_cnt) q.memset(ring_cnt, 0, 4);
     win_pos0 = past;
@@ -1112,6 +1183,125 @@ void Engine::lend_end() {
             }
     const uint64_t z[3] = {0, 0, 0};
     q.memcpy(ring_cnt + 8, z, sizeof z);  // (a window with nothing lent reads no table)
+}
+
+uint8_t* Engine::dalloc_loan(size_t n, const void* src, int group) {
+    uint8_t* p = dalloc<uint8_t>(n);
+    uint8_t* h = nullptr;
+    if (src) {
+        if (lg[group].on && !(h = halloc<uint8_t>(n))) throw std::runtime_error("pinned allocation failed (a copy of the drafter's weights)");
+        if (h) std::memcpy(h, src, n);
+        for (size_t c = 0; c < n; c += (256u << 20)) q.memcpy(p + c, (h ? h : static_cast<const uint8_t*>(src)) + c, std::min<size_t>(256u << 20, n - c));
+        q.wait();
+    }
+    lg[group].loans.push_back(Loan{p, n, h});
+    return p;
+}
+
+float* Engine::dalloc_rows(size_t rows, size_t per_row) {
+    float* p = dalloc<float>(rows * per_row);
+    const size_t keep = 16;
+    if (rows > keep && (rows - keep) * per_row * 4 >= (4u << 20))
+        lg[kLoanPrompt].loans.push_back(Loan{reinterpret_cast<uint8_t*>(p + keep * per_row), (rows - keep) * per_row * 4, nullptr});
+    return p;
+}
+
+bool Engine::loan_ok() const { return ed_h && window_moe_rows_ok(); }
+
+void Engine::loan_give(int g) {
+    LoanGroup& G = lg[g];
+    if (!G.on || G.cache || G.loans.empty() || !loan_ok()) return;
+    if (G.slots.empty()) {
+        // carve slots of the cache's size classes over the loans, each class about as often as the cache has it
+        std::vector<uint32_t> cb;
+        std::vector<double> have, got;
+        for (const auto& kv : lru) { cb.push_back(kv.first); have.push_back(static_cast<double>(std::max<size_t>(1, kv.second.size()))); got.push_back(0); }
+        for (const Loan& L : G.loans) {
+            size_t off = 0;
+            for (;;) {
+                int best = -1;
+                for (size_t c = 0; c < cb.size(); ++c) {
+                    const size_t sz = (cb[c] + 255u) & ~static_cast<size_t>(255);
+                    if (off + sz > L.bytes) continue;
+                    if (best < 0 || (got[c] + 1) / have[c] < (got[static_cast<size_t>(best)] + 1) / have[static_cast<size_t>(best)]) best = static_cast<int>(c);
+                }
+                if (best < 0) break;
+                G.slots.push_back(static_cast<int>(slots.size()));
+                slots.push_back(Slot{L.ptr + off, cb[static_cast<size_t>(best)], -1, 0});
+                got[static_cast<size_t>(best)] += 1;
+                off += (cb[static_cast<size_t>(best)] + 255u) & ~static_cast<size_t>(255);
+            }
+        }
+        size_t nb = 0;
+        for (const Loan& L : G.loans) nb += L.bytes;
+        if (g <= kLoanKv0) std::fprintf(stderr, "[ncvk] %s on loan to the expert cache: %zu slots over %.0f MiB\n", G.name, G.slots.size(), nb / 1048576.0);
+    }
+    ++loan_gives;
+    for (int s : G.slots) {
+        slots[s].expert = -1;
+        slots[s].last = 0;
+        lru[slots[s].bytes].insert({0, s});
+    }
+    if (G.fill) {
+        // the most used experts the cache does not hold, each into an empty slot of its size (copied from the RAM tier, in stream order)
+        if (prior_order.empty() && !prior.empty()) {
+            prior_order.resize(ents.size());
+            std::iota(prior_order.begin(), prior_order.end(), 0);
+            std::stable_sort(prior_order.begin(), prior_order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
+        }
+        std::map<uint32_t, std::vector<int>> empty;
+        for (int s : G.slots) empty[slots[s].bytes].push_back(s);
+        size_t left = G.slots.size();
+        for (int e : prior_order) {
+            if (!left) break;
+            if (exp_slot[e] >= 0 || exp_dev[e] || !exp_host[e]) continue;
+            auto it = empty.find(ents[e].body_bytes);
+            if (it == empty.end() || it->second.empty()) continue;
+            const int s = it->second.back();
+            it->second.pop_back();
+            --left;
+            Slot& sl = slots[s];
+            q.memcpy(sl.ptr, exp_host[e], sl.bytes);
+            sl.expert = e;
+            exp_slot[e] = s;
+            exp_dev[e] = sl.ptr;
+            ed_h[e].ptr = addr(sl.ptr);
+            ed_h[e].vram = 1;
+        }
+    }
+    G.cache = true;
+}
+
+void Engine::loan_take(int g) {
+    LoanGroup& G = lg[g];
+    if (!G.cache) return;
+    q.wait();
+    const double t0 = now_s();
+    for (int s : G.slots) {
+        Slot& sl = slots[s];
+        lru[sl.bytes].erase({sl.last, s});
+        if (sl.expert >= 0) {
+            const int e = sl.expert;
+            exp_dev[e] = nullptr;
+            exp_slot[e] = -1;
+            ed_h[e].ptr = addr(exp_host[e]);
+            ed_h[e].vram = 0;
+        }
+        sl.expert = -1;
+        sl.last = 0;
+    }
+    bool copied = false;
+    for (const Loan& L : G.loans)
+        if (L.host) {
+            for (size_t c = 0; c < L.bytes; c += (256u << 20)) q.memcpy(L.ptr + c, L.host + c, std::min<size_t>(256u << 20, L.bytes - c));
+            copied = true;
+        }
+    if (copied) {
+        q.wait();
+        loan_ms = 1e3 * (now_s() - t0);
+    }
+    ++loan_takes;
+    G.cache = false;
 }
 
 void Engine::promote_step() {

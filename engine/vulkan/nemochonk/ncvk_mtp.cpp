@@ -32,7 +32,7 @@ float* upload_f32(Engine& E, const ncx::Pack& pk, const std::string& name) {
 }
 
 // S8_K -> S8R (the trunk's own repack), other codecs as they are (BF16 and the superblock codecs: gemv reads them)
-MtpLin upload_lin(Engine& E, const ncx::Pack& pk, const std::string& name) {
+MtpLin upload_lin(Engine& E, const ncx::Pack& pk, const std::string& name, int loan_group = Engine::kLoanDraftWin) {
     const ncx::Tensor* t = pk.find(name);
     if (!t) throw std::runtime_error("dmtp5: missing tensor " + name);
     MtpLin l;
@@ -44,8 +44,8 @@ MtpLin upload_lin(Engine& E, const ncx::Pack& pk, const std::string& name) {
         const size_t nb = mat_bytes(C_S8R, static_cast<size_t>(l.rows), static_cast<size_t>(l.cols));
         std::vector<uint8_t> tmp(nb);
         repack_s8k(pk.ptr(*t), l.rows, l.cols, tmp.data());
-        l.dev = E.dalloc<uint8_t>(nb);
-        E.q.memcpy(l.dev, tmp.data(), nb);
+        l.dev = nb >= (4u << 20) ? E.dalloc_loan(nb, tmp.data(), loan_group) : E.dalloc<uint8_t>(nb);  // (a big one can be lent: Engine::lg)
+        if (nb < (4u << 20)) E.q.memcpy(l.dev, tmp.data(), nb).wait();
     } else {
         l.code = code_of(t->fmt);
         if (l.code != C_BF16 && l.code != C_F32 && !(l.code >= 2 && l.code <= 8))
@@ -123,6 +123,11 @@ void mtp_step(Engine& E, MtpState& m, int d, const float* h_in, float* h_out, in
 }
 
 void flush_ctx(Engine& E, MtpState& m) {
+    if (E.lg[Engine::kLoanDraftStep].cache) {  // (the head is lent: mtp_drafter_vram copies every context row when it takes it back)
+        m.pend_rows.clear();
+        E.q.memcpy(m.map_d + m.head_base, m.map_h.data() + m.head_base, MtpState::kCtx * sizeof(int32_t));
+        return;
+    }
     if (m.pend_rows.empty()) return;
     std::sort(m.pend_rows.begin(), m.pend_rows.end());
     m.pend_rows.erase(std::unique(m.pend_rows.begin(), m.pend_rows.end()), m.pend_rows.end());
@@ -175,8 +180,7 @@ void put_ctx(Engine& E, MtpState& m, int slot, int32_t tok) {
     old = tok;
     m.in_sub[static_cast<size_t>(tok)] = 2;
     m.map_h[static_cast<size_t>(row)] = tok;
-    m.pend_rows.push_back(row);
-    (void) E;
+    if (!E.lg[Engine::kLoanDraftStep].cache) m.pend_rows.push_back(row);
 }
 
 void begin_request(Engine& E, MtpState& m, const int32_t* prompt, int n) {
@@ -290,24 +294,23 @@ bool mtp_load(Engine& E, const std::string& path) {
             for (int k = 0; k < 2; ++k) {
                 repack_s8k(k == 0 ? se.data() : sh.data(), D, D, r.data());
                 MtpLin& l = k == 0 ? m.lin_e : m.lin_h;
-                l = MtpLin{E.dalloc<uint8_t>(nb), C_S8R, D, D, t->fwht};
-                E.q.memcpy(l.dev, r.data(), nb);
+                l = MtpLin{E.dalloc_loan(nb, r.data(), Engine::kLoanDraftWin), C_S8R, D, D, t->fwht};
             }
         }
         const std::string p = "mtp_layers.0.";
         m.attn_norm = upload_f32(E, pk, p + "attention_norm.weight");
-        m.wq = upload_lin(E, pk, p + "attention.wq.weight");
+        m.wq = upload_lin(E, pk, p + "attention.wq.weight", Engine::kLoanDraftStep);
         m.wk = upload_lin(E, pk, p + "attention.wk.weight");
         m.wv = upload_lin(E, pk, p + "attention.wv.weight");
-        m.wo = upload_lin(E, pk, p + "attention.wo.weight");
+        m.wo = upload_lin(E, pk, p + "attention.wo.weight", Engine::kLoanDraftStep);
         m.ffn_norm = upload_f32(E, pk, p + "ffn_norm.weight");
         m.sc_norm = upload_f32(E, pk, p + "shortcut_moe_pre_norm.weight");
-        m.gate = upload_lin(E, pk, p + "gate.weight");
+        m.gate = upload_lin(E, pk, p + "gate.weight", Engine::kLoanDraftStep);
         m.router_bias = upload_f32(E, pk, p + "router_biases");
-        m.down = upload_lin(E, pk, p + "routed_expert_down_proj.weight");
-        m.up = upload_lin(E, pk, p + "routed_expert_up_proj.weight");
-        m.sh_w1 = upload_lin(E, pk, p + "shared_experts.w1.weight");
-        m.sh_w2 = upload_lin(E, pk, p + "shared_experts.w2.weight");
+        m.down = upload_lin(E, pk, p + "routed_expert_down_proj.weight", Engine::kLoanDraftStep);
+        m.up = upload_lin(E, pk, p + "routed_expert_up_proj.weight", Engine::kLoanDraftStep);
+        m.sh_w1 = upload_lin(E, pk, p + "shared_experts.w1.weight", Engine::kLoanDraftStep);
+        m.sh_w2 = upload_lin(E, pk, p + "shared_experts.w2.weight", Engine::kLoanDraftStep);
         if (m.wq.rows != 4096 || m.wk.rows != 256 || m.wv.rows != 256 || m.wo.cols != 4096 || m.gate.rows != 512 || m.down.rows != 768 || m.up.cols != 768 ||
             m.sh_w1.rows != 4096 || m.sh_w2.cols != 4096)
             throw std::runtime_error("unexpected MTP block shapes");
@@ -325,14 +328,15 @@ bool mtp_load(Engine& E, const std::string& path) {
         size_t tot = 0;
         std::vector<size_t> offs(keep.size());
         for (size_t k = 0; k < keep.size(); ++k) { offs[k] = tot; tot += (pk.experts[static_cast<size_t>(keep[k])].bytes + 255u) & ~size_t(255); }
-        m.exp_arena = E.dalloc<uint8_t>(tot);
         std::vector<ExpDev> dir(512, ExpDev{});
-        std::vector<uint8_t> mask(512, 0), hb;
+        std::vector<uint8_t> mask(512, 0), hb(tot, 0);
         for (size_t k = 0; k < keep.size(); ++k) {
             const ncx::Expert& x = pk.experts[static_cast<size_t>(keep[k])];
-            hb.resize(x.bytes);
-            if (!pk.pread_all(hb.data(), x.off, x.bytes)) throw std::runtime_error("hot expert read failed");
-            E.q.memcpy(m.exp_arena + offs[k], hb.data(), x.bytes);
+            if (!pk.pread_all(hb.data() + offs[k], x.off, x.bytes)) throw std::runtime_error("hot expert read failed");
+        }
+        m.exp_arena = E.dalloc_loan(tot, hb.data(), Engine::kLoanDraftStep);
+        for (size_t k = 0; k < keep.size(); ++k) {
+            const ncx::Expert& x = pk.experts[static_cast<size_t>(keep[k])];
             ExpDev& d = dir[static_cast<size_t>(keep[k])];
             d.ptr = addr(m.exp_arena + offs[k]);
             d.w2_off = x.w2off;
@@ -396,10 +400,12 @@ bool mtp_load(Engine& E, const std::string& path) {
         std::vector<uint8_t> s8k(base.size() * src_row), s8r(mat_bytes(C_S8R, base.size(), static_cast<size_t>(D)));
         for (size_t i = 0; i < base.size(); ++i) std::memcpy(s8k.data() + i * src_row, lm.host + static_cast<size_t>(base[i]) * src_row, src_row);
         repack_s8k(s8k.data(), static_cast<int>(base.size()), D, s8r.data());
-        m.head = E.dalloc<uint8_t>(mat_bytes(C_S8R, static_cast<size_t>(m.head_rows), static_cast<size_t>(D)));
-        E.q.memset(m.head, 0, mat_bytes(C_S8R, static_cast<size_t>(m.head_rows), static_cast<size_t>(D)));
-        E.q.memcpy(m.head, s8r.data(), base.size() * D);
-        E.q.memcpy(m.head + static_cast<size_t>(m.head_rows) * D, s8r.data() + base.size() * D, base.size() * (D / 64) * 2);
+        {
+            std::vector<uint8_t> img(mat_bytes(C_S8R, static_cast<size_t>(m.head_rows), static_cast<size_t>(D)), 0);
+            std::memcpy(img.data(), s8r.data(), base.size() * D);
+            std::memcpy(img.data() + static_cast<size_t>(m.head_rows) * D, s8r.data() + base.size() * D, base.size() * (D / 64) * 2);
+            m.head = E.dalloc_loan(img.size(), img.data(), Engine::kLoanDraftStep);
+        }
         m.map_d = E.dalloc<int32_t>(static_cast<size_t>(m.head_rows));
         m.ctx_ents = E.halloc<CopyEnt>(4 * MtpState::kCtx);
         if (std::getenv("NCVK_MTP_TIMES") && lm.code == C_S8R && !base.empty()) {  // (a test) the card's lm_head rows are the host repack's bytes
@@ -519,6 +525,22 @@ void mtp_prompt_end(Engine& E, const int32_t* ids, int n) {
 
 void mtp_flush(Engine& E) { flush_cells(E, *E.mtp); }
 
+void mtp_drafter_vram(Engine& E, bool on) {
+    MtpState& m = *E.mtp;
+    if (!on) {
+        E.loan_give(Engine::kLoanDraftStep);
+        return;
+    }
+    if (!E.lg[Engine::kLoanDraftStep].cache) return;
+    E.loan_take(Engine::kLoanDraftStep);
+    // the head's context rows: all of them again from the trunk's lm_head (the lent head lost them)
+    m.pend_rows.clear();
+    for (int i = 0; i < MtpState::kCtx; ++i)
+        if (m.map_h[static_cast<size_t>(m.head_base + i)] >= 0) m.pend_rows.push_back(m.head_base + i);
+    flush_ctx(E, m);
+    E.q.wait();
+}
+
 void mtp_forward_prompt(Engine& E, const int32_t* ids, int n) {
     mtp_prompt_begin(E, ids, n, 0, false);
     try {
@@ -541,6 +563,7 @@ void mtp_note_tokens(Engine& E, const int32_t* toks, int n) {
 
 void mtp_draft(Engine& E, int32_t y_cur, int depth) {
     MtpState& m = *E.mtp;
+    if (E.lg[Engine::kLoanDraftStep].cache) mtp_drafter_vram(E, true);
     depth = std::max(1, std::min(depth, MtpState::kMaxDepth));
     const double t0 = now_s();
     m.n_flush += m.pend_tok.size();
