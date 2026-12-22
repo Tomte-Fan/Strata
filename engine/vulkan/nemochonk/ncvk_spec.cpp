@@ -134,9 +134,9 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
             ++st.emitted;
             const double dt = now_s() - tv0;
             if (m) m->note_window(1, 1e3 * dt);
-            if (used_mtp) {
+            if (used_mtp) {  // (E.mtp: m is null here when the step above had no unrotated row)
                 ++st.mtp_plain;
-                m->gain = 0.9 * m->gain - 0.1 * 1e3 * (tv0 - td0);  // the draft time, nothing saved
+                E.mtp->gain = 0.9 * E.mtp->gain - 0.1 * 1e3 * (tv0 - td0);  // the draft time, nothing saved
             }
             st.t_verify += dt;
             st.win_ms[1] += 1e3 * dt;
