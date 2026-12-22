@@ -68,13 +68,15 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     const int max_win = std::min(std::min(std::min(so.max_window, max_rows), Engine::kHistSlots) - 1, budget - 1);
     const int eff_d = m ? std::max(1, std::min(m->max_depth, max_win)) : 0;
     int k = max_win > 0 ? lk.propose(y, max_win, chain) : 0;
-    bool used_look = false, used_mtp = false;
+    bool used_look = false, used_mtp = false, forced_plain = false;
+    const bool exploring = m && m->gate_closed();  // (a DMTP-5 cycle now is an exploring one)
     if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
         used_look = true;
     } else if (m && max_win > 0 && m->gate_on && m->since_plain >= 64) {
         k = 0;  // a plain step after 64 cycles without one: plain_ms stays measured (else slow cold first steps could hold the gate open)
-    } else if (m && max_win > 0 && m->gate_on && m->gain < 0.0 && m->win_ratio() > m->gate_ratio && (++m->gated & 7u) != 0) {
-        k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th cycle still drafts)
+        forced_plain = true;
+    } else if (m && max_win > 0 && m->gate_closed() && (++m->gated & ((8u << m->explore) - 1u)) != 0) {
+        k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th, 16th or 32nd cycle still drafts: MtpState::explore)
         ++st.mtp_gated;
     } else if (m && max_win > 0) {
         // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain.
@@ -117,10 +119,12 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
         ++st.plain_steps;
         ++st.emitted;
         const double dt = now_s() - tv0;
-        if (m) m->note_window(1, 1e3 * dt);
+        // (a forced plain step is the only fresh plain time while the gate is open: it weighs more)
+        if (m) m->note_window(1, 1e3 * dt, forced_plain ? 0.5 : 0.1);
         if (used_mtp) {  // (E.mtp: m is null here when the step above had no unrotated row)
             ++st.mtp_plain;
             E.mtp->gain = 0.9 * E.mtp->gain - 0.1 * 1e3 * (tv0 - td0);  // the draft time, nothing saved
+            if (exploring) E.mtp->explore = std::min(2, E.mtp->explore + 1);
         }
         st.t_verify += dt;
         st.win_ms[1] += 1e3 * dt;
@@ -139,7 +143,11 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     st.t_verify += tp - tv0;
     st.win_ms[T] += 1e3 * (tp - tv0);
     if (m) m->note_window(T, 1e3 * (tp - tv0));
-    if (used_mtp) m->gain = 0.9 * m->gain + 0.1 * ((n_acc + 1) * m->plain_ms() - 1e3 * (tp - td0));
+    if (used_mtp) {
+        const double g = (n_acc + 1) * m->plain_ms() - 1e3 * (tp - td0);
+        m->gain = 0.9 * m->gain + 0.1 * g;
+        if (exploring) m->explore = g < 0 ? std::min(2, m->explore + 1) : 0;
+    }
     ++st.win_n[T];
     ++st.windows;
     st.drafted += static_cast<uint64_t>(k);

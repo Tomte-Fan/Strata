@@ -250,6 +250,13 @@ bool mtp_load(Engine& E, const std::string& path) {
     m.policy = envi("NCVK_MTP_POLICY", m.policy);
     m.gate_on = envi("NCVK_MTP_GATE", m.policy == 1 ? 1 : 0);
     if (const char* e = std::getenv("NCVK_MTP_GATE_RATIO")) m.gate_ratio = std::atof(e);
+    {
+        gpu::DeviceProp dp{};
+        mtp_card_table(m, gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "");
+        const int gs = envi("NCVK_MTP_GATE_START", -1);
+        const bool closed = gs >= 0 ? gs != 0 : m.cw0[2] / m.cw0[1] > m.gate_ratio;
+        m.gain = closed ? -1.0 : 0.0;
+    }
     m.adapt = envi("NCVK_MTP_ADAPT", 1);
     m.times = envi("NCVK_MTP_TIMES", 0) != 0;
     m.max_depth = std::max(1, std::min(MtpState::kMaxDepth, envi("NCVK_MTP_DEPTH", m.max_depth)));
@@ -436,6 +443,9 @@ bool mtp_load(Engine& E, const std::string& path) {
     std::fprintf(stderr, "[ncvk] DMTP-5 drafter loaded: %d hot MXFP4 experts (top-%d), head %d + %d exact rows, INT8 window W=%d, depth %d, dcut %.2f, "
                          "%.1f MiB of VRAM, in %.1fs\n",
                  m.n_hot, m.topk, m.head_base, MtpState::kCtx, m.W, m.max_depth, m.dcut, (E.tracked_bytes - tracked0) / 1048576.0, now_s() - t0);
+    if (m.gate_on)
+        std::fprintf(stderr, "[ncvk] DMTP-5 gain gate: window times start from the %s table (T2 = %.2f plain steps), the gate starts %s\n", m.card,
+                     m.cw0[2] / m.cw0[1], m.gain < 0 ? "closed" : "open");
     return true;
 }
 
@@ -557,14 +567,35 @@ void mtp_draft(Engine& E, int32_t y_cur, int depth) {
 // window ms by rows with the grouped window experts, T = 1 the plain step: spec runs (nc-prompts8, look4) for T = 1, 2, 4, 8, bench-window
 // for the others
 static const double kCal0[10] = {0.04, 0.09, 0.17, 0.27, 0.26, 0.33, 0.36, 0.46, 0.57, 0.75};
-static const double kCw0[9] = {0, 14.7, 22.5, 29.0, 34.5, 43.5, 51.5, 57.5, 63.0};
 static constexpr double kCalW = 20.0;  // the start counts as 20 drafts in each tenth
+
+// the start of the window times by card (ms; T = 1 the plain step), scaled by the measured plain step until a window size is measured
+namespace {
+struct CardTable { const char* match[3]; const char* name; double cw[9]; };
+const CardTable kCards[] = {
+    // RX 9070 XT (RADV GFX1201), 2026-12-22: spec runs (nc-prompts8, look4) for T = 1, 2, 4, 8, bench-window for the others
+    {{"GFX1201", "9070", nullptr}, "RX 9070 XT", {0, 14.7, 22.5, 29.0, 34.5, 43.5, 51.5, 57.5, 63.0}},
+    // RX 7900 XTX (RADV NAVI31), 2026-12-22: bench-window nc-prompts8 p0 (T = 2, 4, 8: 12.2 / 16.5 / 30.0), plain step 9.9
+    {{"NAVI31", "7900", nullptr}, "RX 7900 XTX", {0, 9.9, 12.2, 14.4, 16.5, 20.0, 23.5, 26.8, 30.0}},
+};
+}  // namespace
+
+void mtp_card_table(MtpState& m, const char* dev_name) {
+    const CardTable* t = &kCards[0];
+    m.card = "default";
+    for (const CardTable& c : kCards)
+        for (const char* k : c.match)
+            if (k && dev_name && std::strstr(dev_name, k)) { t = &c; m.card = c.name; }
+    std::memcpy(m.cw0, t->cw, sizeof m.cw0);
+}
+
+bool MtpState::gate_closed() const { return gate_on && gain < 0.0 && win_ratio() > gate_ratio; }
 
 int MtpState::choose_k(const float* prob, int n) const {
     // the measured times scale the ones not measured yet (another card, another context)
     double scale = 1.0;
-    if (cw[1] > 0) scale = cw[1] / kCw0[1];
-    auto t_of = [&](int T) { return cw[T] > 0 ? cw[T] : kCw0[T] * scale; };
+    if (cw[1] > 0) scale = cw[1] / cw0[1];
+    auto t_of = [&](int T) { return cw[T] > 0 ? cw[T] : cw0[T] * scale; };
     int best = 0;
     double best_v = 1.0 / t_of(1), pa = 1.0, e = 1.0;
     for (int k = 1; k <= n && k + 1 <= 8; ++k) {
@@ -579,8 +610,8 @@ int MtpState::choose_k(const float* prob, int n) const {
 
 int MtpState::useful_depth() const {
     double scale = 1.0;
-    if (cw[1] > 0) scale = cw[1] / kCw0[1];
-    auto t_of = [&](int T) { return cw[T] > 0 ? cw[T] : kCw0[T] * scale; };
+    if (cw[1] > 0) scale = cw[1] / cw0[1];
+    auto t_of = [&](int T) { return cw[T] > 0 ? cw[T] : cw0[T] * scale; };
     const double p = (kCal0[9] * kCalW + cal_a[9]) / (kCalW + cal_n[9]);
     int best = 0;
     double best_v = 1.0 / t_of(1), pa = 1.0, e = 1.0;
@@ -594,14 +625,14 @@ int MtpState::useful_depth() const {
 }
 
 double MtpState::win_ratio() const {
-    const double scale = cw[1] > 0 ? cw[1] / kCw0[1] : 1.0;
-    const double t1 = cw[1] > 0 ? cw[1] : kCw0[1], t2 = cw[2] > 0 ? cw[2] : kCw0[2] * scale;
+    const double scale = cw[1] > 0 ? cw[1] / cw0[1] : 1.0;
+    const double t1 = cw[1] > 0 ? cw[1] : cw0[1], t2 = cw[2] > 0 ? cw[2] : cw0[2] * scale;
     return t2 / t1;
 }
 
-void MtpState::note_window(int T, double ms) {
+void MtpState::note_window(int T, double ms, double w) {
     if (T < 1 || T > 8) return;
-    cw[T] = cw[T] > 0 ? 0.9 * cw[T] + 0.1 * ms : ms;
+    cw[T] = cw[T] > 0 ? (1.0 - w) * cw[T] + w * ms : ms;
 }
 
 void MtpState::note_draft(float prob, bool accepted) {

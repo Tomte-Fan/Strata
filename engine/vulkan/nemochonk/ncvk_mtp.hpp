@@ -43,21 +43,29 @@ struct MtpState {
     int useful_depth() const;
     double cal_n[10] = {}, cal_a[10] = {};
     double cw[9] = {};             // ms a window of T rows (T = 1: a plain step), 0 = not measured
+    double cw0[9] = {};            // the card's start table (card_table): the times before they are measured, scaled by the plain step's
+    const char* card = "";         // the start table's card
     uint64_t cycles = 0;
     // whether to draft at all: a moving average of the milliseconds a DMTP-5 cycle saved against plain steps for the same tokens (its draft
-    // time counted); below zero only every 8th cycle drafts (to keep measuring), the others are plain steps (NCVK_MTP_GATE=0: always draft)
+    // time counted); below zero only every 8th cycle drafts (to keep measuring), the others are plain steps (NCVK_MTP_GATE=0: always draft).
+    // The state lives as long as the engine: the requests of a server share what it learned.  It starts closed on a card whose start
+    // table says a window of 2 rows costs more than gate_ratio plain steps (the RX 9070 XT), so the first request does not pay to learn it
+    // (NCVK_MTP_GATE_START=0: starts open, 1: closed).  An exploring cycle that lost doubles the gap to the next one (8, 16, 32 cycles);
+    // one that paid sets it back to 8.
     int gate_on = 1;
     double gain = 0.0;
     uint64_t gated = 0;
+    int explore = 0;               // the gap between exploring cycles of a closed gate: 8 << explore
     int since_plain = 0;           // cycles since the last plain step (the gate takes one after 64)
-    double plain_ms() const { return cw[1] > 0 ? cw[1] : 16.6; }
+    double plain_ms() const { return cw[1] > 0 ? cw[1] : (cw0[1] > 0 ? cw0[1] : 16.6); }
+    bool gate_closed() const;
     // the gain gate closes only on a card where a window of 2 rows costs more than gate_ratio plain steps (NCVK_MTP_GATE_RATIO).
     // RX 9070 XT 1.50 (spec runs): the gate gave 65.1-65.4 tok/s on nc-prompts8 against 64.0-64.6 without it.  RX 7900 XTX 1.30: the
     // gate cost: nc-prompts8 decode-only 103.6-103.8 with it, 105.0-107.1 without; look4 131.8-136.7 with, 139.9 without (2026-12-22)
     double gate_ratio = 1.4;
     double win_ratio() const;
     int choose_k(const float* prob, int n) const;
-    void note_window(int T, double ms);
+    void note_window(int T, double ms, double w = 0.1);
     void note_draft(float prob, bool accepted);
     int mpos = 0, mpos_lo = 0;
     void reset_ring(int p = 0) { mpos = p; mpos_lo = p; }
@@ -112,6 +120,8 @@ struct MtpState {
     uint64_t n_flush = 0;
 };
 
+// the start table of the window times for the card of this name (MtpState::cw0, card)
+void mtp_card_table(MtpState& m, const char* dev_name);
 // load the shard (Opts::dmtp5); called by Engine::load before the expert pool is sized.  false: drafting off (said on stderr)
 bool mtp_load(Engine& E, const std::string& path);
 // the prompt through the trunk with the window catch-up of its last W positions and h_prev; then the request's context rows
