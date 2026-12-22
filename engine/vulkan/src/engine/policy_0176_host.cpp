@@ -6,8 +6,8 @@
 //    two native_mmvq launches.
 //  - shared_expert_w64_tc_enabled (shared_expert.cu): a tensor-core shared expert for windows of 9+ rows.  false:
 //    verify.cpp keeps the per-row path, as on HIP and Metal.
-//  - pf_fuse_combine_write_on, bf16_dot_rows, the fused gr_* writes and gr_upmix (prefill kernels.hpp, "CUDA ... returns
-//    false elsewhere"): prefill.cpp falls back to moe_combine, gr_write_norm_rs, gr_mix_r and the BF16 GEMM on false.
+//  - pf_fuse_combine_write_on, bf16_dot_rows, and the fused gr_* writes (prefill kernels.hpp, "CUDA ... returns
+//    false elsewhere"): prefill.cpp falls back to moe_combine and gr_write_norm_rs on false (gr_upmix is prefill_gr.cpp's).
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/fused_gr.hpp"
@@ -69,12 +69,6 @@ bool gr_combine_f16_write_norm_rs(float*, const uint16_t*, const int32_t*, const
 bool gr_combine_f16_write_norm_rs_inject(float*, const uint16_t*, const int32_t*, const float*, const float*, const float*,
                                          const float*, int64_t, const float*, const uint16_t*, float, float*, uint16_t*,
                                          float*, int64_t, void*, uint16_t*, int64_t, bool) {
-    return false;
-}
-
-// the hyper-connection up projection fused with gr_mix_r (STRATA_HC_UPMIX): false, prefill.cpp runs the BF16 GEMM + gr_mix_r
-bool gr_upmix(const uint16_t*, const uint16_t*, const float*, const float*, const float*, float*, uint16_t*, uint16_t*,
-              int64_t, void*, bool) {
     return false;
 }
 
