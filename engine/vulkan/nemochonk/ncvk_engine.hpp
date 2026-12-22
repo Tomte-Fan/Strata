@@ -303,8 +303,29 @@ public:
     int n_lring = 0;
     // window statistics (NCVK_WIN_STATS=1; a read after every window): windows, routed pairs, items, misses, layer-ring copies, RAM reads
     bool win_stat = false;
-    double ws[6] = {};
-    uint32_t ws_prev[8] = {};
+    double ws[7] = {};
+    uint32_t ws_prev[16] = {};
+    // LENT SLOTS (NCVK_WIN_LEND=0: off; lend_init).  A window's misses beyond the step's ring went to the layer ring, and the expert cache
+    // never admitted them: a drafting answer kept a colder cache than plain decode (RX 9070 XT, a conversation of file copies: 662 misses a
+    // window of 7.7 rows, 96 admitted).  Before a window the host lends each MoE layer and size class about as many least recently used
+    // slots of the cache as it missed lately (slots the last step used are not lent); their experts leave the directory; a missed slab of that layer and size is copied over PCIe
+    // straight into a lent slot and computed from there (nc_moe_vdedup.comp).  After the window a used slot keeps its new expert (admitted
+    // without a copy), an unused one gets its old expert back.  The experts' bits do not change, only where the window reads them.
+    int lend_k = 0, lend_c = 0, lend_stride = 0;
+    std::vector<uint32_t> lend_bytes;  // [C] the classes' slab sizes
+    std::vector<int> lend_kc;          // [C] a table row's length
+    uint8_t* lend_tab = nullptr;       // pinned: the table nc_moe_vdedup.comp reads (header, then addr[layer][C][K])
+    uint32_t *lend_cnt_d = nullptr, *lend_cnt_h = nullptr;  // [layer][C] takes
+    int32_t *lend_rec_d = nullptr, *lend_rec_h = nullptr;   // [layer][C][K] the expert that took a slot
+    struct Lent { int slot, expert; uint64_t last; };
+    std::vector<Lent> lent;            // [layer][C][K] (slot -1: none)
+    bool lend_live = false;
+    double ls_lent = 0, ls_used = 0, ls_win = 0, ls_want = 0, ls_demand = 0;  // statistics
+    void lend_init();
+    std::vector<double> lend_rate;     // [layer][C] misses a window row brought lately
+    double lend_margin = 1.25;         // lent = rate * T * margin + 1 (NCVK_WIN_LEND_MARGIN)
+    void lend_begin(int T);
+    void lend_end();
     float* hfin_raw = nullptr;                          // [kHistSlots][D] the window's final hidden rows, before the lm_head's rotation
     std::vector<float*> gdp_S_hist, gdp_prev_hist;      // per GDP layer [kHistSlots][state]
     CopyEnt* rb_ents = nullptr;                         // [slot][n_rb]: the copies that put the state after token `slot` back

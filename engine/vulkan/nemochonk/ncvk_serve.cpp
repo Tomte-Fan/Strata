@@ -352,6 +352,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             const char* finish = "length";
             const double tg0 = now_s();
             SpecStats st;
+            double ws0[7], ls0[5] = {e.ls_lent, e.ls_used, e.ls_win, e.ls_want, e.ls_demand};
+            std::copy(e.ws, e.ws + 7, ws0);
             bool mtp_live = false;  // (a drafting request) the drafter's window still follows the answer at the end
             if (spec_req) {
                 // cycles of the speculative decoder (ncvk_spec.hpp): each feeds the last token and the accepted drafts and emits n_acc + 1
@@ -389,6 +391,18 @@ int run_serve(Engine& e, const ServeOpts& so) {
                                  static_cast<unsigned long long>(st.look_drafted), static_cast<unsigned long long>(st.mtp_accepted),
                                  static_cast<unsigned long long>(st.mtp_drafted), static_cast<unsigned long long>(st.mtp_cycles),
                                  static_cast<unsigned long long>(st.mtp_gated), static_cast<unsigned long long>(st.mtp_plain));
+                if (e.win_stat) {  // (NCVK_WIN_STATS=1) the request's windows: time by rows, and where their experts came from
+                    std::fprintf(stderr, "[ncvk] spec windows ms by rows:");
+                    for (int t = 1; t <= Engine::kHistSlots; ++t)
+                        if (st.win_n[t]) std::fprintf(stderr, " T%d %.2f (%llu)", t, st.win_ms[t] / st.win_n[t], static_cast<unsigned long long>(st.win_n[t]));
+                    const double w = std::max(1.0, e.ws[0] - ws0[0]), pairs = e.ws[1] - ws0[1], items = e.ws[2] - ws0[2], mi = e.ws[3] - ws0[3];
+                    const double lr = e.ws[4] - ws0[4], ram = e.ws[5] - ws0[5];
+                    const double lw = std::max(1.0, e.ls_win - ls0[2]), took = e.ws[6] - ws0[6];
+                    std::fprintf(stderr, "; a window: rows %.2f, items %.1f (%.2f pairs an item), misses %.1f: lent slots %.1f, step ring %.1f, layer ring %.1f, from RAM %.1f; "
+                                 "slots wanted %.1f, lent %.1f, kept %.1f (misses that asked %.1f)\n",
+                                 pairs / w / (10.0 * e.moe_lids.size()), items / w, pairs / std::max(1.0, items), (mi + took) / w, took / w, (mi - lr - ram) / w, lr / w, ram / w,
+                                 (e.ls_want - ls0[3]) / lw, (e.ls_lent - ls0[0]) / lw, (e.ls_used - ls0[1]) / lw, (e.ls_demand - ls0[4]) / lw);
+                }
             } else {
                 while (gen_cnt < max_new) {
                     if (stop_req()) { finish = "stopped"; break; }
