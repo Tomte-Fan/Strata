@@ -3,6 +3,8 @@
 // confirms is kept, plus the window's next token (the bonus), the GDP state goes back to after the last kept token.
 #include "ncvk_spec.hpp"
 
+#include "ncvk_mtp.hpp"
+
 #include <algorithm>
 
 namespace ncvk {
@@ -49,11 +51,13 @@ int Look::propose(int32_t y_cur, int max_k, int32_t* out) const {
 
 int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, std::vector<int32_t>& out, bool use_spec, Look& lk, SpecStats& st,
                   const SpecOpts& so, double* t_prefill) {
-    constexpr int32_t EOS = 2;
+    const int32_t EOS = so.eos;
     out.clear();
     E.reset();
+    const bool mtp = use_spec && so.mtp && E.mtp && E.mtp->loaded && E.window_exact();
     const double tp0 = now_s();
-    E.forward(prompt.data(), static_cast<int>(prompt.size()), nullptr, 1);
+    if (mtp) mtp_forward_prompt(E, prompt.data(), static_cast<int>(prompt.size()));  // + the drafter's window and h_prev
+    else E.forward(prompt.data(), static_cast<int>(prompt.size()), nullptr, 1);
     int32_t y = E.next_token_greedy();
     if (t_prefill) *t_prefill = now_s() - tp0;
     out.push_back(y);
@@ -71,22 +75,53 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
         }
         return static_cast<int>(out.size());
     }
+    MtpState* m = mtp ? E.mtp : nullptr;
+    // h_prev after a one-row step: the decode step leaves its final hidden row unrotated in hfin when the lm_head takes the fused rotation
+    const Tensor& lmw = E.T("output.weight");
+    const bool hfin_raw1 = !lmw.fwht || gemv_fwht_shape(lmw.code, lmw.cols, false);
     lk.reset(prompt.data(), static_cast<int>(prompt.size()));
     lk.append(&y, 1);
+    if (m) mtp_note_tokens(E, &y, 1);
     int32_t chain[Engine::kHistSlots], vt[Engine::kHistSlots];
     while (static_cast<int>(out.size()) < max_new && y != EOS) {
         ++st.cycles;
         const int budget = max_new - static_cast<int>(out.size());
         const double td0 = now_s();
         const int max_win = std::min(std::min(so.max_window, Engine::kHistSlots) - 1, budget - 1);
-        const int k = max_win > 0 ? lk.propose(y, max_win, chain) : 0;
+        const int eff_d = m ? std::max(1, std::min(m->max_depth, max_win)) : 0;
+        int k = max_win > 0 ? lk.propose(y, max_win, chain) : 0;
+        bool used_look = false, used_mtp = false;
+        if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
+            used_look = true;
+        } else if (m && max_win > 0) {
+            // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain
+            mtp_draft(E, y, eff_d);
+            m->mpos += 1;  // step 0's cell (y_cur, h_prev) is committed
+            k = 0;
+            chain[k++] = m->res_h[0].tok;
+            for (int d = 1; d < eff_d; ++d) {
+                if (m->res_h[d - 1].tok == EOS || m->res_h[d - 1].prob < m->dcut) break;
+                chain[k++] = m->res_h[d].tok;
+            }
+            used_mtp = true;
+            st.mtp_steps += static_cast<uint64_t>(eff_d);
+        } else {
+            k = 0;
+        }
         const double tv0 = now_s();
         st.t_draft += tv0 - td0;
-        if (k < std::max(1, so.look_min)) {  // no draft: a plain decode step
+        if (k == 0) {  // no draft: a plain decode step
             E.forward(&y, 1, nullptr, 1);
+            const int32_t y0 = y;
             y = E.next_token_greedy();
             out.push_back(y);
             lk.append(&y, 1);
+            if (m) {
+                mtp_note_tokens(E, &y, 1);
+                mtp_forward_batch(E, &y0, m->h_prev, 1, true);  // the cell (y_cur, h_prev), then h_prev from this step
+                if (hfin_raw1) E.q.memcpy(m->h_prev, E.hfin, static_cast<size_t>(E.D) * 4);
+                else m = nullptr;  // (no unrotated row to continue from: LOOK only from here)
+            }
             ++st.plain_steps;
             ++st.emitted;
             const double dt = now_s() - tv0;
@@ -110,6 +145,15 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
         ++st.windows;
         st.drafted += static_cast<uint64_t>(k);
         st.accepted += static_cast<uint64_t>(n_acc);
+        if (used_mtp) {
+            ++st.mtp_cycles; st.mtp_drafted += static_cast<uint64_t>(k); st.mtp_accepted += static_cast<uint64_t>(n_acc);
+            for (int d = 0; d < k && d <= n_acc && d < 8; ++d) {
+                const int pb = std::max(0, std::min(9, static_cast<int>(m->res_h[d].prob * 10.f)));
+                ++st.d_tried[d]; ++st.p_tried[pb];
+                if (d < n_acc) { ++st.d_acc[d]; ++st.p_acc[pb]; }
+            }
+        }
+        if (used_look) { ++st.look_cycles; st.look_drafted += static_cast<uint64_t>(k); st.look_accepted += static_cast<uint64_t>(n_acc); }
         E.rollback(n_acc);
         bool stop = false;
         for (int j = 0; j < n_acc && !stop; ++j) {
@@ -122,6 +166,14 @@ int spec_generate(Engine& E, const std::vector<int32_t>& prompt, int max_new, st
         st.emitted += static_cast<uint64_t>(n_acc) + 1;
         if (n_acc > 0) lk.append(chain, n_acc);
         lk.append(&bonus, 1);
+        if (m) {
+            // the drafter's window: the accepted cells (draft j, the trunk's hidden row j), h_prev = the trunk's row n_acc
+            if (n_acc > 0) mtp_note_tokens(E, chain, n_acc);
+            mtp_note_tokens(E, &bonus, 1);
+            if (used_look) mtp_forward_batch(E, &y, m->h_prev, 1, true);  // (LOOK skipped step 0, which writes the cell (y_cur, h_prev))
+            if (n_acc > 0) mtp_forward_batch(E, chain, E.hfin_raw, n_acc, true);
+            E.q.memcpy(m->h_prev, E.hfin_raw + static_cast<size_t>(n_acc) * E.D, static_cast<size_t>(E.D) * 4);
+        }
         y = bonus;
         st.t_post += now_s() - tp;
         if (stop) break;

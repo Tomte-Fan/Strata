@@ -118,6 +118,9 @@ struct Opts {
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
     bool spec = false;            // speculative decoding: the GDP history (kHistSlots states a layer) and the verify window's buffers
+    std::string dmtp5;            // the DMTP-5 drafter's shard (ncvk_mtp.cpp; turns spec on); loaded before the expert pool is sized
+    int mtp_depth = 0;            // drafts a cycle at most (0: the drafter's default, 3)
+    float dcut = -1.f;            // a chained draft only after one with at least this probability (< 0: the drafter's default, 0.35)
 };
 
 struct Prof {
@@ -186,6 +189,9 @@ struct Pool {
 };
 
 bool promo_pipe_wanted(double free_gib_after_fixed);  // ncvk_engine.cpp: the pipelined admissions are wanted (Engine::promo_pipe)
+// S8_K superblocks [N][K] -> the engine's S8R (int8 [N][K], then fp16 group scales [N][K/64]); ncvk_engine.cpp
+void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst);
+struct MtpState;                                       // ncvk_mtp.hpp
 
 class Engine {
 public:
@@ -301,6 +307,8 @@ public:
     // layer on (RX 9070 XT, 2026-12-22, --ram-gib 16: ident T=4 11780/12288 final hidden floats differ), so drafting is turned off there.
     bool window_moe_rows_ok() const { return uniform_flags && async_ok && ring_ents && ring_cnt && hist_d && ones_d; }
     bool window_exact() const { return window_moe_rows_ok() && !std::getenv("NCVK_SIMPLE_MOE") && !gdp_S_hist.empty() && am_h; }
+    MtpState* mtp = nullptr;                            // the DMTP-5 drafter (Opts::dmtp5), or null
+    std::function<void(int pos0, int n)> chunk_cb;      // (the drafter's prompt catch-up) after a prompt chunk's blocks, the state flushed
     std::function<void(int bi, int n)> tap_cb;          // (ident) after every block, the state flushed
     std::function<void(const char* name, const float* p, size_t n)> sub_cb;  // (ident) named buffers inside a block (cur_block)
     int cur_block = -1;

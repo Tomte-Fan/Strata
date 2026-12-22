@@ -99,3 +99,5 @@
     {"nc_g1m_30_m8", "nc_gemv1m", nc_g1m_30_m8_spv, sizeof(nc_g1m_30_m8_spv), false, 32, 128},
     {"nc_g1rot", "nc_g1rot", nc_g1rot_spv, sizeof(nc_g1rot_spv), false, 32, 128},
     {"nc_g1rot_r", "nc_g1rot", nc_g1rot_r_spv, sizeof(nc_g1rot_r_spv), false, 32, 128},
+    // the DMTP-5 drafter
+    {"nc_mtp", "nc_mtp", nc_mtp_spv, sizeof(nc_mtp_spv), false, 32, 256},

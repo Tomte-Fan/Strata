@@ -127,4 +127,21 @@ void gather_rows(Stream q, const float* src, const int32_t* rows, float* dst, in
 void scatter_rows(Stream q, const float* src, const int32_t* pos, float* dst, int R, int K);
 void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows);
 
+// ---- the DMTP-5 drafter (nc_mtp.comp; ncvk_mtp.cpp) ----------------------------------------------------------------------------------------
+struct MtpRes { int32_t tok; float prob, logit; int32_t row; };  // a draft: token, top-1 softmax probability, logit, head row
+static_assert(sizeof(MtpRes) == 16);
+// top-K of the 512 experts the mask marks (null: all), weights renormalised x scale
+void mtp_router(Stream q, const float* logits, const float* bias, const uint8_t* mask, int32_t* idx, float* w, int N, int K, float scale);
+// the K expert products' items of token 0 (w1 then w2) from the drafter's expert directory
+void mtp_items(Stream q, const int32_t* idx, const ExpDev* dir, MultiItem* items, const float* zin, float* h, float* eo, int K);
+// N rows of K / V into the INT8 window at rows (pos + t) & (W - 1)
+void mtp_ring_append(Stream q, const float* k, const float* v, int8_t* kc, int8_t* vc, float* ks, float* vs, int pos, int N, int W);
+// attention of N query rows (q_pos = pos + t) over the window, nsplit splits (<= 32) and their combine
+void mtp_ring_attn(Stream q, const float* qv, const int8_t* kc, const int8_t* vc, const float* ks, const float* vs, int pos, int pos_lo, int N, int W, int nsplit,
+                   float* split_o, float* split_ml, float* out);
+void mtp_combine_rms(Stream q, const float* eo, const float* w, float* zn, int N, int K, float eps);
+void mtp_res3_rms(Stream q, const float* a, const float* b, const float* c, const float* w, float* out, int N, int H, float eps);
+// the draft head's top-1 over n logits rows (map: row -> token, -1 empty): partials part [G][4], result res, token tok_out[0] (optional)
+void mtp_head_top1(Stream q, const float* logits, const int32_t* map, int n, float* part, int G, MtpRes* res, int32_t* tok_out);
+
 }  // namespace ncvk

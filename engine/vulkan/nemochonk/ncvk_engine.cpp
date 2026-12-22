@@ -9,6 +9,7 @@
 #include <numeric>
 
 #include "ncx_pack.hpp"
+#include "ncvk_mtp.hpp"
 
 namespace ncvk {
 
@@ -58,7 +59,7 @@ Engine::Engine() {
 }
 
 // S8_K superblocks [fp16 D][4 x u8 group scale][256 x int8] -> int8 [N][K] followed by fp16 group scales [N][K/64] (D * scale / 255)
-static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
+void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
     const int nsb = K >> 8;
     int8_t* wq = reinterpret_cast<int8_t*>(dst);
     uint16_t* sc = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(N) * K);
@@ -211,7 +212,9 @@ void Engine::load(const Opts& op) {
         CH = (fgc > 0 && fgc < 14.0) ? 1024 : 2048;
     }
     alloc_state();
+    if (!o.dmtp5.empty()) o.spec = true;
     if (o.spec) alloc_spec();  // (before the expert pool: the pool gets what is left)
+    if (!o.dmtp5.empty()) mtp_load(*this, o.dmtp5);  // (the same)
 
     // expert pool
     exp_dev.assign(28 * 512, nullptr);
@@ -765,6 +768,10 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
         if (tap_cb) { state_flush(); tap_cb(static_cast<int>(bi), n); }
     }
     past += n;
+    if (chunk_cb) {
+        state_flush();
+        chunk_cb(past - n, n);
+    }
     if (all_cb) {
         state_flush();
         // logits of every position of this chunk, 32 rows at a time (golden / KL runs)
