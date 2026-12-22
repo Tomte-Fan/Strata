@@ -5224,7 +5224,13 @@ struct PfTimer {
         if (strata::prefill::timer_mark_repeats(ph.data(), used, phase)) return;
         if (used == ev.size()) {
             cudaEvent_t e = nullptr;
+#if defined(STRATA_GPU_VULKAN)
+            // AMD Vulkan: a mark is a timestamp in the open command buffer, not a queue submit of its own (an event
+            // record is a submit there); only fold reads them, after the stream's sync (runtime.cpp, kEventLazyTiming)
+            cudaEventCreateWithFlags(&e, strata::gpu::kEventLazyTiming);
+#else
             cudaEventCreate(&e);
+#endif
             ev.push_back(e);
             ph.push_back(0);
         }
@@ -5968,6 +5974,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 stats_.ms_ple += ms_since(tp);
                 return true;
             }
+#if defined(STRATA_GPU_VULKAN)
+            // AMD Vulkan, STRATA_PREFILL_TIMING=1: the stream's queued work goes to the card before the host waits for the
+            // rows.  A mark there is a timestamp in the open command buffer (runtime.cpp, kEventLazyTiming): without this
+            // the wait lands on the next stage's marks ("ple" 46, "gemm gate/up" 844 ms on an RX 9070 XT, 16K) instead
+            // of on "ple" (190 / 744).  No change without the timing: measured no faster (5322 / 5322 tok/s, 2026-12-22).
+            if (pt.on && ple_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                static cudaEvent_t fl = [] { cudaEvent_t e = nullptr; cudaEventCreateWithFlags(&e, cudaEventDisableTiming); return e; }();
+                if (fl != nullptr) cudaEventRecord(fl, m.cs);
+            }
+#endif
             if (!ple_next.get()) {
                 err = ple_next_err;
                 return false;
