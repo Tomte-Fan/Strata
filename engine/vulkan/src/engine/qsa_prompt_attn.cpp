@@ -167,6 +167,17 @@ Pipeline pipe_f16() {
     return p;
 }
 
+// qsa_prompt_attn_r's gated epilogue (qsa_prompt_attn_rf's, for 8 or fewer heads a KV head: Qwen4-35B-A3B): the attention writes
+// the gated FP16 image itself, so the separate gate_attn pass and the FP32 attn round trip are gone (the same bits as the
+// attention followed by gate_attn; vk-qsa compares the two).  HIP fuses the gate for any head count (qsa_fuse_gate).
+// Qwen4-35B-A3B compact pack, 16,057-token prompt (the second run), STRATA_PREFILL_TIMING, 2026-12-22: RX 7900 XTX
+// (qsa_prompt_attn_r16) "qsa proj" 170 -> 139 ms, "qsa attn" 328 -> 329; RX 9070 XT (qsa_prompt_attn_r) 160 -> 108 and
+// 322 -> 325.  STRATA_VK_PA_R_GATE=0 keeps gate_attn after qsa_prompt_attn_r / r16.
+bool r_gate_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_VK_PA_R_GATE"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
 bool addr_of(const void* p, uint64_t* a) { return p != nullptr && device_address(p, a) && (*a % 4) == 0; }
 
 
@@ -204,7 +215,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     if (p == nullptr && !i8) p = pipe_f16();
     if (p == nullptr) p = pipe();
     if (p == nullptr) return false;
-    if (qf != nullptr && (p != pipe_rf() || ld16 < s.n_head * 256 || (ld16 % 2) != 0)) return false;
+    if (qf != nullptr && ((p != pipe_rf() && !(p == pipe_r() && r_gate_on())) || ld16 < s.n_head * 256 || (ld16 % 2) != 0)) return false;
     PcPrompt pc{int32_t(s.n_head_kv), int32_t(s.page_size), int32_t(cap), i8 ? 1 : 0, int32_t(s.n_head),
                 1.0f / std::sqrt(256.0f), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     if (qf != nullptr) {
@@ -240,8 +251,8 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     return launch(q, pools, ids, steps, cap, s, attn, n_q, stream, nullptr, 0);
 }
 
-// The output gate in the epilogue (the prefill's STRATA_QSA_FUSE_GATE, on by default): where qsa_prompt_attn_rf takes the
-// call, the gated FP16 image the prefill's gate_attn would write, the same bits (gate_attn's expression and rounding), and
+// The output gate in the epilogue (the prefill's STRATA_QSA_FUSE_GATE, on by default): where qsa_prompt_attn_rf, or
+// qsa_prompt_attn_r / r16 with r_gate_on(), takes the call, the gated FP16 image the prefill's gate_attn would write, the same bits (gate_attn's expression and rounding), and
 // `attn` is neither written nor read back.  STRATA_VK_PA_GATE=0 keeps the separate gate_attn pass.  Anything else: false.
 bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                                  int64_t cap, const QsaShapes& s, const float* qf, uint16_t* o16, int64_t ld16,
