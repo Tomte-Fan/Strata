@@ -321,15 +321,71 @@ int cmd_ident2(Engine& E, const Prompt& pr, int ntok) {
 
 // ---- bench-window ----------------------------------------------------------------------------------------------------------------------
 int cmd_bench_window(Engine& E, const Prompt& pr, int reps) {
-    const int need = reps * Engine::kHistSlots + Engine::kHistSlots + 2;
+    // (tests) NCVK_BW_T=a,b,..: only these window sizes; NCVK_BW_NEED=N: N plain steps first (default reps * 8 + 10); with --prof the
+    // engine's stage times (each stage waits for the card) per plain step and per window
+    const int need = std::getenv("NCVK_BW_NEED") ? std::max(reps * Engine::kHistSlots + Engine::kHistSlots + 2, std::atoi(std::getenv("NCVK_BW_NEED")))
+                                                 : reps * Engine::kHistSlots + Engine::kHistSlots + 2;
+    bool want_t[Engine::kHistSlots + 1] = {};
+    if (const char* e = std::getenv("NCVK_BW_T")) {
+        for (const char* c = e; *c;) { const int t = std::atoi(c); if (t >= 1 && t <= Engine::kHistSlots) want_t[t] = true; while (*c && *c != ',') ++c; if (*c) ++c; }
+    } else {
+        for (int t = 1; t <= Engine::kHistSlots; ++t) want_t[t] = true;
+    }
+    auto prof_out = [&](const char* tag, double n) {
+        if (!E.o.prof) return;
+        double tot = 0;
+        for (auto& kv : E.prof.t) tot += kv.second;
+        for (auto& kv : E.prof.t) std::printf("PROF-%s %-14s %8.3f ms  calls %.1f\n", tag, kv.first.c_str(), 1e3 * kv.second / n, E.prof.n[kv.first] / n);
+        std::printf("PROF-%s %-14s %8.3f ms\n", tag, "(sum)", 1e3 * tot / n);
+        E.prof.t.clear();
+        E.prof.n.clear();
+    };
+    if (std::getenv("NCVK_BW_COPY")) {
+        // (a test) PCIe copies of whole slabs from the RAM tier into the miss ring with nc_copy, as a window's MoE layer launches them:
+        // n slabs in three parts (w1, then the two halves of the rest), one launch a part.  The slabs are the hottest non-resident experts.
+        std::vector<int> cand;
+        for (size_t g = 0; g < E.ents.size() && cand.size() < 512; ++g) if (!E.exp_dev[g] && E.exp_host[g]) cand.push_back(static_cast<int>(g));
+        CopyEnt* ce = E.halloc<CopyEnt>(3 * 80);
+        for (int n : {1, 4, 8, 16, 32, 64, 80}) {
+            if (n > static_cast<int>(cand.size()) || n > E.nring) break;
+            for (int pass = 0; pass < 2; ++pass) {
+                const int reps2 = pass == 0 ? 2 : 10;
+                double bytes = 0;
+                E.sync();
+                const double c0 = now_s();
+                for (int r = 0; r < reps2; ++r) {
+                    std::memset(ce, 0, 3 * 80 * sizeof(CopyEnt));
+                    for (int i = 0; i < n; ++i) {
+                        const int g = cand[static_cast<size_t>((r * n + i) % cand.size())];
+                        const ExpertEntry& en = E.ents[static_cast<size_t>(g)];
+                        const uint32_t total = (en.body_bytes + 15u) & ~15u, cut = std::min(total, (en.w2_off + 15u) & ~15u);
+                        const uint32_t cut2 = cut + (((total - cut) / 2u + 15u) & ~15u);
+                        const uint64_t src = addr(E.exp_host[static_cast<size_t>(g)]), dst = addr(E.scratch[0] + static_cast<size_t>(i) * E.scratch_bytes);
+                        ce[i] = CopyEnt{src, dst, cut, 0};
+                        ce[80 + i] = CopyEnt{src + cut, dst + cut, cut2 - cut, 0};
+                        ce[160 + i] = CopyEnt{src + cut2, dst + cut2, total - cut2, 0};
+                        bytes += total;
+                    }
+                    for (int part = 0; part < 3; ++part) copy_slabs(E.q, ce + 80 * part, n, static_cast<uint32_t>(E.scratch_bytes));
+                    E.sync();
+                }
+                const double dt = now_s() - c0;
+                if (pass == 1) std::printf("COPY %2d slabs in 3 launches: %.3f ms, %.1f GB/s (%.2f MiB a slab)\n", n, 1e3 * dt / reps2, bytes / dt / 1e9, bytes / reps2 / n / 1048576.0);
+            }
+        }
+    }
     prefill(E, pr.ids);
     std::vector<int32_t> y{E.next_token_greedy()};
     E.sync();
+    E.prof.t.clear();
+    E.prof.n.clear();
     double t0 = now_s();
     for (int i = 0; i < need; ++i) { E.forward(&y.back(), 1, nullptr, 1); y.push_back(E.next_token_greedy()); }
     const double plain_ms = 1e3 * (now_s() - t0) / need;
     std::printf("WINDOW plain decode step (forward + argmax readback): %.2f ms (%d steps)\n", plain_ms, need);
+    prof_out("PLAIN", need);
     for (int T = 1; T <= Engine::kHistSlots; ++T) {
+        if (!want_t[T]) continue;
         prefill(E, pr.ids);
         // warm-up window, not timed
         E.verify(y.data(), T);
@@ -337,6 +393,9 @@ int cmd_bench_window(Engine& E, const Prompt& pr, int reps) {
         while (n_acc < T - 1 && E.am_h[n_acc] == y[static_cast<size_t>(n_acc) + 1]) ++n_acc;
         E.rollback(n_acc);
         int i = n_acc + 1, emitted = 0, wrong = 0;
+        E.sync();
+        E.prof.t.clear();
+        E.prof.n.clear();
         t0 = now_s();
         for (int k = 0; k < reps && i + T < static_cast<int>(y.size()); ++k) {
             E.verify(y.data() + i, T);
@@ -351,6 +410,11 @@ int cmd_bench_window(Engine& E, const Prompt& pr, int reps) {
         const double ms = 1e3 * (now_s() - t0) / reps;
         std::printf("WINDOW T=%d: %.2f ms a window (%.2f x the plain step), %.2f tokens a window, %.1f tok/s at full acceptance, windows not fully accepted %d/%d\n", T, ms,
                     ms / plain_ms, emitted / static_cast<double>(reps), emitted / (ms * 1e-3 * reps), wrong, reps);
+        {
+            char tg[16];
+            std::snprintf(tg, sizeof tg, "T%d", T);
+            prof_out(tg, reps);
+        }
         if (E.win_stat && E.ws[0] > 0) {
             const double w = E.ws[0];
             std::printf("WINDOW T=%d stats (%d windows): routed pairs %.0f, items %.1f (%.2f pairs an item), misses %.1f: step ring %.1f, layer ring %.1f, "
