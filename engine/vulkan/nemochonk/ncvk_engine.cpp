@@ -378,7 +378,7 @@ void Engine::load(const Opts& op) {
         hist_h = halloc<int32_t>(moe_lids.size() * 20);
         q.memset(hist_d, 0xFF, moe_lids.size() * 20 * 4).wait();  // -1: no ring slot
         ring_ents = dalloc<CopyEnt>(30 * vr);  // three an expert: its w1 part, then the two halves of the rest
-        ring_cnt = dalloc<uint32_t>(o.spec ? 8 : 1);
+        ring_cnt = dalloc<uint32_t>(o.spec ? 16 : 1);
         if (o.spec) {
             vitems_d = dalloc<VItem>(2 * 10 * kHistSlots);
             whist_d = dalloc<int32_t>(moe_lids.size() * 160);
@@ -386,10 +386,11 @@ void Engine::load(const Opts& op) {
             n_lring = static_cast<int>(std::min<size_t>(static_cast<size_t>(CH) * 10 * 4096 * 4 / scratch_bytes, 10 * kHistSlots));
             // NCVK_WIN_LRING=N: at most N layer ring slots (0: the misses past the step's ring are read from pinned RAM in the product)
             if (const char* e = std::getenv("NCVK_WIN_LRING")) n_lring = std::max(0, std::min(n_lring, std::atoi(e)));
-            uint32_t c[8] = {0, 0, static_cast<uint32_t>(n_lring), 0, 0, 0, 0, 0};
+            uint32_t c[16] = {0, 0, static_cast<uint32_t>(n_lring)};  // ([8..14]: the lent slots, nc_moe_vdedup.comp)
             const uint64_t a = addr(y1);
             std::memcpy(c + 4, &a, 8);
             q.memcpy(ring_cnt, c, sizeof c).wait();
+            if (ed_h) lend_init();  // (after the cache: init_cache above)
             std::fprintf(stderr, "[ncvk] verify windows: experts grouped by expert, a layer ring of %d slots in the prompt scratch\n", n_lring);
             win_stat = std::getenv("NCVK_WIN_STATS") != nullptr;
         }
@@ -892,6 +893,7 @@ void Engine::verify(const int32_t* vt, int T) {
     win_pos0 = past;
     win_T = T;
     win_rows_moe = false;
+    if (T > 1 && win_dedup) lend_begin(T);
     vexact = true;
     record_hist = true;
     prefill_chunk(vt, T, true, T);
@@ -911,9 +913,15 @@ void Engine::verify(const int32_t* vt, int T) {
     } else {
         hist_ready = false;
     }
+    if (lend_live) {
+        const size_t nb = moe_lids.size() * lend_c;
+        q.memcpy(lend_cnt_h, lend_cnt_d, nb * 4);
+        q.memcpy(lend_rec_h, lend_rec_d, nb * lend_stride * 4);
+    }
     q.wait();
+    lend_end();
     if (win_stat && T > 1 && win_dedup && whist_d) {
-        uint32_t c[8];
+        uint32_t c[16];
         q.memcpy(c, ring_cnt, sizeof c).wait();
         ws[0] += 1;
         ws[1] += static_cast<double>(T) * 10 * moe_lids.size();
@@ -921,6 +929,7 @@ void Engine::verify(const int32_t* vt, int T) {
         ws[3] += c[0];
         ws[4] += c[6] - ws_prev[6];
         ws[5] += c[3] - ws_prev[3];
+        ws[6] += c[6 + 8] - ws_prev[6 + 8];
         std::memcpy(ws_prev, c, sizeof c);
     }
 }
@@ -961,6 +970,148 @@ void Engine::init_cache() {
     if (gpu::event_create(&ev_hist) != gpu::kSuccess) throw std::runtime_error("event creation failed");
     max_promote = std::getenv("NCVK_PROMOTE_MAX") ? std::atoi(std::getenv("NCVK_PROMOTE_MAX")) : nring;
     std::fprintf(stderr, "[ncvk] decode expert cache: %zu slots in %zu size classes, up to %d admissions a step\n", slots.size(), lru.size(), max_promote);
+}
+
+// the lent slots' buffers (Opts::spec, the no-sync path's cache).  NCVK_WIN_LEND=K (default 24, 0: off) only sets the first guess of a
+// layer's misses in a window of 8 rows (split over the size classes by their share of the cache); then each layer and class lends what it
+// missed lately (a moving average) times NCVK_WIN_LEND_MARGIN (default 1.25), plus one
+void Engine::lend_init() {
+    const char* ev = std::getenv("NCVK_WIN_LEND");
+    lend_k = ev ? std::max(0, std::min(80, std::atoi(ev))) : 24;
+    if (lend_k == 0 || lru.empty() || slots.empty()) { lend_k = 0; return; }
+    // the classes by size (up to 8, the biggest shares); a row of the table holds up to 80 slots (a window's pairs in a layer)
+    std::vector<std::pair<size_t, uint32_t>> by;
+    for (const auto& kv : lru) by.push_back({kv.second.size(), kv.first});
+    std::sort(by.rbegin(), by.rend());
+    for (size_t i = 0; i < by.size() && i < 8; ++i) {
+        lend_bytes.push_back(by[i].second);
+        lend_kc.push_back(80);
+    }
+    lend_stride = 80;
+    lend_c = static_cast<int>(lend_bytes.size());
+    const size_t L = moe_lids.size(), nb = L * lend_c, ne = nb * lend_stride;
+    // how many misses a window row brings in a layer and class (a moving average of the counts nc_moe_vdedup.comp keeps), from the
+    // classes' shares of the cache at the start: K a layer for a window of 8 rows
+    lend_rate.assign(nb, 0.0);
+    for (size_t li = 0; li < L; ++li)
+        for (int c = 0; c < lend_c; ++c) lend_rate[li * lend_c + c] = lend_k / 8.0 * by[static_cast<size_t>(c)].first / slots.size();
+    if (const char* m = std::getenv("NCVK_WIN_LEND_MARGIN")) lend_margin = std::max(0.5, std::atof(m));
+    lend_tab = halloc<uint8_t>(128 + ne * 8);
+    std::memset(lend_tab, 0, 128 + ne * 8);
+    uint32_t* hd = reinterpret_cast<uint32_t*>(lend_tab);
+    for (int c = 0; c < lend_c; ++c) { hd[c] = lend_bytes[c]; hd[8 + c] = static_cast<uint32_t>(lend_kc[c]); }
+    hd[16] = static_cast<uint32_t>(lend_c);
+    hd[17] = static_cast<uint32_t>(lend_stride);
+    lend_cnt_d = dalloc<uint32_t>(nb);
+    lend_cnt_h = halloc<uint32_t>(nb);
+    lend_rec_d = dalloc<int32_t>(ne);
+    lend_rec_h = halloc<int32_t>(ne);
+    lent.assign(ne, Lent{-1, -1, 0});
+    std::string cls;
+    for (int c = 0; c < lend_c; ++c) cls += std::string(c ? ", " : " ") + std::to_string(lend_bytes[c] >> 10) + " KiB";
+    std::fprintf(stderr, "[ncvk] verify windows: the expert cache lends slots to a window's misses (as many as a layer missed lately, classes%s)\n", cls.c_str());
+}
+
+// before a window (the device idle, the step's admissions done): lend the least recently used slots the last step did not use; their
+// experts leave the directory (the window reads them from RAM if it needs them)
+void Engine::lend_begin(int T) {
+    lend_live = false;
+    if (lend_k == 0) return;
+    const int L = static_cast<int>(moe_lids.size());
+    uint64_t* tab = reinterpret_cast<uint64_t*>(lend_tab + 128);
+    for (int c = 0; c < lend_c; ++c) {
+        auto& cls = lru[lend_bytes[c]];
+        for (int li = 0; li < L; ++li)
+            for (int j = 0; j < lend_stride; ++j) {
+                const size_t b = (static_cast<size_t>(li) * lend_c + c) * lend_stride + j;
+                Lent& le = lent[b];
+                le = Lent{-1, -1, 0};
+                tab[b] = 0;
+                const double want = lend_rate[static_cast<size_t>(li) * lend_c + c] * T * lend_margin + 1.0;
+                if (j >= std::min(lend_stride, static_cast<int>(want))) continue;
+                ls_want += 1;
+                auto it = cls.begin();
+                while (it != cls.end() && it->first < tick_no && slots[it->second].expert >= 0 && !exp_host[slots[it->second].expert]) ++it;  // (no RAM copy: it stays)
+                if (it == cls.end() || it->first >= tick_no) continue;
+                const int s = it->second;
+                Slot& sl = slots[s];
+                le = Lent{s, sl.expert, it->first};
+                cls.erase(it);
+                tab[b] = addr(sl.ptr);
+                const int gv = sl.expert;
+                if (gv >= 0) {
+                    exp_dev[gv] = nullptr;
+                    exp_slot[gv] = -1;
+                    ed_h[gv].ptr = addr(exp_host[gv]);
+                    ed_h[gv].vram = 0;
+                }
+                sl.expert = -1;
+                ls_lent += 1;
+            }
+    }
+    q.memset(lend_cnt_d, 0, static_cast<size_t>(L) * lend_c * 4);
+    const uint64_t a[3] = {addr(lend_tab), addr(lend_cnt_d), addr(lend_rec_d)};
+    q.memcpy(ring_cnt + 8, a, sizeof a);
+    lend_live = true;
+}
+
+// after a window (the device idle): a used slot keeps the expert that took it, an unused one gets its expert back (or stays free when the
+// window admitted that expert elsewhere)
+void Engine::lend_end() {
+    if (!lend_live) return;
+    lend_live = false;
+    ls_win += 1;
+    const int L = static_cast<int>(moe_lids.size());
+    for (size_t b = 0; b < lend_rate.size(); ++b) {
+        lend_rate[b] = 0.8 * lend_rate[b] + 0.2 * lend_cnt_h[b] / std::max(1, win_T);
+        ls_demand += lend_cnt_h[b];
+    }
+    for (int pass = 0; pass < 2; ++pass)
+        for (int li = 0; li < L; ++li)
+            for (int c = 0; c < lend_c; ++c) {
+                const size_t b = static_cast<size_t>(li) * lend_c + c;
+                const int used = static_cast<int>(std::min<uint32_t>(lend_cnt_h[b], static_cast<uint32_t>(lend_kc[c])));
+                auto& cls = lru[lend_bytes[c]];
+                for (int j = 0; j < lend_kc[c]; ++j) {
+                    Lent& le = lent[b * lend_stride + j];
+                    if (le.slot < 0) continue;
+                    Slot& sl = slots[le.slot];
+                    if (pass == 0 && j < used) {  // taken: the slab of expert e of this layer is there now
+                        const int e = lend_rec_h[b * lend_stride + j];
+                        const int g = moe_lids.empty() ? 0 : li * 512 + e;
+                        if (e < 0 || e >= 512 || exp_slot[g] >= 0) {  // (the cache's books and the card disagree: stop rather than compute wrong)
+                            std::fprintf(stderr, "[ncvk] lent slot: layer %d class %d take %d of %d: expert %d is already cached\n", li, c, j, used, e);
+                            throw std::runtime_error("lent slot: a bad record");
+                        }
+                        sl.expert = g;
+                        sl.last = tick_no;
+                        cls.insert({tick_no, le.slot});
+                        exp_slot[g] = le.slot;
+                        exp_dev[g] = sl.ptr;
+                        ed_h[g].ptr = addr(sl.ptr);
+                        ed_h[g].vram = 1;
+                        ls_used += 1;
+                        le.slot = -1;
+                    } else if (pass == 1 && j >= used) {  // not taken: its expert back, unless the window put that expert elsewhere
+                        const int gv = le.expert;
+                        if (gv >= 0 && exp_slot[gv] < 0) {
+                            sl.expert = gv;
+                            sl.last = le.last;
+                            exp_slot[gv] = le.slot;
+                            exp_dev[gv] = sl.ptr;
+                            ed_h[gv].ptr = addr(sl.ptr);
+                            ed_h[gv].vram = 1;
+                        } else {
+                            sl.expert = -1;
+                            sl.last = 0;
+                        }
+                        cls.insert({sl.last, le.slot});
+                        le.slot = -1;
+                    }
+                }
+            }
+    const uint64_t z[3] = {0, 0, 0};
+    q.memcpy(ring_cnt + 8, z, sizeof z);  // (a window with nothing lent reads no table)
 }
 
 void Engine::promote_step() {

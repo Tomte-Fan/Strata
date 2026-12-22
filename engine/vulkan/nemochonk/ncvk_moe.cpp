@@ -341,7 +341,7 @@ void Engine::moe_layer_rows(int lid, int Tn) {
     if (win_dedup) {
         moe_vdedup(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, vitems_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
                    scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
-                   whist_d + static_cast<size_t>(slot) * 160, win_group);
+                   whist_d + static_cast<size_t>(slot) * 160, win_group | (slot << 8));  // (the layer: its lent slots)
     } else {
         moe_vprep(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
                   scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,

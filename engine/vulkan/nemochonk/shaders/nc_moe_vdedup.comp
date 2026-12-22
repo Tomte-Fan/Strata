@@ -10,6 +10,11 @@
 // copy entries (the parts of nc_moe_prep.comp) are ents[u], ents[n + u], ents[2n + u]; the other entries of [0, n) are empty.  The item
 // count goes to scnt[1]; scnt[3], [6], [7] count the misses read from RAM, the layer-ring copies and the items.  hist: the expert
 // cache's record of the window's layer (ids [80], then ring slots [80]; -1 past n and for the pairs that took no slot).
+// LENT SLOTS (Engine::lend_begin): when scnt[8..9] holds a table's address, a missed slab first takes a slot of the expert cache that the
+// host lent to this layer (pad >> 8) and the slab's size class: the copy goes straight there, and the cache keeps it after the window.
+// Table: uint bytes[8] (the classes' slab sizes), uint kc[8] (the row length), C, K (the row stride), then at byte 128 uint64
+// addr[layer][C][K] (0: nothing lent; the lent slots are a prefix of the row); scnt[10..11] the take counters [layer][C] (every miss of
+// the class counts, lent or not), scnt[12..13] the record [layer][C][K] (the expert that took the slot), scnt[14] counts the takes.
 // Every pair keeps the decode step's inputs and outputs, and nc_multi2t.comp computes each row as nc_multi2.comp does: the decode bits.
 #version 460
 #include "nc_common.glsl"
@@ -38,7 +43,8 @@ shared uint s_nl;
 
 void main() {
     const uint i = gl_LocalInvocationID.x, n = p.T * 10u;
-    const uint G = p.pad == 0u ? 4u : min(p.pad, 4u);   // tokens an item at most
+    const uint gp = p.pad & 255u, li = p.pad >> 8;
+    const uint G = gp == 0u ? 4u : min(gp, 4u);         // tokens an item at most
     int e = -1;
     if (i < n) { e = I32(p.idx).v[i]; s_e[i] = e; }
     barrier();
@@ -65,7 +71,26 @@ void main() {
     if (i < n && rk == 0u) {
         uint64_t w = d.ptr;
         int k = -1, r = 0;
-        if ((d.vram & 255u) == 0u && p.ents != 0ul) {
+        bool lent = false;
+        const uint64_t vt = p.ents != 0ul ? U64(p.scnt).v[4] : 0ul;
+        if ((d.vram & 255u) == 0u && vt != 0ul) {
+            const uint C = U32(vt).v[16], K = U32(vt).v[17];
+            uint c = 8u;
+            for (uint j = 0u; j < C; ++j) if (U32(vt).v[j] == d.bytes) c = j;
+            if (c < C) {
+                const uint b = li * C + c;
+                const uint s = atomicAdd(Cnt(U64(p.scnt).v[5]).c[b], 1u);
+                const uint64_t lw = s < U32(vt).v[8u + c] ? U64(vt + 128ul).v[b * K + s] : 0ul;
+                if (lw != 0ul) {  // (0: the host found no slot to lend there; the lent ones are a prefix of the row)
+                    lent = true;
+                    r = 1;
+                    w = lw;
+                    I32(U64(p.scnt).v[6]).v[b * K + s] = e;
+                    atomicAdd(Cnt(p.scnt).c[14], 1u);
+                }
+            }
+        }
+        if ((d.vram & 255u) == 0u && p.ents != 0ul && !lent) {
             const uint s = atomicAdd(Cnt(p.scnt).c[0], 1u);
             if (s < p.nscr) {
                 k = int(s);
