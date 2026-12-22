@@ -282,12 +282,12 @@ void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem*
 }
 
 void moe_vdedup(Stream q, int T, const int32_t* idx, const ExpDev* ed, VItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
-                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist) {
+                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist, int group) {
     PIPE(pp, "nc_moe_vdedup");
     if (T < 1 || T > 8) { std::fprintf(stderr, "ncvk: moe_vdedup takes 1..8 tokens (%d)\n", T); std::exit(1); }
     struct { uint64_t idx, dir, items, xrot, xraw, h, eo, f1, f2, cnt, ents, scr, scnt, hist; uint32_t nscr, scr_bytes, T, pad; } pc{
         addr(idx), addr(ed), addr(items), addr(xrot), addr(xraw), addr(h), addr(eo), addr(f1), addr(f2), addr(cnt), ents ? addr(ents) : 0, scr ? addr(scr) : 0,
-        addr(scnt), hist ? addr(hist) : 0, nscr, scr_bytes, static_cast<uint32_t>(T), 0};
+        addr(scnt), hist ? addr(hist) : 0, nscr, scr_bytes, static_cast<uint32_t>(T), static_cast<uint32_t>(group)};
     launch(q, pp, pc, 1);
 }
 
