@@ -1,7 +1,7 @@
 // nc_moe_vdedup.comp - the expert items of a VERIFY WINDOW grouped by expert (ncsy moe_prep_items_dedup): the window's n = T * 10 routed
-// pairs (pair i = token t = i / 10, its j-th expert) become one item per expert and per 4 tokens that routed to it, so nc_multi2t.comp
-// reads each slab once for up to 4 tokens.  One workgroup.  For each pair i:
-//   item u (w1 at items[u], w2 at items[n + u]), token slot s = (pair i's rank among the pairs of its expert) % 4:
+// pairs (pair i = token t = i / 10, its j-th expert) become one item per expert and per G tokens that routed to it (G = pad, 1..4; 0: 4),
+// so nc_multi2t.comp reads each slab once for up to G tokens.  A missed slab is copied once whatever G is.  One workgroup.  For each pair i:
+//   item u (w1 at items[u], w2 at items[n + u]), token slot s = (pair i's rank among the pairs of its expert) % G:
 //     w1 x[s] = row t of xrot (z of token t rotated) or of xraw (z) by the expert's rot1, w1 y[s] = h row i,
 //     w2 x[s] = h row i, w2 y[s] = eo row i,
 //   f1[i] / f2[i] the rotation flags (bit 1 of f2: the item's slab is copied into the ring this layer), the hit counters (per pair).
@@ -38,6 +38,7 @@ shared uint s_nl;
 
 void main() {
     const uint i = gl_LocalInvocationID.x, n = p.T * 10u;
+    const uint G = p.pad == 0u ? 4u : min(p.pad, 4u);   // tokens an item at most
     int e = -1;
     if (i < n) { e = I32(p.idx).v[i]; s_e[i] = e; }
     barrier();
@@ -48,13 +49,13 @@ void main() {
             if (j < i) { if (rk == 0u) g0 = j; ++rk; }
             ++tot;
         }
-        s_lead[i] = (rk & 3u) == 0u ? 1u : 0u;
+        s_lead[i] = rk % G == 0u ? 1u : 0u;
     }
     barrier();
     uint u = 0u, nu = 0u;
     if (i < n) {
         for (uint j = 0u; j < n; ++j) { if (j < i) u += s_lead[j]; nu += s_lead[j]; }
-        if ((rk & 3u) == 0u) s_u[i] = u;
+        if (rk % G == 0u) s_u[i] = u;
     }
     // the expert's first pair: its slab (VRAM, a ring slot and the copy, or pinned RAM past the ring)
     ExpDev d;
@@ -87,10 +88,10 @@ void main() {
     }
     barrier();
     if (i < n) {
-        // this pair's item: the one of the pair of rank (rk / 4) * 4 of its expert
+        // this pair's item: the one of the pair of rank (rk / G) * G of its expert
         uint lead = i;
-        if ((rk & 3u) != 0u) {
-            const uint want = rk & ~3u;
+        if (rk % G != 0u) {
+            const uint want = rk - rk % G;
             uint c = 0u;
             for (uint j = 0u; j < i; ++j) {
                 if (s_e[j] != e) continue;
@@ -98,12 +99,12 @@ void main() {
                 ++c;
             }
         }
-        const uint ui = s_u[lead], sl = rk & 3u;
+        const uint ui = s_u[lead], sl = rk % G;
         const uint64_t w = s_w[g0];
         const int ring = s_r[g0];
         const uint t = i / 10u;
-        if ((rk & 3u) == 0u) {
-            const int c = int(min(4u, tot - rk));
+        if (rk % G == 0u) {
+            const int c = int(min(G, tot - rk));
             VItems(p.items).it[ui].W = w;
             VItems(p.items).it[ui].code = int(d.codes & 255u);
             VItems(p.items).it[ui].pad = ring;

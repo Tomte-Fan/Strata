@@ -384,6 +384,8 @@ void Engine::load(const Opts& op) {
             whist_d = dalloc<int32_t>(moe_lids.size() * 160);
             whist_h = halloc<int32_t>(moe_lids.size() * 160);
             n_lring = static_cast<int>(std::min<size_t>(static_cast<size_t>(CH) * 10 * 4096 * 4 / scratch_bytes, 10 * kHistSlots));
+            // NCVK_WIN_LRING=N: at most N layer ring slots (0: the misses past the step's ring are read from pinned RAM in the product)
+            if (const char* e = std::getenv("NCVK_WIN_LRING")) n_lring = std::max(0, std::min(n_lring, std::atoi(e)));
             uint32_t c[8] = {0, 0, static_cast<uint32_t>(n_lring), 0, 0, 0, 0, 0};
             const uint64_t a = addr(y1);
             std::memcpy(c + 4, &a, 8);
@@ -897,8 +899,10 @@ void Engine::verify(const int32_t* vt, int T) {
     record_hist = false;
     argmax_rows(q, logits, V, am_d, T);
     q.memcpy(am_h, am_d, static_cast<size_t>(T) * 4);
-    if (hist_h && ed_h && uniform_flags && (T == 1 || win_rows_moe)) {
-        // a grouped window recorded every token's experts (whist); a window of one token, or one item a token and expert, the step's
+    static const bool win_admit = !std::getenv("NCVK_WIN_ADMIT") || std::atoi(std::getenv("NCVK_WIN_ADMIT")) != 0;
+    if (hist_h && ed_h && uniform_flags && (T == 1 || win_rows_moe) && (T == 1 || win_admit)) {
+        // a grouped window recorded every token's experts (whist); a window of one token, or one item a token and expert, the step's.
+        // NCVK_WIN_ADMIT=0: a window of more tokens admits nothing (a test)
         hist_win = T > 1 && whist_h && win_dedup;
         if (hist_win) q.memcpy(whist_h, whist_d, moe_lids.size() * 160 * 4);
         else q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
