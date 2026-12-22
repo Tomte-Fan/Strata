@@ -8,7 +8,7 @@
 // kernel (its results differ from the serial scan's at FLOAT16 level).  KHR cooperative matrices give no element's
 // position, so every elementwise step goes through shared memory (HIP reads its accumulators' lanes in place).
 //
-// GDN_PREP (gdn_chunk_prep): one workgroup a (k head, chunk); wave w < HV / HK takes v head qh + w HK and writes T and P as
+// GDN_PREP (gdn_chunk_prep; GDN_PREP 2, gdn_chunk_prep16: h as FLOAT16, gdn_conv16.comp's): one workgroup a (k head, chunk); wave w < HV / HK takes v head qh + w HK and writes T and P as
 // FLOAT16 (T at 0, P at 256 halves) to tp[(chunk HV + vh) 512 ..].  Otherwise (gdn_chunk): one workgroup a v head, 8 waves,
 // wave w owns the state's value columns 16 w .. 16 w + 15 (all 128 key rows, 8 accumulators); it writes the normalized,
 // gated output as FLOAT16 (gdn_out_norm_kernel's expression) to y16.
@@ -46,6 +46,9 @@ layout(push_constant) uniform Pc {
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v[]; };
+#if GDN_PREP == 2
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
+#endif
 
 #define S 128u
 #define CK 16u
@@ -83,12 +86,21 @@ void main() {
         const uint st = tid >> 3u, sr = (tid & 7u) * 16u;
         uvec4 k0 = uvec4(0u), k1 = uvec4(0u), q0 = uvec4(0u), q1 = uvec4(0u);
         if (t0 + st < T) {
+#if GDN_PREP == 2   // gdn_chunk_prep16: h is gdn_conv16.comp's FLOAT16 output
+            UV4 H = UV4(pc.h);
+            const uint kb = ((t0 + st) * C + HK * S + qh * S + sr) >> 3u, qb = ((t0 + st) * C + qh * S + sr) >> 3u;
+            k0 = H.v[kb];
+            k1 = H.v[kb + 1u];
+            q0 = H.v[qb];
+            q1 = H.v[qb + 1u];
+#else
             V4 H = V4(pc.h);
             const uint kb = ((t0 + st) * C + HK * S + qh * S + sr) >> 2u, qb = ((t0 + st) * C + qh * S + sr) >> 2u;
             k0 = h8(H.v[kb], H.v[kb + 1u]);
             k1 = h8(H.v[kb + 2u], H.v[kb + 3u]);
             q0 = h8(H.v[qb], H.v[qb + 1u]);
             q1 = h8(H.v[qb + 2u], H.v[qb + 3u]);
+#endif
         }
         sk[st * KPV + sr / 8u] = k0;
         sk[st * KPV + sr / 8u + 1u] = k1;
