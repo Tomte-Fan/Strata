@@ -109,8 +109,15 @@ bool gemv_rows(Stream q, int code, const uint8_t* W, int N, int K, const float* 
     // changes how often a step's activations are read.  bench-window look4 p0, ms a window T = 2 / 4 / 8, R = 1 -> 2 -> 4, 2026-12-22:
     // RX 9070 XT 19.10 / 29.90 / 54.73 -> 19.20 / 29.42 / 49.89 -> 19.30 / 29.50 / 49.35; R = 4 -> 8 (another run): 20.52 / 29.75 / 49.47
     // -> 20.82 / 31.39 / 51.28
+    // RX 7900 XTX (NAVI31), look4, 2-token items, ms a window R = 1 / 2 / 4, 2026-12-22: T3 13.18 / 13.83 / 14.92, T4 14.96 / 15.32 / 15.84,
+    // T5 17.10 / 16.85 / 17.09, T6 19.47 / 18.51 / 18.74, T7 21.68 / 20.29 / 20.10, T8 24.21 / 21.33 / 21.69: 1 up to M = 4, then 2
     static const int gr_env = [] { const char* e = std::getenv("NCVK_G1M_R"); const int v = e ? std::atoi(e) : 0; return v == 1 || v == 2 || v == 4 || v == 8 ? v : 0; }();
-    const int gr = gr_env ? gr_env : (M >= 4 ? 4 : 1);
+    static const bool navi31 = [] {
+        strata::gpu::DeviceProp dp{};
+        const char* nm = strata::gpu::get_device_properties(&dp, 0) == strata::gpu::kSuccess ? dp.name : "";
+        return std::strstr(nm, "NAVI31") != nullptr || std::strstr(nm, "7900") != nullptr;
+    }();
+    const int gr = gr_env ? gr_env : navi31 ? (M <= 4 ? 1 : 2) : (M >= 4 ? 4 : 1);
     static vk::Pipeline pp[4][2][9] = {};
     vk::Pipeline& p = pp[gr == 1 ? 0 : (gr == 2 ? 1 : (gr == 4 ? 2 : 3))][code == C_S8R][M];
     if (!p) p = pipe(("nc_g1m_" + std::to_string(code) + "_m" + std::to_string(M) + (gr > 1 ? "_r" + std::to_string(gr) : std::string())).c_str());
