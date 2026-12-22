@@ -247,6 +247,8 @@
 #include "gdn_chunk_prep_spv.h"
 #include "qsa_prompt_attn_r_spv.h"
 #include "qsa_prompt_attn_r16_spv.h"
+#include "qsa_prompt_attn_rf_spv.h"
+#include "qsa_prompt_attn_rf16_spv.h"
 #include "pf_gemm_cm_spv.h"
 #include "pf_gemm_cm256_spv.h"
 #include "pf_gemm_red_spv.h"
@@ -885,6 +887,8 @@ constexpr ShaderEntry kShaders[] = {
     {"gdn_chunk_prep", "gdn_chunk", gdn_chunk_prep_spv, sizeof(gdn_chunk_prep_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=1
     {"qsa_prompt_attn_r", "qsa_prompt_attn_r", qsa_prompt_attn_r_spv, sizeof(qsa_prompt_attn_r_spv), false, 32, 128, kNeedCmF16},
     {"qsa_prompt_attn_r16", "qsa_prompt_attn_r", qsa_prompt_attn_r16_spv, sizeof(qsa_prompt_attn_r16_spv), false, 32, 128, kNeedCmF16},   // -DBL=16
+    {"qsa_prompt_attn_rf", "qsa_prompt_attn_rf", qsa_prompt_attn_rf_spv, sizeof(qsa_prompt_attn_rf_spv), false, 32, 128, kNeedCmF16},
+    {"qsa_prompt_attn_rf16", "qsa_prompt_attn_rf", qsa_prompt_attn_rf16_spv, sizeof(qsa_prompt_attn_rf16_spv), false, 32, 128, kNeedCmF16},   // -DBL=16
     {"pf_gemm_cm", "pf_gemm_cm", pf_gemm_cm_spv, sizeof(pf_gemm_cm_spv), false, 32, 256, kNeedCmF16},
     {"pf_gemm_cm256", "pf_gemm_cm256", pf_gemm_cm256_spv, sizeof(pf_gemm_cm256_spv), false, 32, 256, kNeedCmF16},
     // pf_gemm_cm's split-k partials summed in order (one element an invocation, no subgroup operation)

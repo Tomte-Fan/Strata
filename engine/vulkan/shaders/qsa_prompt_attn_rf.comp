@@ -1,0 +1,393 @@
+// qsa_prompt_attn_rf.comp - the prompt's QSA attention on the matrix cores with int8 K / V pools, one FLOAT16 image of
+// the query rows and of the probabilities (HIP's STRATA_PA_FAST form of prompt_attn_wmma, its gfx11 and gfx12 default):
+// qsa_prompt_attn_r.comp's work with the 16 rows of a tile holding 16 heads instead of 8 heads' high and low parts.
+// So it takes up to 16 query heads a KV head (Flash-Next's 12; qsa_prompt_attn_r takes 8 or fewer), with half the
+// matrix work of the split form.
+//
+// Accuracy: rounding-level, as HIP's fast form: the query rows (scaled by a power of two so the largest is near 2^14)
+// and the probabilities (times the group's V scale over the chunk's largest, times 2^14) are rounded to FLOAT16 once;
+// int8 codes are exact in FLOAT16; the products are summed in FLOAT32.  K's group scale multiplies each group's partial
+// score; V's is multiplied back as the group's product joins the running sums.
+//
+//   grid (n_q, n_head_kv), 128 invocations = 4 subgroups of 32.  Subgroup w owns dimension group w (64 values) of
+//   every cell; lane l owns cell l of each 32-cell chunk for its loads.  A chunk:
+//     1. the scales to shared memory, the V codes transposed to vt[w][dimension][cell], the next chunk's loads issued
+//     2. scores: 16 rows (heads) x 32 cells (two tiles), 4 k steps, B built in registers from the lane's K codes
+//        (BL, the device's operand order: 8 = RDNA4's, 16 = RDNA3's; see qsa_prompt_attn_r.comp); the partial scores
+//        of group w to shared memory, [group][cell][head]
+//     3. the online softmax: 8 invocations a head, four cells each
+//     4. values: 16 rows x 64 dimensions (4 tiles), 2 k steps of 16 cells, A from the probabilities, B from vt
+// Gated (pad0 1): the epilogue writes the QSA layer's gated FP16 image instead of `attn`, as HIP's GATE form:
+// o16[qi ld16 + h HD + d] = fp16(a * (1 / (1 + exp(-qf[(qi n_head + h) 2 HD + HD + d])))) - gate_attn's (pf_qsa.comp mode
+// 3) expression and rounding, so the same bits as the attention followed by gate_attn.
+// Push block: qsa_prompt_attn.comp's, pad0 = gated, pad1 = ld16 (o16's row stride in halves), then qf.  Binding 1: coopmat_layout()'s map ((row << 4) | col of lane * 8 + i).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+#define HD 256
+#define CH 32
+#ifndef GEO_HPK
+#define GEO_HPK 12
+#endif
+#define G GEO_HPK
+#if G > 16
+#error "qsa_prompt_attn_rf.comp: one 16-row tile of heads"
+#endif
+#define NR ((G + 3) / 4)   // uvec4 words of a cell's partial scores (four heads a word)
+#ifndef BL
+#define BL 8
+#endif
+
+layout(push_constant) uniform Pc {
+    int n_head_kv;
+    int page_size;
+    int cap;
+    int kv_mode;     // 1 (int8 + scales): the only mode sent here
+    int n_head;
+    float scale;     // 1 / sqrt(HD)
+    int gated;       // 1: write the gated FP16 image to attn (o16) with row stride ld16
+    int ld16;
+    uint64_t q;
+    uint64_t kp;
+    uint64_t vp;
+    uint64_t ks;
+    uint64_t vs;
+    uint64_t table;
+    uint64_t ids;
+    uint64_t step;
+    uint64_t attn;   // [n_q, n_head, HD] FLOAT32, or the gated image o16 [n_q][ld16] FLOAT16
+    uint64_t qf;     // gated: the query projection [n_q, n_head, 2 HD] (the gate in each head's second half)
+} pc;
+
+layout(std430, binding = 1) readonly buffer CMAP { uint cm_rc[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64V { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U128V { uvec4 v; };
+
+#if BL == 8
+#define KW uvec2
+#else
+#define KW uvec4
+#endif
+
+#include "f16_rne.glsl"
+
+float f16at(uint64_t a, uint idx) {
+    const uint w = U32(a).u[idx >> 1u];
+    return unpackHalf2x16((idx & 1u) != 0u ? (w >> 16u) : (w & 0xFFFFu)).x;
+}
+
+const uint LDQ = 132u;            // a staged query row (in vt): 256 halves = 128 words, + 4
+const uint LDV = 9u;              // a vt row (one dimension): 32 cells = 8 words, + 1
+const float kPScale = 16384.0;    // the probabilities' scale (2^14)
+const float kNeg = -3.402823466e38;
+// a chunk's partial scores [group][cell][head] FLOAT32 (K scale folded in); the output tiles at the end (256 words)
+shared uvec4 part[(4 * CH * NR) > 256 ? (4 * CH * NR) : 256];
+shared uint vt[4u * 64u * LDV];   // the query rows (at the start); [group][dimension][cell / 4]: four cells' V codes a word
+shared float vss[4u * CH];        // [group][cell]
+shared float sp[16u * CH];        // probabilities [head][cell] (0 for the rows past G)
+shared float sa[16], sl[16];
+shared int sval[CH];              // the cell has a pool row
+shared float qred[4];
+
+#define CMA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CMB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CMF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// four int8 codes as FLOAT16 (exact), in order: 1024 + (code + 128) is a FLOAT16 with the byte as its low mantissa bits
+f16vec4 i8x4(uint w) {
+    const uint t = w ^ 0x80808080u;
+    const f16vec2 a = unpackFloat2x16((t & 0xFFu) | ((t << 8u) & 0xFF0000u) | 0x64006400u) - f16vec2(1152.0);
+    const f16vec2 b = unpackFloat2x16(((t >> 16u) & 0xFFu) | ((t >> 8u) & 0xFF0000u) | 0x64006400u) - f16vec2(1152.0);
+    return f16vec4(a, b);
+}
+
+uint64_t g_ids_at;
+int g_width;
+uint g_kvh;
+
+// the pool row of cell c of the chunk at c0, -1 past the query's width or where the page is not resident
+int row_of(int c0, uint c) {
+    if (c0 + int(c) >= g_width) return -1;
+    const int cell = I32(g_ids_at).i[uint(c0) + c];
+    if (cell < 0) return -1;
+    const int page = I32(pc.table).i[uint(cell / pc.page_size)];
+    return page < 0 ? -1 : (page * pc.n_head_kv + int(g_kvh)) * pc.page_size + cell % pc.page_size;
+}
+
+// the K codes the lane's B elements take: tile t (cells 16 t + (lane & 15)), k step kk (dimensions 16 kk ..), group w.
+// No branch: a cell with no row reads pool row 0 and is zeroed.
+void fetch_k(int row_lane, uint lane, uint w, out KW kd[8]) {
+    [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+        const int r = subgroupShuffle(row_lane, 16u * t + (lane & 15u));
+        const uint64_t base = pc.kp + uint64_t(uint(max(r, 0)) * uint(HD) + 64u * w);
+        [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+#if BL == 8
+            const KW v = U64V(base + uint64_t(16u * kk + 8u * (lane >> 4u))).v;
+#else
+            const KW v = U128V(base + uint64_t(16u * kk)).v;
+#endif
+            kd[t * 4u + kk] = r < 0 ? KW(0u) : v;
+        }
+    }
+}
+
+// the lane's cell's 64 V codes of group w (zero for no row)
+void fetch_v(int r, uint w, out uvec4 vd[4]) {
+    const uint64_t base = pc.vp + uint64_t(uint(max(r, 0)) * uint(HD) + 64u * w);
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        const uvec4 v = U128V(base + uint64_t(16u * j)).v;
+        vd[j] = r < 0 ? uvec4(0u) : v;
+    }
+}
+
+float scale_of(uint64_t a, int r, uint w) {
+    const float v = f16at(a, uint(max(r, 0)) * 4u + w);
+    return r < 0 ? 0.0 : v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = gl_SubgroupInvocationID, w = gl_SubgroupID;
+    const uint qi = gl_WorkGroupID.x;
+    g_kvh = gl_WorkGroupID.y;
+    const uint64_t q_at = pc.q + (uint64_t(qi) * uint64_t(pc.n_head) + uint64_t(g_kvh) * uint64_t(G)) * uint64_t(HD) * 4u;
+    g_ids_at = pc.ids + uint64_t(qi) * uint64_t(pc.cap) * 4u;
+    g_width = min(I32(pc.step + uint64_t(qi) * 16u).i[3], pc.cap);
+
+    // the first chunk's loads, in flight while the query is staged
+    int row_c = row_of(0, lane);
+    int row_n = row_of(CH, lane);
+    KW kd[8];
+    uvec4 vd[4];
+    fetch_k(row_c, lane, w, kd);
+    fetch_v(row_c, w, vd);
+    float ks_c = scale_of(pc.ks, row_c, w);
+    float vs_c = scale_of(pc.vs, row_c, w);
+
+    // the query rows, head h in row h (zero rows past G), of q * 2^(14 - e)
+    float qm = 0.0;
+    for (uint i = tid; i < uint(G * HD); i += 128u) qm = max(qm, abs(F32(q_at).f[i]));
+    qm = subgroupMax(qm);
+    if (lane == 0u) qred[w] = qm;
+    barrier();
+    qm = max(max(qred[0], qred[1]), max(qred[2], qred[3]));
+    int qe = 0;
+    if (qm > 0.0) frexp(qm, qe);
+    const float qup = ldexp(1.0, 14 - qe);
+    for (uint i = tid; i < 16u * uint(HD / 2); i += 128u) {   // a pair of values a step
+        const uint h = i / uint(HD / 2), d = 2u * (i % uint(HD / 2));
+        vec2 v = vec2(0.0);
+        if (h < uint(G)) v = vec2(F32(q_at).f[h * uint(HD) + d], F32(q_at).f[h * uint(HD) + d + 1u]) * qup;
+        vt[h * LDQ + d / 2u] = packFloat2x16(f16vec2(v));
+    }
+    barrier();
+    CMA qa[4];
+    [[unroll]] for (uint kk = 0u; kk < 4u; ++kk)
+        coopMatLoad(qa[kk], vt, 32u * w + 8u * kk, LDQ, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();   // vt is rewritten by the first chunk
+    const float s_eff = pc.scale / qup;
+
+    uint er[8];   // the head (row) of each of the lane's accumulator elements
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) er[i] = (cm_rc[lane * 8u + i] >> 4u) & 15u;
+    CMF o[4];     // the running sums, in units of the last chunk's V factor (vd_run)
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) o[j] = CMF(0.0);
+    float vd_run = 0.0;
+    // the softmax state of head tid >> 3 (the same in its 8 invocations)
+    float m_run = kNeg, l_run = 0.0;
+    const uint sh = tid >> 3u, sc = 4u * (tid & 7u);
+    const uint c4 = lane >> 2u, sub = lane & 3u;
+    const uint ar = lane & 15u;   // the A operand row (head) the lane holds
+
+    for (int c0 = 0; c0 < g_width; c0 += CH) {
+        // 1. the chunk's V scales and codes to shared memory; the next chunk's loads issued
+        vss[w * CH + lane] = vs_c;
+        if (w == 0u) sval[lane] = row_c >= 0 ? 1 : 0;
+        [[unroll]] for (uint dw = 0u; dw < 16u; ++dw) {
+            uint x = vd[dw >> 2u][dw & 3u];
+            uint y = subgroupShuffleXor(x, 2u);
+            x = sub < 2u ? ((x & 0xFFFFu) | (y << 16u)) : ((y >> 16u) | (x & 0xFFFF0000u));
+            y = subgroupShuffleXor(x, 1u);
+            x = (sub & 1u) == 0u ? ((x & 0x00FF00FFu) | ((y & 0x00FF00FFu) << 8u)) : (((y >> 8u) & 0x00FF00FFu) | (x & 0xFF00FF00u));
+            vt[(w * 64u + 4u * dw + sub) * LDV + c4] = x;
+        }
+        const float vmx = subgroupMax(vs_c);
+        const int row_a = row_of(c0 + 2 * CH, lane);
+        KW kn[8];
+        uvec4 vn[4];
+        fetch_k(row_n, lane, w, kn);
+        fetch_v(row_n, w, vn);
+        const float ks_n = scale_of(pc.ks, row_n, w);
+        const float vs_n = scale_of(pc.vs, row_n, w);
+
+        // 2. the partial scores of group w with K's scale applied: part[group][cell][head]
+        [[unroll]] for (uint t = 0u; t < 2u; ++t) {
+            CMF s = CMF(0.0);
+            [[unroll]] for (uint kk = 0u; kk < 4u; ++kk) {
+                CMB b;
+                const KW k = kd[t * 4u + kk];
+                [[unroll]] for (uint e = 0u; e < uint(BL) / 4u; ++e) {
+                    const f16vec4 h = i8x4(k[e]);
+                    b[4u * e + 0u] = h.x;
+                    b[4u * e + 1u] = h.y;
+                    b[4u * e + 2u] = h.z;
+                    b[4u * e + 3u] = h.w;
+                }
+                s = coopMatMulAdd(qa[kk], b, s);
+            }
+            const float kst = subgroupShuffle(ks_c, 16u * t + (lane & 15u));   // the K scale of the lane's column (cell)
+            const uint cell = w * CH + 16u * t + (lane & 15u);
+#if BL == 8
+            // rows 8 (lane >> 4) + i: lanes 0..15 hold heads 0..7, lanes 16..31 heads 8..15
+            if (lane < 16u) {
+                part[cell * NR] = floatBitsToUint(vec4(s[0], s[1], s[2], s[3]) * kst);
+                part[cell * NR + 1u] = floatBitsToUint(vec4(s[4], s[5], s[6], s[7]) * kst);
+            }
+#if NR > 2
+            else {
+                part[cell * NR + 2u] = floatBitsToUint(vec4(s[0], s[1], s[2], s[3]) * kst);
+#if NR > 3
+                part[cell * NR + 3u] = floatBitsToUint(vec4(s[4], s[5], s[6], s[7]) * kst);
+#endif
+            }
+#endif
+#else
+            // rows 2 i + (lane >> 4)
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                const uint h = 2u * i + (lane >> 4u);
+                if (h < uint(G)) part[cell * NR + (h >> 2u)][h & 3u] = floatBitsToUint(s[i] * kst);
+            }
+#endif
+        }
+        barrier();
+
+        // 3. the online softmax: head sh, cells sc .. sc + 3
+        {
+            vec4 s = vec4(0.0);
+            const bool hv = sh < uint(G);
+            if (hv) {
+                [[unroll]] for (uint g = 0u; g < 4u; ++g)
+                    [[unroll]] for (uint u = 0u; u < 4u; ++u) s[u] += uintBitsToFloat(part[(g * CH + sc + u) * NR + (sh >> 2u)][sh & 3u]);
+            }
+            bvec4 v;
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) v[u] = hv && sval[sc + u] != 0;
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) s[u] = v[u] ? s[u] * s_eff : kNeg;
+            const float mc = subgroupClusteredMax(max(max(s.x, s.y), max(s.z, s.w)), 8u);
+            const float mn = max(m_run, mc);
+            vec4 p;
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) p[u] = v[u] ? exp(s[u] - mn) : 0.0;
+            const float a = m_run == kNeg ? 0.0 : exp(m_run - mn);
+            l_run = l_run * a + subgroupClusteredAdd(p.x + p.y + p.z + p.w, 8u);
+            m_run = mn;
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) sp[sh * CH + sc + u] = p[u];
+            if ((tid & 7u) == 0u) sa[sh] = a;
+        }
+        barrier();
+
+        // 4. values: dimensions 64 w .. +63.  The running sums are rescaled by head (alpha) and to this chunk's V factor;
+        // the probability operand (p times the group's V scales over its largest, times 2^14) is built in registers
+        {
+            const float vd_new = vmx > 0.0 ? vmx * (1.0 / kPScale) : vd_run;
+            const float vup = vmx > 0.0 ? kPScale / vmx : 0.0;
+            const float ratio = vd_new > 0.0 ? vd_run / vd_new : 0.0;
+            float al[8];
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) al[i] = sa[er[i]] * ratio;
+            [[unroll]] for (uint j = 0u; j < 4u; ++j)
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) o[j][i] *= al[i];
+            vd_run = vd_new;
+            [[unroll]] for (uint ks = 0u; ks < 2u; ++ks) {
+                CMA pa;
+#if BL == 8
+                const uint cb = 16u * ks + 8u * (lane >> 4u);
+#else
+                const uint cb = 16u * ks;
+#endif
+                [[unroll]] for (uint e = 0u; e < uint(BL); e += 2u) {
+                    const vec2 x = vec2(sp[ar * CH + cb + e] * vss[w * CH + cb + e],
+                                        sp[ar * CH + cb + e + 1u] * vss[w * CH + cb + e + 1u]) * vup;
+                    const f16vec2 hv = f16vec2(x);
+                    pa[e] = hv.x;
+                    pa[e + 1u] = hv.y;
+                }
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    CMB b;
+#if BL == 8
+                    const uint at = (w * 64u + 16u * j + (lane & 15u)) * LDV + 4u * ks + 2u * (lane >> 4u);
+#else
+                    const uint at = (w * 64u + 16u * j + (lane & 15u)) * LDV + 4u * ks;
+#endif
+                    [[unroll]] for (uint e = 0u; e < uint(BL) / 4u; ++e) {
+                        const f16vec4 hv = i8x4(vt[at + e]);
+                        b[4u * e + 0u] = hv.x;
+                        b[4u * e + 1u] = hv.y;
+                        b[4u * e + 2u] = hv.z;
+                        b[4u * e + 3u] = hv.w;
+                    }
+                    o[j] = coopMatMulAdd(pa, b, o[j]);
+                }
+            }
+        }
+        barrier();   // the next chunk rewrites part, vt, the scales and sp
+
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) kd[i] = kn[i];
+        [[unroll]] for (uint j = 0u; j < 4u; ++j) vd[j] = vn[j];
+        ks_c = ks_n;
+        vs_c = vs_n;
+        row_c = row_n;
+        row_n = row_a;
+    }
+
+    if ((tid & 7u) == 0u) sl[sh] = l_run;
+    barrier();
+    // the output: each subgroup's tiles through its own quarter of part ([dim][16 rows] FLOAT32)
+    const uint64_t o_at = uint64_t(qi) * uint64_t(pc.n_head) * uint64_t(HD) + uint64_t(g_kvh) * uint64_t(G * HD);
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        coopMatStore(o[j], part, w * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        const uint col = lane & 15u;
+        if (pc.gated == 0) {
+            [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+                const uint h = 8u * (lane >> 4u) + u;
+                if (h < uint(G)) {
+                    const uint fi = w * 256u + col * 16u + h;
+                    const float l = sl[h];
+                    F32(pc.attn).f[uint(o_at) + h * uint(HD) + 64u * w + 16u * j + col] =
+                        l > 0.0 ? uintBitsToFloat(part[fi >> 2u][fi & 3u]) * vd_run / l : 0.0;
+                }
+            }
+        } else {   // two columns a word: the even lane writes its pair
+            const uint d = 64u * w + 16u * j + col;
+            [[unroll]] for (uint u = 0u; u < 8u; ++u) {
+                const uint h = 8u * (lane >> 4u) + u;
+                const uint hh = min(h, uint(G) - 1u);
+                const uint fi = w * 256u + col * 16u + hh;
+                const float l = sl[hh];
+                const float a = l > 0.0 ? uintBitsToFloat(part[fi >> 2u][fi & 3u]) * vd_run / l : 0.0;
+                const uint64_t gh = uint64_t(qi) * uint64_t(pc.n_head) + uint64_t(g_kvh) * uint64_t(G) + uint64_t(hh);
+                const float v = a * (1.0f / (1.0f + exp(-F32(pc.qf).f[uint(gh * uint64_t(2 * HD) + uint64_t(HD + d))])));
+                const float vn = subgroupShuffleXor(v, 1u);
+                if (h < uint(G) && (col & 1u) == 0u) {
+                    const uint64_t at = uint64_t(qi) * uint64_t(pc.ld16) + (uint64_t(g_kvh) * uint64_t(G) + uint64_t(h)) * uint64_t(HD) + uint64_t(d);
+                    U32(pc.attn).u[uint(at >> 1u)] = f16_rtne_(v) | (f16_rtne_(vn) << 16u);
+                }
+            }
+        }
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+    }
+}
