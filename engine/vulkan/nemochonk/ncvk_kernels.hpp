@@ -103,7 +103,7 @@ void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem*
 void moe_vdedup(Stream q, int T, const int32_t* idx, const ExpDev* ed, VItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
                 uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist, int group);
 // nc_multi2t.comp: the items of moe_vdedup (at most nmax; the count is *cntp on the device), sel as gemv_multi
-void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, int N, int K, int sel);
+void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, int N, int K, int sel, int ntok = 4);
 // slab copies by the shader cores (nc_copy.comp): n entries of at most max_bytes each
 void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes);
 void replicate_row(Stream q, const float* x, float* y, int n, int K);
