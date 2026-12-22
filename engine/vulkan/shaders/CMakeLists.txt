@@ -142,6 +142,8 @@ set(STRATA_SHADER_SOURCES
   pf_iq_dequant.comp
   # the prompt's selection: the block scores and the weighted radix top-k
   qsa_block.comp
+  # the prompt's block scores as an FP32 tiled product (HIP's STRATA_SELECT_SIMT=2) and the tail block
+  qsa_score_t.comp
   # the native decode chain: the fused hyper-connection read (down + up)
   fused_gr_read.comp
   # the verify window's small kernels (broadcast, row shift, strided rows, id map, patch, force, scatter)

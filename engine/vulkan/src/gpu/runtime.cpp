@@ -194,6 +194,7 @@
 #include "pf_qsa_spv.h"
 #include "pf_iq_dequant_spv.h"
 #include "qsa_block_spv.h"
+#include "qsa_score_t_spv.h"
 #include "fused_gr_read_spv.h"
 #include "vw_small_spv.h"
 #include "mtp_small_spv.h"
@@ -794,6 +795,7 @@ constexpr ShaderEntry kShaders[] = {
     {"pf_iq_dequant", "pf_iq_dequant", pf_iq_dequant_spv, sizeof(pf_iq_dequant_spv), false, 0, 32},
     // The prompt's selection: the score's dot is the 32-lane xor tree, so it PINS 32.
     {"qsa_block", "qsa_block", qsa_block_spv, sizeof(qsa_block_spv), false, 32, 256},
+    {"qsa_score_t", "qsa_score_t", qsa_score_t_spv, sizeof(qsa_score_t_spv), false, 32, 256},
     // The fused hyper-connection read: warp xor trees, PINS 32; its `xn` is the module's 41 KB shared array.
     {"fused_gr_read", "fused_gr_read", fused_gr_read_spv, sizeof(fused_gr_read_spv), false, 32, 256},
     // The verify window's small kernels: copies and gathers, no subgroup operations, so no pin.

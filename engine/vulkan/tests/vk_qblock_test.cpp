@@ -10,11 +10,13 @@
 //
 // SKIPs with 77 where there is no AMD/RADV Vulkan device.
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <vector>
 
 #include "strata/gpu/runtime.hpp"
@@ -182,13 +184,48 @@ int main() {
         CHECK_OK(memcpy_sync(dsteps, steps.data(), steps.size() * 4, kHostToDevice));
         CHECK_OK(memset_device(dscores, 0, size_t(nq * max_blocks) * 4));
 
-        // ---- the tc scorer declines, and says nothing was launched
+        // ---- the tc scorer switched off declines, and says nothing was launched
+        setenv("STRATA_VK_SEL_TILE", "0", 1);
         const bool tc = qsa_block_scores_tc(static_cast<const float*>(dpooled), static_cast<const float*>(ddead),
                                             static_cast<const float*>(dq), static_cast<const int32_t*>(dsteps), nq,
                                             max_blocks, s, static_cast<float*>(dscores), stream, 0);
+        unsetenv("STRATA_VK_SEL_TILE");
         ++g_checks;
-        std::printf("vk_qblock_test: qsa_block_scores_tc on Vulkan: %s\n", tc ? "*** CLAIMED A LAUNCH ***" : "false, nothing launched");
+        std::printf("vk_qblock_test: qsa_block_scores_tc with STRATA_VK_SEL_TILE=0: %s\n", tc ? "*** CLAIMED A LAUNCH ***" : "false, nothing launched");
         if (tc) ++g_fail;
+        {   // ---- the tiled FP32 scorer (STRATA_VK_SEL_TILE=1, qsa_score_t.comp) against the double reference
+            CHECK_OK(memset_device(dscores, 0, size_t(nq * max_blocks) * 4));
+            setenv("STRATA_VK_SEL_TILE", "1", 1);
+            const bool ran = qsa_block_scores_tc(static_cast<const float*>(dpooled), static_cast<const float*>(ddead),
+                                                 static_cast<const float*>(dq), static_cast<const int32_t*>(dsteps), nq,
+                                                 max_blocks, s, static_cast<float*>(dscores), stream, cells[3] / RB + 1);
+            unsetenv("STRATA_VK_SEL_TILE");
+            CHECK_OK(stream_synchronize(stream));
+            std::vector<float> gt(size_t(nq * max_blocks));
+            CHECK_OK(memcpy_sync(gt.data(), dscores, gt.size() * 4, kDeviceToHost));
+            std::vector<double> wt(size_t(nq * max_blocks), 0.0);
+            ref_scores(pooled, dead, q_idx, steps, nq, max_blocks, wt);
+            double worst = 0.0, scale = 0.0;
+            size_t bad = 0;
+            bool flagged_ok = true;
+            for (size_t i = 0; i < wt.size(); ++i)
+                if (std::fabs(wt[i]) < 1e8) scale = std::max(scale, std::fabs(wt[i]));
+            for (int64_t q = 0; q < nq; ++q)
+                for (int64_t b = 0; b <= steps[size_t(q * 4 + 2)]; ++b) {
+                    const size_t i = size_t(q * max_blocks + b);
+                    if (std::fabs(wt[i]) >= 1e8) {
+                        flagged_ok = flagged_ok && gt[i] > 5e8f && std::fabs((double(gt[i]) - 1e9) - (wt[i] - 1e9)) <= 256.0;
+                        continue;
+                    }
+                    const double e = std::fabs(double(gt[i]) - wt[i]);
+                    worst = std::max(worst, e);
+                    if (e > 1e-4 * std::max(1e-3, scale)) ++bad;
+                }
+            ++g_checks;
+            std::printf("vk_qblock_test: qsa_block_scores_tc (tiled FP32) 4 queries: %s, worst |err| %.3g of a %.3g scale, %zu over, "
+                        "flagged blocks %s\n", ran ? "ran" : "*** DECLINED ***", worst, scale, bad, flagged_ok ? "exact" : "*** DIFFER ***");
+            if (!ran || bad != 0 || !flagged_ok) ++g_fail;
+        }
 
         // ---- the warp scorer
         const int64_t active = cells[3] / RB + 1;
@@ -333,6 +370,108 @@ int main() {
         }
         for (void* p : {ds, dst, di}) if (p) CHECK_OK(free_device(p));
         CHECK_OK(stream_destroy(stream));
+    }
+    {   // a prompt chunk's shape: NQ queries at positions P0.. (cells P0 + 1 ..), the warp scorer against the tiled one
+        // (STRATA_VK_SEL_TILE): the scores' worst gap to the warp kernel's on their scale, and the selected cells that differ.
+        // VK_QBLOCK_BENCH=1 also times both scorers and the top-k (5 calls each after a warm-up).
+        auto env_i = [](const char* k, int64_t d) { const char* v = std::getenv(k); return v ? (int64_t) std::atoll(v) : d; };
+        const int64_t nq3 = env_i("VK_QBLOCK_NQ", 512), p0 = env_i("VK_QBLOCK_P0", 12000);
+        const int64_t mb3 = (p0 + nq3) / RB + 8;
+        std::vector<int32_t> st3(size_t(nq3 * 4));
+        int64_t cap3 = 0;
+        for (int64_t q = 0; q < nq3; ++q) {
+            const int64_t n = p0 + q + 1;
+            st3[size_t(q * 4 + 0)] = int32_t(n - 1);
+            st3[size_t(q * 4 + 1)] = int32_t(n);
+            st3[size_t(q * 4 + 2)] = int32_t(n / RB);
+            st3[size_t(q * 4 + 3)] = int32_t(qsa_selection_width(n, s));
+            cap3 = std::max<int64_t>(cap3, qsa_selection_width(n, s) + 8);
+        }
+        std::vector<float> pool3 = payload(size_t(mb3) * IDX_DIM, 31), dead3 = payload(IDX_DIM, 32),
+                           q3 = payload(size_t(nq3 * IDX_HEADS * IDX_DIM), 33);
+        Stream st = nullptr;
+        CHECK_OK(stream_create(&st));
+        void* dp = dev_alloc(pool3.size() * 4);
+        void* dd = dev_alloc(dead3.size() * 4);
+        void* dq3 = dev_alloc(q3.size() * 4);
+        void* ds3 = dev_alloc(st3.size() * 4);
+        void* sa = dev_alloc(size_t(nq3 * mb3) * 4);
+        void* sb = dev_alloc(size_t(nq3 * mb3) * 4);
+        void* ia = dev_alloc(size_t(nq3 * cap3) * 4);
+        void* ib = dev_alloc(size_t(nq3 * cap3) * 4);
+        CHECK(dp && dd && dq3 && ds3 && sa && sb && ia && ib);
+        if (dp && dd && dq3 && ds3 && sa && sb && ia && ib) {
+            CHECK_OK(memcpy_sync(dp, pool3.data(), pool3.size() * 4, kHostToDevice));
+            CHECK_OK(memcpy_sync(dd, dead3.data(), dead3.size() * 4, kHostToDevice));
+            CHECK_OK(memcpy_sync(dq3, q3.data(), q3.size() * 4, kHostToDevice));
+            CHECK_OK(memcpy_sync(ds3, st3.data(), st3.size() * 4, kHostToDevice));
+            const int64_t active = (p0 + nq3) / RB + 1;
+            auto warp = [&] {
+                qsa_block_scores(static_cast<const float*>(dp), static_cast<const float*>(dd), static_cast<const float*>(dq3),
+                                 static_cast<const int32_t*>(ds3), nq3, mb3, s, static_cast<float*>(sa), st, active);
+            };
+            auto tile = [&] {
+                setenv("STRATA_VK_SEL_TILE", "1", 1);
+                const bool ok = qsa_block_scores_tc(static_cast<const float*>(dp), static_cast<const float*>(dd),
+                                                    static_cast<const float*>(dq3), static_cast<const int32_t*>(ds3), nq3, mb3,
+                                                    s, static_cast<float*>(sb), st, active);
+                unsetenv("STRATA_VK_SEL_TILE");
+                return ok;
+            };
+            auto topk = [&](void* sc, void* ids) {
+                qsa_block_topk(static_cast<const float*>(sc), static_cast<const int32_t*>(ds3), nq3, mb3, cap3, s,
+                               static_cast<int32_t*>(ids), st, active);
+            };
+            warp();
+            const bool ran = tile();
+            topk(sa, ia);
+            topk(sb, ib);
+            CHECK_OK(stream_synchronize(st));
+            std::vector<float> a(size_t(nq3 * mb3)), b(a.size());
+            std::vector<int32_t> x(size_t(nq3 * cap3)), y(x.size());
+            CHECK_OK(memcpy_sync(a.data(), sa, a.size() * 4, kDeviceToHost));
+            CHECK_OK(memcpy_sync(b.data(), sb, b.size() * 4, kDeviceToHost));
+            CHECK_OK(memcpy_sync(x.data(), ia, x.size() * 4, kDeviceToHost));
+            CHECK_OK(memcpy_sync(y.data(), ib, y.size() * 4, kDeviceToHost));
+            double scale = 0.0, worst = 0.0;
+            size_t cells_diff = 0, cells = 0, q_diff = 0;
+            for (int64_t q = 0; q < nq3; ++q)
+                for (int64_t bb = 0; bb < st3[size_t(q * 4 + 2)]; ++bb) scale = std::max(scale, (double) std::fabs(a[size_t(q * mb3 + bb)]));
+            for (int64_t q = 0; q < nq3; ++q) {
+                for (int64_t bb = 0; bb <= st3[size_t(q * 4 + 2)]; ++bb)
+                    worst = std::max(worst, std::fabs(double(a[size_t(q * mb3 + bb)]) - double(b[size_t(q * mb3 + bb)])));
+                const int64_t w = st3[size_t(q * 4 + 3)];
+                std::vector<int32_t> u(x.begin() + q * cap3, x.begin() + q * cap3 + w), v(y.begin() + q * cap3, y.begin() + q * cap3 + w);
+                std::sort(u.begin(), u.end());
+                std::sort(v.begin(), v.end());
+                std::vector<int32_t> common;
+                std::set_intersection(u.begin(), u.end(), v.begin(), v.end(), std::back_inserter(common));
+                cells += size_t(w);
+                cells_diff += size_t(w) - common.size();
+                q_diff += common.size() != size_t(w);
+            }
+            ++g_checks;
+            const bool ok = ran && worst <= 1e-5 * scale;
+            std::printf("vk_qblock_test: tiled scorer vs warp scorer, %lld queries from cell %lld: worst |diff| %.3g of a %.3g scale "
+                        "(bound 1e-5), %zu of %zu selected cells differ (%zu queries): %s\n",
+                        (long long) nq3, (long long) p0 + 1, worst, scale, cells_diff, cells, q_diff, ok ? "ok" : "*** OUT OF BOUND ***");
+            if (!ok) ++g_fail;
+            if (std::getenv("VK_QBLOCK_BENCH") != nullptr) {
+                auto time = [&](auto&& f) {
+                    f();
+                    CHECK_OK(stream_synchronize(st));
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int r = 0; r < 5; ++r) f();
+                    CHECK_OK(stream_synchronize(st));
+                    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5;
+                };
+                const double tw = time(warp), tt = time(tile), tk = time([&] { topk(sa, ia); });
+                std::printf("vk_qblock_bench: %lld queries from cell %lld: warp scorer %.3f ms, tiled scorer %.3f ms, top-k %.3f ms a call\n",
+                            (long long) nq3, (long long) p0 + 1, tw, tt, tk);
+            }
+        }
+        for (void* p : {dp, dd, dq3, ds3, sa, sb, ia, ib}) if (p) CHECK_OK(free_device(p));
+        CHECK_OK(stream_destroy(st));
     }
     std::printf("vk_qblock_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
