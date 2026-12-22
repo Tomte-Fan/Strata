@@ -290,7 +290,7 @@ set(STRATA_DEFINE_VARIANTS "mmvq_lds\;mmvq\;-DMMVQ_LDS=1" "mmvq_multi\;mmvq\;-DM
     "iq_mmq_h11_f10\;iq_mmq_h11\;-DH11_FMT=10" "iq_mmq_h11_f11\;iq_mmq_h11\;-DH11_FMT=11" "iq_mmq_h11_f12\;iq_mmq_h11\;-DH11_FMT=12" "iq_mmq_h11_f13\;iq_mmq_h11\;-DH11_FMT=13" "iq_mmq_h11_f14\;iq_mmq_h11\;-DH11_FMT=14" "iq_mmq_h11_f16\;iq_mmq_h11\;-DH11_FMT=16" "iq_mmq_h11_f17\;iq_mmq_h11\;-DH11_FMT=17" "iq_mmq_h11_f18\;iq_mmq_h11\;-DH11_FMT=18" "iq_mmq_h11_f19\;iq_mmq_h11\;-DH11_FMT=19" "iq_mmq_h11_f20\;iq_mmq_h11\;-DH11_FMT=20" "iq_mmq_h11_f21\;iq_mmq_h11\;-DH11_FMT=21" "iq_mmq_h11_f22\;iq_mmq_h11\;-DH11_FMT=22" "iq_mmq_h11_f23\;iq_mmq_h11\;-DH11_FMT=23" "iq_mmq_h11_f29\;iq_mmq_h11\;-DH11_FMT=29" "iq_mmq_h11_f42\;iq_mmq_h11\;-DH11_FMT=42"
     "iq_mmq_h11_p18\;iq_mmq_h11\;-DH11_PFMT=18" "iq_mmq_h11_p20\;iq_mmq_h11\;-DH11_PFMT=20" "iq_mmq_h11_p21\;iq_mmq_h11\;-DH11_PFMT=21" "iq_mmq_h11_p22\;iq_mmq_h11\;-DH11_PFMT=22" "iq_mmq_h11_p23\;iq_mmq_h11\;-DH11_PFMT=23" "iq_mmq_h11_p42\;iq_mmq_h11\;-DH11_PFMT=42")
 if(STRATA_HAVE_Q4S_BUILD)   # q4s_gemv.comp's down rows, q4s_act.comp's FWHT-128
-  list(APPEND STRATA_DEFINE_VARIANTS "q4s_gemv_dn\;q4s_gemv\;-DQ4S_DN=1" "q4s_fwht\;q4s_act\;-DQ4S_FWHT=1" "q4s_mm_dn\;q4s_mm\;-DQ4S_DN=1"
+  list(APPEND STRATA_DEFINE_VARIANTS "q4s_gemv_dn\;q4s_gemv\;-DQ4S_DN=1" "q4s_fwht\;q4s_act\;-DQ4S_FWHT=1" "q4s_act_t\;q4s_act\;-DQ4S_ACT_TILES=1" "q4s_mm_dn\;q4s_mm\;-DQ4S_DN=1"
        "q4s_mm_d2_dn\;q4s_mm_d2\;-DQ4S_DN=1")
 endif()
 foreach(entry ${STRATA_DEFINE_VARIANTS})

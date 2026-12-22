@@ -107,6 +107,11 @@ struct PcAct {
     int32_t n, cap_groups, flags, pad;
 };
 static_assert(sizeof(PcAct) == 32, "q4s_act.comp's push block");
+struct PcActT {   // q4s_act.comp -DQ4S_ACT_TILES=1
+    uint64_t x, y, tiles;
+    int32_t n, ntiles;
+};
+static_assert(sizeof(PcActT) == 32, "q4s_act.comp's tile push block");
 struct PcArgs {
     uint32_t gx_gu, gx_dn, rows, pad;
     uint64_t args;
@@ -243,7 +248,17 @@ void mm_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, con
     };
     if (stages & 1) run(mm_cm() ? "q4s_mm" : "q4s_mm_d2", addr(xr_f32, what), gu_a, tok_a, 2 * n_ff, n_embd);
     else gemv("q4s_gemv", addr(xr_f32, what), gu_a, ent_tok, 2 * n_ff, n_embd);
-    {
+    // SwiGLU + FWHT a workgroup a tile (STRATA_VK_Q4S_ACT_TILES=0: a workgroup a group, which leaves a big group to one workgroup,
+    // one entry after the other: 7.9 ms a call for one group of 12288 entries on the RX 7900 XTX, 1.5 ms a tile; 2026-12-22)
+    static const bool act_tiles = [] { const char* e = std::getenv("STRATA_VK_Q4S_ACT_TILES"); return !(e && e[0] == '0'); }();
+    if (act_tiles) {
+        for (int t0 = 0; t0 < ntiles; t0 += 65535) {
+            const int nt = std::min(65535, ntiles - t0);
+            const PcActT pc{gu_a, act_a, tiles_a + uint64_t(t0) * sizeof(Tile), n_ff, nt};
+            launched("q4s_prefill/act", dispatch((Stream) stream, module_pipe("q4s_act_t"), &pc, sizeof pc, nullptr, 0,
+                                                 Grid{uint32_t(nt), 1, 1}, Grid{256, 1, 1}));
+        }
+    } else {
         const PcAct pc{gu_a, act_a, n_ff, n_groups, 0, 0};
         const void* b[3] = {grp_ptr, grp_start, T.dummy};
         launched("q4s_prefill/act", dispatch((Stream) stream, module_pipe("q4s_act"), &pc, sizeof pc, b, 3,
