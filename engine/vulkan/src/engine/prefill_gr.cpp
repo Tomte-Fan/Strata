@@ -83,12 +83,12 @@ struct PcGr {
 };
 static_assert(sizeof(PcGr) == 120, "pf_gr.comp's push block");
 
-void run(PcGr pc, uint32_t gx, uint32_t gy, const char* what, void* stream) {
+void run(PcGr pc, uint32_t gx, uint32_t gy, const char* what, void* stream, const char* module = "pf_gr") {
     pc.hc = HC;
     Grid g;
     g.x = gx == 0 ? 1 : gx;
     g.y = gy == 0 ? 1 : gy;
-    const Error e = dispatch((Stream) stream, module_pipe("pf_gr"), &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
+    const Error e = dispatch((Stream) stream, module_pipe(module), &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
     if (e != kSuccess) {
         std::fprintf(stderr, "%s: dispatch failed (%d)\n", what, int(e));
         std::exit(1);
@@ -229,9 +229,28 @@ void gr_mix_r_first_form(const float* R, const float* rs, const float* w_norm, c
     mix_r(R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo, true);
 }
 
+namespace {
+void write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                   float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img,
+                   bool r16, bool allow_w4);
+}
+
 // kernels.cu:2935 (F-2: the write and the next half's norm over the rows just written)
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
                       float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img, bool r16) {
+    write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img, r16, true);
+}
+
+void gr_write_norm_rs_first_form(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                 float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo,
+                                 int64_t ldx) {
+    write_norm_rs(R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, false, false, false);
+}
+
+namespace {
+void write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
+                   float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img,
+                   bool r16, bool allow_w4) {
     if (T <= 0) return;
     if (r16) {
         std::fprintf(stderr, "prefill/gr_write_norm_rs: the scaled FP16 residual (r16, STRATA_PF_R16) is CUDA's and is not ported\n");
@@ -257,8 +276,18 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
     pc.f = xn16_lo != nullptr ? addr(xn16_lo, "gr_write_norm_rs") : 0ull;
     // the norm weights are the SIXTH... slot: the image's low half took f, so pass w through `g`
     pc.g = addr(w_norm_next, "gr_write_norm_rs");
-    run(pc, uint32_t(T * HC), 1, "prefill/gr_write_norm_rs", stream);
+    // pf_gr_w4, the 16-byte form (the same bits): rows of 16 bytes, image rows of 8, a row that fits its shared row;
+    // STRATA_VK_GRW4=0 keeps mode 7's scalar loop
+    static const bool w4_on = [] {
+        const char* e = std::getenv("STRATA_VK_GRW4");
+        return e == nullptr || e[0] != '0';
+    }();
+    const int64_t ldx_ = ldx > 0 ? ldx : D;
+    const bool w4 = allow_w4 && w4_on && N % 4 == 0 && N <= 4096 && ldx_ % 4 == 0 && (pc.a | pc.b | pc.g) % 16u == 0 &&
+                    (pc.e | pc.f) % 8u == 0;
+    run(pc, uint32_t(T * HC), 1, "prefill/gr_write_norm_rs", stream, w4 ? "pf_gr_w4" : "pf_gr");
 }
+}  // namespace
 
 // S23's fused up+mix (HIP's gr_upmix_kernel, STRATA_HC_UPMIX): the up projection with gr_mix_r as its epilogue, so the
 // up GEMM's FP32 output `gated` (T x 10,240 floats) is never written or read back.  Two forms, each the same bits as the
