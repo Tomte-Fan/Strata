@@ -19,7 +19,10 @@
 //     3. the online softmax: 16 invocations a head, two cells each; the running max and sum in their registers
 //     4. the subgroup's probability image (p times its group's V scales), FLOAT16 high and low rows
 //     5. values: 16 rows x 64 dimensions (4 tiles), 2 k steps of 16 cells, B from vt; rescaled by head and added
-// Push block: qsa_prompt_attn.comp's.  Binding 1: coopmat_layout()'s map ((row << 4) | col of lane * 8 + i).
+// Gated (pad0 1): the epilogue writes the QSA layer's gated FP16 image instead of `attn`, as qsa_prompt_attn_rf.comp does:
+// o16[qi ld16 + h HD + d] = fp16(a * (1 / (1 + exp(-qf[(qi n_head + h) 2 HD + HD + d])))) with a the value `attn` would hold -
+// gate_attn's (pf_qsa.comp mode 3) expression and rounding, so the same bits as this attention followed by gate_attn.
+// Push block: qsa_prompt_attn.comp's, pad0 = gated, pad1 = ld16 (o16's row stride in halves), then qf.  Binding 1: coopmat_layout()'s map ((row << 4) | col of lane * 8 + i).
 #version 450
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_buffer_reference : require
@@ -54,7 +57,8 @@ layout(push_constant) uniform Pc {
     int kv_mode;     // 1 (int8 + scales): the only mode sent here
     int n_head;
     float scale;     // 1 / sqrt(HD)
-    int pad0, pad1;
+    int gated;       // 1: write the gated FP16 image to attn (o16) with row stride ld16 (as qsa_prompt_attn_rf.comp)
+    int ld16;
     uint64_t q;
     uint64_t kp;
     uint64_t vp;
@@ -63,7 +67,8 @@ layout(push_constant) uniform Pc {
     uint64_t table;
     uint64_t ids;
     uint64_t step;
-    uint64_t attn;
+    uint64_t attn;   // [n_q, n_head, HD] FLOAT32, or the gated image o16 [n_q][ld16] FLOAT16
+    uint64_t qf;     // gated: the query projection [n_q, n_head, 2 HD] (the gate in each head's second half)
 } pc;
 
 layout(std430, binding = 1) readonly buffer CMAP { uint cm_rc[]; };
@@ -82,6 +87,8 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer U128V { uve
 // BL also names the A operand's order (8: lane l holds row l & 15, columns 8 (l >> 4) + i; 16: columns i) and the
 // accumulator's (8: rows 8 (l >> 4) + i, RDNA4's; 16: rows 2 i + (l >> 4), RDNA3's), column l & 15 in both: the host
 // sends a device here only where all three match one of the two
+
+#include "f16_rne.glsl"
 
 float f16at(uint64_t a, uint idx) {
     const uint w = U32(a).u[idx >> 1u];
@@ -360,13 +367,31 @@ void main() {
         subgroupMemoryBarrierShared();
         subgroupBarrier();
         const uint col = lane & 15u;
-        [[unroll]] for (uint u = 0u; u < 4u; ++u) {
-            const uint h = 4u * (lane >> 4u) + u;
-            if (h < uint(G)) {
-                const uint fi = w * 256u + col * 16u + h, fl = fi + 8u;
-                const float l = sl[h];
-                F32(pc.attn).f[uint(o_at) + h * uint(HD) + 64u * w + 16u * j + col] =
-                    l > 0.0 ? (uintBitsToFloat(part[fi >> 2u][fi & 3u]) + uintBitsToFloat(part[fl >> 2u][fl & 3u])) * vd_run / l : 0.0;
+        if (pc.gated == 0) {
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const uint h = 4u * (lane >> 4u) + u;
+                if (h < uint(G)) {
+                    const uint fi = w * 256u + col * 16u + h, fl = fi + 8u;
+                    const float l = sl[h];
+                    F32(pc.attn).f[uint(o_at) + h * uint(HD) + 64u * w + 16u * j + col] =
+                        l > 0.0 ? (uintBitsToFloat(part[fi >> 2u][fi & 3u]) + uintBitsToFloat(part[fl >> 2u][fl & 3u])) * vd_run / l : 0.0;
+                }
+            }
+        } else {   // gated (qsa_prompt_attn_rf.comp's epilogue): two columns a word, the even lane writes its pair
+            const uint d = 64u * w + 16u * j + col;
+            [[unroll]] for (uint u = 0u; u < 4u; ++u) {
+                const uint h = 4u * (lane >> 4u) + u;
+                const uint hh = min(h, uint(G) - 1u);
+                const uint fi = w * 256u + col * 16u + hh, fl = fi + 8u;
+                const float l = sl[hh];
+                const float a = l > 0.0 ? (uintBitsToFloat(part[fi >> 2u][fi & 3u]) + uintBitsToFloat(part[fl >> 2u][fl & 3u])) * vd_run / l : 0.0;
+                const uint64_t gh = uint64_t(qi) * uint64_t(pc.n_head) + uint64_t(g_kvh) * uint64_t(G) + uint64_t(hh);
+                const float v = a * (1.0f / (1.0f + exp(-F32(pc.qf).f[uint(gh * uint64_t(2 * HD) + uint64_t(HD + d))])));
+                const float vn = subgroupShuffleXor(v, 1u);
+                if (h < uint(G) && (col & 1u) == 0u) {
+                    const uint64_t at = uint64_t(qi) * uint64_t(pc.ld16) + (uint64_t(g_kvh) * uint64_t(G) + uint64_t(h)) * uint64_t(HD) + uint64_t(d);
+                    U32(pc.attn).u[uint(at >> 1u)] = f16_rtne_(v) | (f16_rtne_(vn) << 16u);
+                }
             }
         }
         subgroupMemoryBarrierShared();

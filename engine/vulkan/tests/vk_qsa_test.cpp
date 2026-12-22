@@ -1411,7 +1411,8 @@ void test_prompt_attention(bool i8, bool cm, bool rf = false) {
     std::printf("vk_qsa_test: prompt attention%s%s (%s pools, %d queries of 1..300 cells): worst %.3g of max |out| %.3g against the decode pair: %s\n",
                 cm ? " (matrix cores where the device has them)" : "", rf ? " (one FLOAT16 image: qsa_prompt_attn_rf, bound 4e-3)" : "", i8 ? "int8" : "fp16", n_q, worst, mag, pass ? "ok" : "*** OUT OF BOUND ***");
     if (!pass) ++g_fail;
-    if (rf) {   // the gated epilogue: the same bits as qsa_prompt_attn_rf's attn followed by the prefill's gate_attn
+    if (rf || (cm && i8)) {   // the gated epilogue: the same bits as the kernel's attn followed by the prefill's gate_attn
+                              // (qsa_prompt_attn_rf, or qsa_prompt_attn_r where it takes the call: 8 or fewer heads a KV head)
         const int64_t ld = int64_t(nh) * sd + 32;
         std::vector<float> qf = payload(size_t(n_q) * nh * 2 * sd, 83);
         void* dqf = dev_alloc(qf.size() * 4);
@@ -1423,12 +1424,19 @@ void test_prompt_attention(bool i8, bool cm, bool rf = false) {
         CHECK_OK(memset_device(d16b, 0xAB, size_t(n_q * ld) * 2));
         strata::prefill::gate_attn(static_cast<const float*>(dgot), static_cast<const float*>(dqf), static_cast<uint16_t*>(d16a), n_q,
                                    nullptr, ld);
-        setenv("STRATA_VK_PA_RF", "1", 1);
+        setenv("STRATA_VK_PA_RF", rf ? "1" : "0", 1);
+        setenv("STRATA_VK_PA_CM", "1", 1);
         bool bf = true;
         const bool gran = qsa_prompt_attn_batch_gated(static_cast<const float*>(dq), pools, static_cast<const int32_t*>(dids),
                                                       static_cast<const int32_t*>(dsteps), cap, s, static_cast<const float*>(dqf),
                                                       static_cast<uint16_t*>(d16b), ld, n_q, nullptr, &bf);
         unsetenv("STRATA_VK_PA_RF");
+        unsetenv("STRATA_VK_PA_CM");
+        if (!rf && !gran) {   // no gated kernel takes this call (no matrix cores, or more than 8 heads a KV head)
+            std::printf("vk_qsa_test: prompt attention, gate in the epilogue (qsa_prompt_attn_r): not taken here, skipped\n");
+            for (void* p : {dqf, d16a, d16b})
+                if (p) CHECK_OK(free_device(p));
+        } else {
         CHECK(gran && !bf);
         CHECK_OK(device_synchronize());
         std::vector<uint16_t> a(size_t(n_q * ld)), b(a.size());
@@ -1437,11 +1445,12 @@ void test_prompt_attention(bool i8, bool cm, bool rf = false) {
         size_t diff = 0;
         for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
         ++g_checks;
-        std::printf("vk_qsa_test: prompt attention, gate in the epilogue (qsa_prompt_attn_rf): %zu of %zu halves differ from attn + gate_attn: %s\n",
-                    diff, a.size(), gran && diff == 0 ? "ok (bitwise)" : "*** DIFFERS ***");
+        std::printf("vk_qsa_test: prompt attention, gate in the epilogue (%s): %zu of %zu halves differ from attn + gate_attn: %s\n",
+                    rf ? "qsa_prompt_attn_rf" : "qsa_prompt_attn_r", diff, a.size(), gran && diff == 0 ? "ok (bitwise)" : "*** DIFFERS ***");
         if (!gran || diff != 0) ++g_fail;
         for (void* p : {dqf, d16a, d16b})
             if (p) CHECK_OK(free_device(p));
+        }
     }
     for (void* p : {dk, dv, dks, dvs, dtab, dids, dsteps, dq, dscratch, dref, dgot})
         if (p) CHECK_OK(free_device(p));
