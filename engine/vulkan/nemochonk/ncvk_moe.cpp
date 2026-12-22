@@ -336,11 +336,12 @@ void Engine::moe_layer_rows(int lid, int Tn) {
     t0 = now_s();
     const uint32_t sb = static_cast<uint32_t>(scratch_bytes);
     static const bool nodedup = std::getenv("NCVK_WIN_NODEDUP") != nullptr;
+    static const int win_group = std::getenv("NCVK_WIN_GROUP") ? std::max(1, std::min(4, std::atoi(std::getenv("NCVK_WIN_GROUP")))) : 4;
     win_dedup = !nodedup && vitems_d && whist_d;
     if (win_dedup) {
         moe_vdedup(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, vitems_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
                    scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
-                   whist_d + static_cast<size_t>(slot) * 160);
+                   whist_d + static_cast<size_t>(slot) * 160, win_group);
     } else {
         moe_vprep(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
                   scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
