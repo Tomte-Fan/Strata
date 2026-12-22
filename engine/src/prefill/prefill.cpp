@@ -391,6 +391,9 @@ bool ple_compact_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PLE_COMPACT");
         if (v != nullptr && v[0] != '\0') return v[0] == '1';
+#if defined(STRATA_GPU_VULKAN)
+        return true;   // AMD Vulkan: on (RX 7900 XTX Flash-Next 16K: the PLE wait 481 -> 4 ms, 3183 -> 3454 tok/s, 2026-12-22); IQ4_NL tables only
+#endif
         return strata::core::r9700_pf_active() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_PLE_COMPACT", true);
     }();
     return on;
@@ -5611,6 +5614,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.ple_compact[buf] = 1;
                 return true;
             }
+#if !defined(STRATA_GPU_VULKAN)   // AMD Vulkan has no Q8_0 / BF16 row dequant: those tables keep the host's FP32 rows
             if (ss.ple.table->gather_raw_q8_0(m.ple_rows[buf].data(), (size_t) T, (uint8_t*) m.ple_emb_host[buf])) {
                 m.ple_compact[buf] = 2;
                 return true;
@@ -5620,6 +5624,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 m.ple_compact[buf] = 3;
                 return true;
             }
+#endif
         }
         m.ple_compact[buf] = 0;
 #if defined(__linux__) && defined(STRATA_USE_HIP)
