@@ -468,6 +468,21 @@ void dsa_attn_decode2(Stream q, const float* qv, const float* K, const float* V,
     pc.mode = 3;
     launch(q, pd, pc, 16);
 }
+void dsa_attn_decode2_rows(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, int T, float* sc, float* part) {
+    PIPE(pd, "nc_dsa_dec_r");
+    const int nmax = past + T;  // the last row's keys: the most of any row
+    const int S = nmax > topk ? topk : nmax;
+    const int ng1 = (S + 127) / 128, ng3 = (S + 63) / 64;
+    struct { uint64_t q, K, V, sel, sc, part, out; int32_t S, use_sel, mode, nchunks, past, topk; } pc{addr(qv), addr(K), addr(V), addr(sel), addr(sc), addr(part), addr(out), 0, 0, 0, 0, past, topk};
+    const uint32_t gy = static_cast<uint32_t>(T);
+    launch(q, pd, pc, static_cast<uint32_t>(ng1), gy);
+    pc.mode = 1;
+    launch(q, pd, pc, 16, gy);
+    pc.mode = 2;
+    launch(q, pd, pc, static_cast<uint32_t>(ng3), gy);
+    pc.mode = 3;
+    launch(q, pd, pc, 16, gy);
+}
 void dsa_scores(Stream q, const float* qi, const float* wi, const float* IK, float* scores, size_t stride, int T, int past) {
     PIPE(pi, "nc_dsa_idx");
     const int nmax = past + T;
