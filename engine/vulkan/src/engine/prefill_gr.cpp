@@ -3,9 +3,8 @@
 //
 // These are the per-token versions of gr.cpp, laid out over a chunk: the embedding broadcast into the
 // stream stack, the per-stream RMSNorm with its BF16 image and the low half of the 16-bit split, the bottleneck's
-// SiLU, the gated mean over the streams and the write-back.  The rest of the GR batch (gr_norm_rs, gr_mix_r,
-// gr_write_norm_rs, gr_write_cvec_norm_rs and the opt-in gr_upmix) are the fused F-1 / F-2 / S23 forms of the same
-// arithmetic and stay named aborts for the next batch.
+// SiLU, the gated mean over the streams and the write-back.  gr_norm_rs, gr_mix_r, gr_write_norm_rs and gr_upmix
+// are the fused F-1 / F-2 / S23 forms of the same arithmetic.
 //
 // `act16` IS BF16 HERE.  Its FP16 branch is gfx103x's prompt path (`set_act_f16`, called from Prefill::init only
 // where prompt_f16() holds), and `f16img` (the same path's image) is refused rather than silently ignored.
@@ -28,6 +27,7 @@
 #include <cstring>
 #include <map>
 #include <string>
+#include <string_view>
 
 namespace strata::prefill {
 namespace {
@@ -260,11 +260,82 @@ void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_l
     run(pc, uint32_t(T * HC), 1, "prefill/gr_write_norm_rs", stream);
 }
 
-// S23's fused up+mix: the gfx11 matrix-core build's, and this backend has no matrix cores - false, nothing launched,
-// which is the contract's own answer (`gr_upmix` returns false where it does not apply)
-bool gr_upmix(const uint16_t*, const uint16_t*, const float*, const float*, const float*, float*, uint16_t*, uint16_t*,
-              int64_t, void*) {
-    return false;
+// S23's fused up+mix (HIP's gr_upmix_kernel, STRATA_HC_UPMIX): the up projection with gr_mix_r as its epilogue, so the
+// up GEMM's FP32 output `gated` (T x 10,240 floats) is never written or read back.  Two forms, each the same bits as the
+// pair (Gemm::bf16 + gr_mix_r) it replaces on its card: pf_upmix_cm (the float16 matrices, RX 7000 / 9000: the pair's
+// up runs on pf_gemm_cm) and pf_upmix_d2 (RDNA2's FP16 dot2: the pair's up runs on pf_gemm_big_d2).  False, nothing
+// launched, where neither applies (the pair then runs): no such device, the GEMM switches that would move the pair's
+// up elsewhere (STRATA_VK_GEMM_CM=0, STRATA_VK_GEMM_CM_BF16=0, STRATA_VK_BF16_DOT2=0, STRATA_VK_PFGEMM_BIG=0), the
+// scaled FP16 residual (CUDA's), or an unaligned buffer.
+namespace {
+struct PcUpmix {
+    int32_t T, N, K, hc;
+    float zero;
+    int32_t pad0;
+    uint64_t x, w, r, rs, wn, mixed, mixed16, mixed_h;
+};
+static_assert(sizeof(PcUpmix) == 88, "pf_upmix_cm.comp's push block");
+
+bool env_off(const char* name) {
+    const char* e = std::getenv(name);
+    return e != nullptr && e[0] == '0';
+}
+// 1 = pf_upmix_cm, 2 = pf_upmix_d2, 0 = neither
+int upmix_form() {
+    static const int f = [] {
+        if (device_has_coopmat(false, true))
+            return env_off("STRATA_VK_GEMM_CM") || env_off("STRATA_VK_GEMM_CM_BF16") ? 0 : 1;
+        if (device_has_mixed_dot2() && std::string_view(strata::gpu::device_gfx(0)).substr(0, 6) == "gfx103")
+            return env_off("STRATA_VK_BF16_DOT2") || env_off("STRATA_VK_PFGEMM_BIG") ? 0 : 2;
+        return 0;
+    }();
+    return f;
+}
+}  // namespace
+
+// prefill.cpp's hc_upmix() on this backend, where STRATA_HC_UPMIX is not set.  STRATA_VK_UPMIX=0 keeps the pair, =1
+// asks for the fused read on any card that has one of its forms.
+bool vk_upmix_default() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_VK_UPMIX");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        return upmix_form() != 0;
+    }();
+    return on;
+}
+
+bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
+              float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16) {
+    const int form = upmix_form();
+    if (form == 0 || r16 || T <= 0 || T > (int64_t(1) << 24) || HC != 4 || N % 32 != 0 || LR % 32 != 0) return false;
+    if (T * int64_t(D) >= (int64_t(1) << 31) / 4) return false;   // the shaders' 32-bit element indices (R in quads)
+    PcUpmix pc{};
+    pc.T = int32_t(T);
+    pc.N = N;
+    pc.K = LR;
+    pc.hc = HC;
+    pc.zero = 0.0f;
+    pc.x = addr(lo16, "gr_upmix");
+    pc.w = addr(w_up, "gr_upmix");
+    pc.r = addr(R, "gr_upmix");
+    pc.rs = addr(rs, "gr_upmix");
+    pc.wn = addr(w_norm, "gr_upmix");
+    pc.mixed = mixed != nullptr ? addr(mixed, "gr_upmix") : 0ull;
+    pc.mixed16 = mixed16 != nullptr ? addr(mixed16, "gr_upmix") : 0ull;
+    pc.mixed_h = mixed_h != nullptr ? addr(mixed_h, "gr_upmix") : 0ull;
+    const uint64_t vec = form == 1 ? 16u : 8u, img = form == 1 ? 8u : 4u;
+    if ((pc.x | pc.w) % 16u != 0 || (pc.r | pc.wn | pc.mixed) % vec != 0 || (pc.mixed16 | pc.mixed_h) % img != 0)
+        return false;
+    Grid g;
+    g.x = uint32_t(N / 32);
+    g.y = uint32_t((T + 127) / 128);
+    const Error e = dispatch((Stream) stream, module_pipe(form == 1 ? "pf_upmix_cm" : "pf_upmix_d2"), &pc, sizeof pc,
+                             nullptr, 0, g, Grid{256, 1, 1});
+    if (e != kSuccess) {
+        std::fprintf(stderr, "prefill/gr_upmix: dispatch failed (%d)\n", int(e));
+        std::exit(1);
+    }
+    return true;
 }
 
 // kernels.cu:2988

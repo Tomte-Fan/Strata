@@ -12,4 +12,8 @@ void gr_mix_r_first_form(const float* R, const float* rs, const float* w_norm, c
                          uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                          uint16_t* mixed16_lo = nullptr);
 
+// prefill.cpp's hc_upmix() where STRATA_HC_UPMIX is not set: whether gr_upmix (prefill_gr.cpp) has a form on this
+// card, unless STRATA_VK_UPMIX=0 (=1 asks for it on any card that has one).
+bool vk_upmix_default();
+
 }  // namespace strata::prefill

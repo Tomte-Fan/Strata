@@ -180,6 +180,9 @@ set(STRATA_SHADER_SOURCES
   # the prompt's FP16 GEMM on the matrix cores (pf_gemm.comp's mode 1; 128 x 128 tile, pf_gemm_cm256 128 x 256)
   pf_gemm_cm.comp
   pf_gemm_red.comp
+  # the hyper-connection read's up projection with gr_mix_r as its epilogue (HIP's gr_upmix): matrix cores / RDNA2 dot2
+  pf_upmix_cm.comp
+  pf_upmix_d2.comp
   # the prompt's GDN recurrence in chunks of 16 tokens on the FLOAT16 matrix cores (HIP's gfx12 chunked scan; gdn_chunk_prep: its T / P)
   gdn_chunk.comp
 )
@@ -222,6 +225,8 @@ set(silu_DEP "${CMAKE_CURRENT_SOURCE_DIR}/fp64_exp.glsl")
 # vk-prefill caught exactly that: an f16_rne.glsl fix that did not reach pf_convert.spv)
 set(pf_convert_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
 set(pf_dequant_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
+set(pf_upmix_cm_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
+set(pf_upmix_d2_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
 set(s2_expert_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q8_1_quant.glsl")
 set(df2_small_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q8_1_quant.glsl")
 set(df2_topk_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q8_1_quant.glsl")

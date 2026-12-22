@@ -1,0 +1,188 @@
+// pf_upmix_cm.comp - the hyper-connection read's up projection with gr_mix_r as its epilogue, on the matrix cores
+// (HIP's gr_upmix_kernel, kernels.cu; STRATA_HC_UPMIX).  `gated` (T x hc*N FP32) is never written or read back.
+//
+//   g[t, c, d] = sum_k lo16[t, k] . w_up[c*N + d, k]                     (BF16 in, as FP16, FP32 sum)
+//   mixed[t, d] = (sum_c fma(R[t,c,d] * rs[t,c] * w[c,d], sigmoid(g[t,c,d]), .)) / hc  (+ its BF16 / FP16 images)
+//
+// THE SAME BITS AS THE PAIR IT REPLACES (pf_gemm_cm.comp, then pf_gr.comp's mode 6).  The product: each output is one
+// FP32 accumulator walked over k in steps of 16 from k = 0 upward, one coopMatMulAdd a step, with the BF16 operands
+// turned to FP16 as they load - pf_gemm_cm's chain for the same output.  The mix: mode 6's expressions in its order,
+// x = (R * rs) * w, then s = fma(x, sigm(g), s) over the streams ascending, then s / hc, then the same images.  The sum
+// starts from pc.zero (0.0 at run time) so the compiler cannot fold the first fma into a product (that turns the +0 of
+// an all-saturated column into -0; mode 6 keeps the stream count a run-time value for the same reason).  vk-pgr
+// compares this kernel with the pair bit for bit.
+//
+// One workgroup: 128 tokens x 32 columns of d x the 4 streams (a 128 x 128 product tile), 256 invocations = 8
+// subgroups of 32 (the row pins 32).  Subgroup sg owns tokens 32 (sg >> 1) .. + 32 and the 16 columns 16 (sg & 1)
+// .. + 16 of all 4 streams: 2 x 4 accumulators.  The k axis is staged in steps of 32 as in pf_gemm_cm (X rows, then
+// W rows in stream-major order c * 32 + dd, one buffer, the next two steps' loads in registers).  The epilogue stores
+// one 16 x 16 accumulator at a time to the subgroup's own 1 KB of shared memory, stream by stream, and each lane adds
+// its 8 elements (two rows x four adjacent columns) into its sums.
+#version 450
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {   // prefill_gr.cpp PcUpmix, 88 bytes
+    int T;         // tokens
+    int N;         // n_embd (a multiple of 32)
+    int K;         // hc_lr (a multiple of 32)
+    int hc;        // streams (4)
+    float zero;    // 0.0
+    int pad0;
+    uint64_t x;    // lo16: T x K BF16
+    uint64_t w;    // w_up: (hc * N) x K BF16, row c * N + d
+    uint64_t r;    // R: T x (hc * N) FP32
+    uint64_t rs;   // T x hc FP32
+    uint64_t wn;   // the norm weights, hc * N FP32
+    uint64_t mixed, mixed16, mixed_h;   // T x N: FP32, BF16, FP16 (0 = not written)
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+#include "f16_rne.glsl"
+
+const uint BM = 128u, BD = 32u, BN = 128u, BK = 32u;
+const uint RS = BK / 8u + 1u;          // a staged row: 4 uvec4 of halves + 1 of padding
+const uint ROWS = BM + BN;             // X rows then W rows, one buffer
+const uint BUF = ROWS * RS;
+const uint NL = ROWS * 4u / 256u;      // uvec4 loads an invocation a step
+
+shared uvec4 sh[BUF];
+
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+
+// pf_gemm_cm.comp's BF16 -> FP16, word by word
+uint bf2h(uint w) { return packHalf2x16(vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xFFFF0000u))); }
+uvec4 as_f16(uvec4 v) { return uvec4(bf2h(v.x), bf2h(v.y), bf2h(v.z), bf2h(v.w)); }
+
+// pf_gr.comp's
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }
+float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
+uint bf16_bits(float v) {
+    const uint i = floatBitsToUint(v);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (i >> 16u) | 64u;
+    return ((i + ((i >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u) >> 16u;
+}
+
+// staged row `r` (X rows 0..BM-1, W rows BM..) chunk `c` (8 halves) of k step `k0`; zero past the matrix
+uvec4 fetch(uint r, uint c, uint k0) {
+    const uint k = k0 + c * 8u;
+    const uint K = uint(pc.K);
+    if (k >= K) return uvec4(0u);
+    if (r < BM) {
+        const uint t = gl_WorkGroupID.y * BM + r;
+        if (t >= uint(pc.T)) return uvec4(0u);
+        return as_f16(V4(pc.x + uint64_t((t * K + k) * 2u)).v);
+    }
+    const uint q = r - BM, s = q / BD, dd = q % BD;   // stream-major: c * 32 + dd
+    const uint n = s * uint(pc.N) + gl_WorkGroupID.x * BD + dd;
+    return as_f16(V4(pc.w + uint64_t((n * K + k) * 2u)).v);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint sm = sg >> 1u, sd = sg & 1u;   // 4 along the tokens x 2 along the columns
+
+    ACC acc[2][4];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i)
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) acc[i][c] = ACC(0.0);
+
+    const uint ns = (uint(pc.K) + BK - 1u) / BK;
+    uvec4 ra[NL], rb[NL];
+    [[unroll]] for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        ra[l] = fetch(idx >> 2u, idx & 3u, 0u);
+        rb[l] = fetch(idx >> 2u, idx & 3u, BK);
+    }
+    for (uint s = 0u; s < ns; ++s) {
+        if (s > 0u) barrier();
+        if ((s & 1u) == 0u) {
+            [[unroll]] for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                sh[(idx >> 2u) * RS + (idx & 3u)] = ra[l];
+                ra[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+            }
+        } else {
+            [[unroll]] for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                sh[(idx >> 2u) * RS + (idx & 3u)] = rb[l];
+                rb[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+            }
+        }
+        barrier();
+        [[unroll]] for (uint kk = 0u; kk < BK / 8u; kk += 2u) {
+            MATA a[2];
+            MATB b[4];
+            [[unroll]] for (uint i = 0u; i < 2u; ++i)
+                coopMatLoad(a[i], sh, (sm * 32u + i * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint c = 0u; c < 4u; ++c)
+                coopMatLoad(b[c], sh, (BM + c * BD + sd * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < 2u; ++i)
+                [[unroll]] for (uint c = 0u; c < 4u; ++c) acc[i][c] = coopMatMulAdd(a[i], b[c], acc[i][c]);
+        }
+    }
+    barrier();   // the epilogue reuses the buffer
+
+    const uint T = uint(pc.T), N = uint(pc.N), NQ = N >> 2u;
+    const uint hcn = uint(pc.hc);
+    const uint quad = lane & 3u;                                  // 4 adjacent columns
+    const uint d = gl_WorkGroupID.x * BD + sd * 16u + quad * 4u;
+    const uint q = d >> 2u;
+    F32x4 R4 = F32x4(pc.r), W4 = F32x4(pc.wn);
+    F32 RS4 = F32(pc.rs);
+    for (uint i = 0u; i < 2u; ++i) {
+        const uint tb = gl_WorkGroupID.y * BM + sm * 32u + i * 16u;   // the block's first token
+        if (tb >= T) break;
+        float s[2][4];
+        [[unroll]] for (uint p = 0u; p < 2u; ++p)
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) s[p][k] = pc.zero;
+        [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+            coopMatStore(acc[i][c], sh, sg * 64u, 4u, gl_CooperativeMatrixLayoutRowMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+                const uint row = (lane >> 2u) + 8u * p, t = tb + row;
+                if (t >= T) continue;
+                const vec4 g = uintBitsToFloat(sh[sg * 64u + row * 4u + quad]);
+                const vec4 r = R4.v[(t * 4u + c) * NQ + q], w = W4.v[c * NQ + q];
+                const float rs = RS4.f[t * 4u + c];
+                [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                    const float x = r[k] * rs * w[k];
+                    s[p][k] = fma(x, sigm(g[k]), s[p][k]);
+                }
+            }
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+        }
+        [[unroll]] for (uint p = 0u; p < 2u; ++p) {
+            const uint t = tb + (lane >> 2u) + 8u * p;
+            if (t >= T) continue;
+            const uint o = t * NQ + q;
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) s[p][k] /= float(hcn);
+            if (pc.mixed != 0u) F32x4(pc.mixed).v[o] = vec4(s[p][0], s[p][1], s[p][2], s[p][3]);
+            if (pc.mixed16 != 0u) {
+                uint hb[4];
+                [[unroll]] for (uint k = 0u; k < 4u; ++k) hb[k] = bf16_bits(s[p][k]);
+                U32x2(pc.mixed16).u[o] = uvec2((hb[0] & 0xFFFFu) | (hb[1] << 16u), (hb[2] & 0xFFFFu) | (hb[3] << 16u));
+            }
+            if (pc.mixed_h != 0u) {
+                uint hh[4];
+                [[unroll]] for (uint k = 0u; k < 4u; ++k) hh[k] = f16_rtne_(s[p][k]);
+                U32x2(pc.mixed_h).u[o] = uvec2((hh[0] & 0xFFFFu) | (hh[1] << 16u), (hh[2] & 0xFFFFu) | (hh[3] << 16u));
+            }
+        }
+    }
+}

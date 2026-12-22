@@ -1,0 +1,138 @@
+// pf_upmix_d2.comp - pf_upmix_cm.comp's fused hyper-connection up projection + gr_mix_r for a card without float16
+// matrices that has VK_VALVE_shader_mixed_float_dot_product (RDNA2: v_dot2c_f32_f16).  `gated` is never written.
+//
+// THE SAME BITS AS THE PAIR IT REPLACES (pf_gemm_big_d2, then pf_gr.comp's mode 6).  The product is pf_gemm_big_d2's
+// tile, line for line: 128 tokens x 128 columns a workgroup, 256 threads with 8 x 8 outputs each, the k axis staged
+// in steps of 32 as FP16 pairs (BF16 turned to FP16 as it goes to shared memory), each output one FP32 sum over the k
+// pairs ascending from 0, two terms an instruction.  Only the columns' order differs: the tile's 128 columns are 32 d
+// x the 4 streams, local column n = stream (n & 3) of d = d0 + 2 ((n & 63) >> 2) + (n >> 6), so a thread's 8 columns
+// are the 4 streams of two adjacent d - everything the mix needs is in its registers.  The mix is mode 6's: x = (R *
+// rs) * w, s = fma(x, sigm(g), s) over the streams ascending from pc.zero (0.0 at run time, so the first fma is not
+// folded into a product), s / hc, and the BF16 / FP16 images two to a word.  vk-pgr compares it with the pair bit for
+// bit.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+// OpFDot2MixAcc32VALVE (SPV_VALVE_mixed_float_dot_product): a.x * b.x + a.y * b.y + acc, FP16 in, FP32 sum
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2_mix(f16vec2 a, f16vec2 b, float acc);
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {   // prefill_gr.cpp PcUpmix, 88 bytes (pf_upmix_cm.comp's)
+    int T, N, K, hc;
+    float zero;
+    int pad0;
+    uint64_t x, w, r, rs, wn;
+    uint64_t mixed, mixed16, mixed_h;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer F32x2 { vec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+
+#include "f16_rne.glsl"
+
+const uint BM = 128u, BN = 128u, BK = 32u, BD = 32u;
+shared uvec4 xs[BK / 2u][BM / 4u];   // [k pair][token quad]: FP16 (k, k + 1) in one word
+shared uvec4 ws[BK / 2u][BN / 4u];   // [k pair][column quad]
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }
+float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
+uint bf16_bits(float v) {
+    const uint i = floatBitsToUint(v);
+    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (i >> 16u) | 64u;
+    return ((i + ((i >> 16u) & 1u) + 0x7FFFu) & 0xFFFF0000u) >> 16u;
+}
+
+// the tile's local column n -> its row of w_up
+uint w_row(uint n) { return (n & 3u) * uint(pc.N) + gl_WorkGroupID.x * BD + 2u * ((n & 63u) >> 2u) + (n >> 6u); }
+
+// elements [k, k + 8) of X row t (8-element vector loads: the host checks K % 8 and the alignment)
+uvec4 load_x(uint t, uint k) {
+    if (t >= uint(pc.T) || k >= uint(pc.K)) return uvec4(0u);
+    return V4(pc.x).v[(t * uint(pc.K) + k) >> 3u];
+}
+uvec4 load_w(uint n, uint k) {
+    if (k >= uint(pc.K)) return uvec4(0u);
+    return V4(pc.w).v[(w_row(n) * uint(pc.K) + k) >> 3u];
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint t0 = gl_WorkGroupID.y * BM;
+    const uint K = uint(pc.K);
+    const uint NCH = BK / 16u;
+    const uint lrow = tid >> 1u, lk = (tid & 1u) * 8u * NCH;
+    const uint ty = tid >> 4u, tx = tid & 15u;
+
+    uvec4 rx[NCH], rw[NCH];
+    for (uint q = 0u; q < NCH; ++q) {
+        rx[q] = load_x(t0 + lrow, lk + 8u * q);
+        rw[q] = load_w(lrow, lk + 8u * q);
+    }
+    vec4 acc[8][2];
+    for (uint i = 0u; i < 8u; ++i) { acc[i][0] = vec4(0.0); acc[i][1] = vec4(0.0); }
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        for (uint q = 0u; q < NCH; ++q)
+            for (uint w = 0u; w < 4u; ++w) {
+                uint xv = rx[q][w], wv = rw[q][w];
+                xv = packHalf2x16(vec2(uintBitsToFloat(xv << 16u), uintBitsToFloat(xv & 0xFFFF0000u)));
+                wv = packHalf2x16(vec2(uintBitsToFloat(wv << 16u), uintBitsToFloat(wv & 0xFFFF0000u)));
+                xs[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = xv;
+                ws[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = wv;
+            }
+        barrier();
+        if (k0 + BK < K) {
+            for (uint q = 0u; q < NCH; ++q) {
+                rx[q] = load_x(t0 + lrow, k0 + BK + lk + 8u * q);
+                rw[q] = load_w(lrow, k0 + BK + lk + 8u * q);
+            }
+        }
+        for (uint kp = 0u; kp < BK / 2u; ++kp) {
+            const uvec4 a0 = xs[kp][ty], a1 = xs[kp][16u + ty];
+            const uvec4 b0 = ws[kp][tx], b1 = ws[kp][16u + tx];
+            f16vec2 hb0[4], hb1[4];
+            for (uint j = 0u; j < 4u; ++j) { hb0[j] = unpackFloat2x16(b0[j]); hb1[j] = unpackFloat2x16(b1[j]); }
+            for (uint i = 0u; i < 4u; ++i) {
+                const f16vec2 h0 = unpackFloat2x16(a0[i]), h1 = unpackFloat2x16(a1[i]);
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][0][j] = fdot2_mix(h0, hb0[j], acc[i][0][j]);
+                    acc[i][1][j] = fdot2_mix(h0, hb1[j], acc[i][1][j]);
+                    acc[4u + i][0][j] = fdot2_mix(h1, hb0[j], acc[4u + i][0][j]);
+                    acc[4u + i][1][j] = fdot2_mix(h1, hb1[j], acc[4u + i][1][j]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // the mix: acc[i][h][c] is stream c of d = d0 + 2 tx + h for token row i
+    const uint T = uint(pc.T), N = uint(pc.N);
+    const uint hcn = uint(pc.hc);
+    const uint d = gl_WorkGroupID.x * BD + 2u * tx;
+    F32x2 R2 = F32x2(pc.r), W2 = F32x2(pc.wn);
+    F32 RSf = F32(pc.rs);
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint t = t0 + (i < 4u ? 4u * ty + i : 64u + 4u * ty + (i - 4u));
+        if (t >= T) continue;
+        float s[2] = float[2](pc.zero, pc.zero);
+        for (uint c = 0u; c < 4u; ++c) {
+            const vec2 r = R2.v[((t * 4u + c) * N + d) >> 1u], w = W2.v[(c * N + d) >> 1u];
+            const float rs = RSf.f[t * 4u + c];
+            for (uint h = 0u; h < 2u; ++h) {
+                const float x = r[h] * rs * w[h];
+                s[h] = fma(x, sigm(acc[i][h][c]), s[h]);
+            }
+        }
+        s[0] /= float(hcn);
+        s[1] /= float(hcn);
+        const uint o = t * N + d;
+        if (pc.mixed != 0u) F32x2(pc.mixed).v[o >> 1u] = vec2(s[0], s[1]);
+        if (pc.mixed16 != 0u) U32(pc.mixed16).u[o >> 1u] = (bf16_bits(s[0]) & 0xFFFFu) | (bf16_bits(s[1]) << 16u);
+        if (pc.mixed_h != 0u) U32(pc.mixed_h).u[o >> 1u] = (f16_rtne_(s[0]) & 0xFFFFu) | (f16_rtne_(s[1]) << 16u);
+    }
+}

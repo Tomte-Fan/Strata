@@ -66,6 +66,7 @@
 #endif
 #if defined(STRATA_GPU_VULKAN)
 #include "strata/gpu/vulkan.hpp"   // stream_own_queue: the expert uploads off the compute queue
+#include "strata/prefill/vulkan_forms.hpp"   // vk_upmix_default: the fused hyper-connection read's per-card answer
 #endif
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
@@ -1374,6 +1375,8 @@ inline bool hc_upmix() {
     if (env >= 0) return env == 1;
 #if defined(__HIPCC__) || defined(STRATA_USE_HIP)
     return (strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_UPMIX", true)) || (strata::core::r9700_pf_exact() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_EXACT_UPMIX", false));
+#elif defined(STRATA_GPU_VULKAN)
+    return strata::prefill::vk_upmix_default();   // the Vulkan engine's per-card answer (STRATA_VK_UPMIX=0: the pair)
 #else
     return false;
 #endif
