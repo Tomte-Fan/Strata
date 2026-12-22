@@ -79,6 +79,12 @@ Pipeline h11_pipe() {
 // STRATA_VK_H11_FMT=0 keeps the generic module.
 Pipeline h11_fmt_pipe(int fmt) {
     static const bool on = [] { const char* e = std::getenv("STRATA_VK_H11_FMT"); return !(e && e[0] == '0'); }();
+    // STRATA_VK_H11_PF: the format's module that loads the next K step's weights and q8_1 rows before the current
+    // step's products (iq_mmq_h11.comp -DH11_PFMT; the same bits).  Default: IQ4_NL, IQ3_S, IQ2_S and Q2_0, the ones
+    // measured faster (vk-bench-fused, RX 7900 XTX and RX 9070 XT); IQ3_XXS measured slower.  =1 every format that
+    // has one, =0 none.
+    static const int pf_env = [] { const char* e = std::getenv("STRATA_VK_H11_PF"); return e && e[0] ? (e[0] == '1' ? 1 : 0) : -1; }();
+    const bool pf = pf_env == 1 || (pf_env < 0 && (fmt == 20 || fmt == 21 || fmt == 22 || fmt == 42));
     const Pipeline g = h11_pipe();
     if (!on || !g || fmt < 0 || fmt >= 64) return g;
     static std::mutex mu;
@@ -87,12 +93,13 @@ Pipeline h11_fmt_pipe(int fmt) {
     std::lock_guard<std::mutex> lk(mu);
     if (!tried[fmt]) {
         tried[fmt] = true;
-        const std::string name = "iq_mmq_h11_f" + std::to_string(fmt);
-        for (int i = 0; i < shader_count(); ++i)
-            if (name == shader_info(i).name) {
-                cache[fmt] = find_pipe(name.c_str(), false);
-                break;
-            }
+        for (const char* pre : {"iq_mmq_h11_p", "iq_mmq_h11_f"}) {
+            if (!pf && pre[11] == 'p') continue;
+            const std::string name = pre + std::to_string(fmt);
+            for (int i = 0; i < shader_count() && !cache[fmt]; ++i)
+                if (name == shader_info(i).name) cache[fmt] = find_pipe(name.c_str(), false);
+            if (cache[fmt]) break;
+        }
     }
     return cache[fmt] ? cache[fmt] : g;
 }
