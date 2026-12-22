@@ -229,6 +229,30 @@ int main() {
                     "scale, %zu over, the %zu flagged blocks %s\n",
                     worst, scale, bad, flagged, flagged_ok ? "exact" : "*** DIFFER ***");
         if (bad != 0 || !flagged_ok) ++g_fail;
+        {   // the other scorer form (STRATA_VK_SEL_Q8: the query in registers, or read again a block): the same bits
+            const char* was = std::getenv("STRATA_VK_SEL_Q8");
+            const bool q8_now = !(was != nullptr && was[0] == '0');
+            setenv("STRATA_VK_SEL_Q8", q8_now ? "0" : "1", 1);
+            CHECK_OK(memset_device(dscores, 0xCD, got.size() * 4));
+            qsa_block_scores(static_cast<const float*>(dpooled), static_cast<const float*>(ddead),
+                             static_cast<const float*>(dq), static_cast<const int32_t*>(dsteps), nq, max_blocks, s,
+                             static_cast<float*>(dscores), stream, active);
+            CHECK_OK(stream_synchronize(stream));
+            if (was) setenv("STRATA_VK_SEL_Q8", was, 1); else unsetenv("STRATA_VK_SEL_Q8");
+            std::vector<float> got2(got.size());
+            CHECK_OK(memcpy_sync(got2.data(), dscores, got2.size() * 4, kDeviceToHost));
+            size_t diff = 0;
+            for (int64_t q = 0; q < nq; ++q)
+                for (int64_t b = 0; b <= steps[size_t(q * 4 + 2)] && b < max_blocks; ++b) {
+                    const size_t i = size_t(q * max_blocks + b);
+                    diff += std::memcmp(&got[i], &got2[i], 4) != 0;
+                }
+            ++g_checks;
+            std::printf("vk_qblock_test: qsa_block_scores, a warp a query (8 blocks) against a warp a block: %zu scores differ: %s\n",
+                        diff, diff == 0 ? "bitwise" : "*** DIFFERENT ***");
+            if (diff != 0) ++g_fail;
+            CHECK_OK(memcpy_sync(dscores, got.data(), got.size() * 4, kHostToDevice));   // the topk below reads these
+        }
 
         // ---- the radix select, EXACT
         CHECK_OK(memset_device(dids, 0xCD, size_t(nq * cap) * 4));
@@ -259,6 +283,57 @@ int main() {
     CHECK_OK(stream_destroy(stream));
     for (void* p : {dpooled, ddead, dq, dsteps, dscores, dids}) if (p) CHECK_OK(free_device(p));
 
+    {   // the radix select on many queries with ties (scores on a coarse grid), both forms of its scans
+        // (STRATA_VK_TOPK_SCAN 1 / 0) against the host reference: EXACT ids
+        const int64_t nq2 = 96, mb2 = 4096;
+        std::vector<int32_t> st2(size_t(nq2 * 4));
+        int64_t cap2 = 0;
+        for (int64_t q = 0; q < nq2; ++q) {
+            const int64_t n = 2100 + q * 151 % 14000;   // past the width: the radix path
+            st2[size_t(q * 4 + 0)] = int32_t(n - 1);
+            st2[size_t(q * 4 + 1)] = int32_t(n);
+            st2[size_t(q * 4 + 2)] = int32_t(n / RB);
+            st2[size_t(q * 4 + 3)] = int32_t(qsa_selection_width(n, s));
+            cap2 = std::max<int64_t>(cap2, qsa_selection_width(n, s) + 8);
+        }
+        std::vector<float> sc2(size_t(nq2 * mb2));
+        uint32_t r = 12345u;
+        for (auto& v : sc2) {
+            r = r * 1664525u + 1013904223u;
+            v = float(int((r >> 8) % 64u) - 8) * 0.25f;   // 64 levels, many ties, some negative
+        }
+        Stream stream = nullptr;
+        CHECK_OK(stream_create(&stream));
+        void* ds = dev_alloc(sc2.size() * 4);
+        void* dst = dev_alloc(st2.size() * 4);
+        void* di = dev_alloc(size_t(nq2 * cap2) * 4);
+        CHECK(ds && dst && di);
+        if (ds && dst && di) {
+            CHECK_OK(memcpy_sync(ds, sc2.data(), sc2.size() * 4, kHostToDevice));
+            CHECK_OK(memcpy_sync(dst, st2.data(), st2.size() * 4, kHostToDevice));
+            std::vector<int32_t> want(size_t(nq2 * cap2), -1);
+            ref_topk(sc2, st2, nq2, mb2, cap2, want);
+            for (const char* mode : {"1", "0"}) {
+                setenv("STRATA_VK_TOPK_SCAN", mode, 1);
+                CHECK_OK(memset_device(di, 0xCD, size_t(nq2 * cap2) * 4));
+                qsa_block_topk(static_cast<const float*>(ds), static_cast<const int32_t*>(dst), nq2, mb2, cap2, s,
+                               static_cast<int32_t*>(di), stream, 0);
+                CHECK_OK(stream_synchronize(stream));
+                std::vector<int32_t> got(size_t(nq2 * cap2));
+                CHECK_OK(memcpy_sync(got.data(), di, got.size() * 4, kDeviceToHost));
+                size_t diff = 0;
+                for (int64_t q = 0; q < nq2; ++q)
+                    for (int64_t j = 0; j < st2[size_t(q * 4 + 3)]; ++j) diff += got[size_t(q * cap2 + j)] != want[size_t(q * cap2 + j)];
+                ++g_checks;
+                std::printf("vk_qblock_test: qsa_block_topk %lld queries with ties, STRATA_VK_TOPK_SCAN=%s: %zu ids differ: %s\n",
+                            (long long) nq2, mode, diff, diff == 0 ? "exact" : "*** DIFFER ***");
+                if (diff != 0) ++g_fail;
+            }
+            unsetenv("STRATA_VK_TOPK_SCAN");
+        }
+        for (void* p : {ds, dst, di}) if (p) CHECK_OK(free_device(p));
+        CHECK_OK(stream_destroy(stream));
+    }
     std::printf("vk_qblock_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;
 }
