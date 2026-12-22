@@ -38,6 +38,7 @@
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#include "strata/prefill/kernels.hpp"
 
 using namespace strata::gpu;
 using namespace strata::gpu::vulkan;
@@ -1315,7 +1316,7 @@ void test_attention_batch() {
 // on 40 queries whose widths cross the 64-cell chunks (1 .. 300 cells, cap 320), with ids past a resident page.
 // `cm`: qsa_prompt_attn_cm.comp (the matrix cores) where the device has FLOAT16 cooperative matrices, else the vector
 // kernel (STRATA_VK_PA_CM=0); the same bound.
-void test_prompt_attention(bool i8, bool cm) {
+void test_prompt_attention(bool i8, bool cm, bool rf = false) {
     const QsaShapes s = qsa_real_shapes();
     const int nh = int(s.n_head), nhkv = int(s.n_head_kv), sd = int(s.head_dim);
     const int pages = 64, n_q = 40, cap = 320;
@@ -1388,9 +1389,11 @@ void test_prompt_attention(bool i8, bool cm) {
                           static_cast<const int32_t*>(dsteps), cap, s, static_cast<float*>(dscratch),
                           static_cast<float*>(dref), n_q, nullptr);
     setenv("STRATA_VK_PA_CM", cm ? "1" : "0", 1);
+    setenv("STRATA_VK_PA_RF", rf ? "1" : "0", 1);
     const bool ran = qsa_prompt_attn_batch(static_cast<const float*>(dq), pools, static_cast<const int32_t*>(dids),
                                            static_cast<const int32_t*>(dsteps), cap, s, static_cast<float*>(dgot), n_q, nullptr);
     unsetenv("STRATA_VK_PA_CM");
+    unsetenv("STRATA_VK_PA_RF");
     CHECK(ran);
     CHECK_OK(device_synchronize());
     std::vector<float> got(size_t(n_q * nh * sd)), ref(got.size());
@@ -1404,10 +1407,42 @@ void test_prompt_attention(bool i8, bool cm) {
         worst = std::max(worst, std::fabs(double(got[i]) - double(ref[i])));
     }
     ++g_checks;
-    const bool pass = ran && finite && mag > 0.0 && worst <= 1e-4 * mag;
-    std::printf("vk_qsa_test: prompt attention%s (%s pools, %d queries of 1..300 cells): worst %.3g of max |out| %.3g against the decode pair: %s\n",
-                cm ? " (matrix cores where the device has them)" : "", i8 ? "int8" : "fp16", n_q, worst, mag, pass ? "ok" : "*** OUT OF BOUND ***");
+    const bool pass = ran && finite && mag > 0.0 && worst <= (rf ? 4e-3 : 1e-4) * mag;
+    std::printf("vk_qsa_test: prompt attention%s%s (%s pools, %d queries of 1..300 cells): worst %.3g of max |out| %.3g against the decode pair: %s\n",
+                cm ? " (matrix cores where the device has them)" : "", rf ? " (one FLOAT16 image: qsa_prompt_attn_rf, bound 4e-3)" : "", i8 ? "int8" : "fp16", n_q, worst, mag, pass ? "ok" : "*** OUT OF BOUND ***");
     if (!pass) ++g_fail;
+    if (rf) {   // the gated epilogue: the same bits as qsa_prompt_attn_rf's attn followed by the prefill's gate_attn
+        const int64_t ld = int64_t(nh) * sd + 32;
+        std::vector<float> qf = payload(size_t(n_q) * nh * 2 * sd, 83);
+        void* dqf = dev_alloc(qf.size() * 4);
+        void* d16a = dev_alloc(size_t(n_q * ld) * 2);
+        void* d16b = dev_alloc(size_t(n_q * ld) * 2);
+        CHECK(dqf && d16a && d16b);
+        CHECK(upload(dqf, qf.data(), qf.size() * 4));
+        CHECK_OK(memset_device(d16a, 0xAB, size_t(n_q * ld) * 2));
+        CHECK_OK(memset_device(d16b, 0xAB, size_t(n_q * ld) * 2));
+        strata::prefill::gate_attn(static_cast<const float*>(dgot), static_cast<const float*>(dqf), static_cast<uint16_t*>(d16a), n_q,
+                                   nullptr, ld);
+        setenv("STRATA_VK_PA_RF", "1", 1);
+        bool bf = true;
+        const bool gran = qsa_prompt_attn_batch_gated(static_cast<const float*>(dq), pools, static_cast<const int32_t*>(dids),
+                                                      static_cast<const int32_t*>(dsteps), cap, s, static_cast<const float*>(dqf),
+                                                      static_cast<uint16_t*>(d16b), ld, n_q, nullptr, &bf);
+        unsetenv("STRATA_VK_PA_RF");
+        CHECK(gran && !bf);
+        CHECK_OK(device_synchronize());
+        std::vector<uint16_t> a(size_t(n_q * ld)), b(a.size());
+        CHECK(download(a.data(), d16a, a.size() * 2));
+        CHECK(download(b.data(), d16b, b.size() * 2));
+        size_t diff = 0;
+        for (size_t i = 0; i < a.size(); ++i) diff += a[i] != b[i];
+        ++g_checks;
+        std::printf("vk_qsa_test: prompt attention, gate in the epilogue (qsa_prompt_attn_rf): %zu of %zu halves differ from attn + gate_attn: %s\n",
+                    diff, a.size(), gran && diff == 0 ? "ok (bitwise)" : "*** DIFFERS ***");
+        if (!gran || diff != 0) ++g_fail;
+        for (void* p : {dqf, d16a, d16b})
+            if (p) CHECK_OK(free_device(p));
+    }
     for (void* p : {dk, dv, dks, dvs, dtab, dids, dsteps, dq, dscratch, dref, dgot})
         if (p) CHECK_OK(free_device(p));
 }
@@ -1546,6 +1581,7 @@ int main() {
     test_prompt_attention(true, false);
     test_prompt_attention(false, true);
     test_prompt_attention(true, true);
+    if (device_has_coopmat(false, true)) test_prompt_attention(true, true, true);   // qsa_prompt_attn_rf (rounding-level)
     for (const char* f16 : {"0", "1"}) {   // fp16 pools on qsa_prompt_attn.comp (the way back) and on qsa_prompt_attn_f16.comp
         setenv("STRATA_VK_PA_F16", f16, 1);
         std::printf("vk_qsa_test: STRATA_VK_PA_F16=%s\n", f16);

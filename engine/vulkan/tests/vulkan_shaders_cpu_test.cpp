@@ -217,6 +217,8 @@ static const Expected kExpected[] = {
     {"gdn_chunk_prep", "gdn_chunk", false, 32, 128},
     {"qsa_prompt_attn_r", "qsa_prompt_attn_r", false, 32, 128},
     {"qsa_prompt_attn_r16", "qsa_prompt_attn_r", false, 32, 128},
+    {"qsa_prompt_attn_rf", "qsa_prompt_attn_rf", false, 32, 128},
+    {"qsa_prompt_attn_rf16", "qsa_prompt_attn_rf", false, 32, 128},
     {"pf_gemm_cm", "pf_gemm_cm", false, 32, 256},
     {"pf_gemm_cm256", "pf_gemm_cm256", false, 32, 256},
     {"pf_gemm_red", "pf_gemm_red", false, 0, 256},
