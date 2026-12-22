@@ -341,6 +341,13 @@ int cmd_bench_window(Engine& E, const Prompt& pr, int reps) {
         const double ms = 1e3 * (now_s() - t0) / reps;
         std::printf("WINDOW T=%d: %.2f ms a window (%.2f x the plain step), %.2f tokens a window, %.1f tok/s at full acceptance, windows not fully accepted %d/%d\n", T, ms,
                     ms / plain_ms, emitted / static_cast<double>(reps), emitted / (ms * 1e-3 * reps), wrong, reps);
+        if (E.win_stat && E.ws[0] > 0) {
+            const double w = E.ws[0];
+            std::printf("WINDOW T=%d stats (%d windows): routed pairs %.0f, items %.1f (%.2f pairs an item), misses %.1f: step ring %.1f, layer ring %.1f, "
+                        "read from RAM %.1f\n", T, static_cast<int>(w), E.ws[1] / w, E.ws[2] / w, E.ws[1] / std::max(1.0, E.ws[2]), E.ws[3] / w,
+                        (E.ws[3] - E.ws[4] - E.ws[5]) / w, E.ws[4] / w, E.ws[5] / w);
+        }
+        for (double& v : E.ws) v = 0;
         std::fflush(stdout);
     }
     // the rollback copy alone (32 GDP layers, the state after token 0)

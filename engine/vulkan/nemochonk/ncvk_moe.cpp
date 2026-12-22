@@ -91,7 +91,7 @@ void Engine::moe_layer(int lid, int Tn) {
         copy_slabs(q, ring_ents, 10, sb);
         if (promo_pipe && slot + 1 < static_cast<int>(moe_lids.size())) {  // the next MoE layer's admissions (VRAM -> VRAM) beside the PCIe copy
             no_barrier_next(q.s);
-            copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * 10, 10, sb);
+            copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * promo_w, promo_n(), sb);
         }
         no_barrier_next(q.s);
         GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
@@ -313,11 +313,12 @@ void Engine::moe_layer(int lid, int Tn) {
     tick("moe_shared", t0);
 }
 
-// A VERIFY WINDOW's routed experts: the hits-first decode order (moe_layer) for the window's T tokens at once.  nc_moe_vprep.comp makes token
-// t's 10 items as nc_moe_prep.comp makes them in a decode step (items t * 10 + j), so one product launch takes the window's T * 10 experts
-// and every one of them computes the decode step's bits (the same kernels and rows); missed experts take slots of the step's miss ring.
-// The gate / down / up products, the shared expert and the combine are the rows forms of the decode ones (vexact).  An expert routed by
-// several tokens is read once a token (no grouping yet).
+// A VERIFY WINDOW's routed experts: the hits-first decode order (moe_layer) for the window's T tokens at once.  The T * 10 routed pairs
+// are grouped by expert (nc_moe_vdedup.comp): one item a slab and up to 4 of its tokens, so a slab is read (and a miss copied over PCIe)
+// once for the window, and nc_multi2t.comp computes each token's row as the decode step's product does (the same bits).  A missed expert
+// takes a slot of the step's miss ring (the expert cache admits it after the window) or, past it, of the layer ring (the prompt scratch;
+// not admitted); past both its slab is read from pinned RAM.  The gate / down / up products, the shared expert and the combine are the rows
+// forms of the decode ones (vexact).  NCVK_WIN_NODEDUP=1: one item a token and expert (nc_moe_vprep.comp), the first version.
 void Engine::moe_layer_rows(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".";
     int slot = 0;
@@ -334,21 +335,31 @@ void Engine::moe_layer_rows(int lid, int Tn) {
     tick("moe_route", t0);
     t0 = now_s();
     const uint32_t sb = static_cast<uint32_t>(scratch_bytes);
-    moe_vprep(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
-              scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
-              hist_d + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(moe_lids.size() * 10 * 4));
+    static const bool nodedup = std::getenv("NCVK_WIN_NODEDUP") != nullptr;
+    win_dedup = !nodedup && vitems_d && whist_d;
+    if (win_dedup) {
+        moe_vdedup(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, vitems_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
+                   scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
+                   whist_d + static_cast<size_t>(slot) * 160);
+    } else {
+        moe_vprep(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
+                  scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
+                  hist_d + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(moe_lids.size() * 10 * 4));
+    }
+    auto w1 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d, n, ring_cnt + 1, 4096, 768, sel); else gemv_multi(q, items_d, n, 4096, 768, sel); };
+    auto w2 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d + n, n, ring_cnt + 1, 768, 4096, sel); else gemv_multi(q, items_d + n, n, 768, 4096, sel); };
     copy_slabs(q, ring_ents, n, sb);
     if (promo_pipe && slot + 1 < static_cast<int>(moe_lids.size())) {  // the next MoE layer's admissions (VRAM -> VRAM) beside the PCIe copy
         no_barrier_next(q.s);
-        copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * 10, 10, sb);
+        copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * promo_w, promo_n(), sb);
     }
     no_barrier_next(q.s);
     GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
     no_barrier_next(q.s);
-    gemv_multi(q, items_d, n, 4096, 768, 1);
+    w1(1);
     copy_slabs(q, ring_ents + n, n, sb);
     no_barrier_next(q.s);
-    gemv_multi(q, items_d, n, 4096, 768, 2);
+    w1(2);
     no_barrier_next(q.s);
     GEMV_TR2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
     no_barrier_next(q.s);
@@ -357,8 +368,8 @@ void Engine::moe_layer_rows(int lid, int Tn) {
     no_barrier_next(q.s);
     fwht128_flagged_src(q, true, h10, 4096, h10, n, 32, f2_d, 2);  // ... and the missed experts' rows
     no_barrier_next(q.s);
-    gemv_multi(q, items_d + n, n, 768, 4096, 1);
-    gemv_multi(q, items_d + n, n, 768, 4096, 2);
+    w2(1);
+    w2(2);
     if (sub_cb) {
         sub("moe_glog", glog, static_cast<size_t>(Tn) * 512); sub("moe_wts", wts, static_cast<size_t>(Tn) * 10); sub("moe_zin", zin, static_cast<size_t>(Tn) * 768);
         sub("moe_xrot", xin10, static_cast<size_t>(Tn) * 768); sub("moe_h", h10, static_cast<size_t>(n) * 4096); sub("moe_eo", eo, static_cast<size_t>(n) * 768);

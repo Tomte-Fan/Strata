@@ -264,7 +264,10 @@ public:
     bool pipe_wanted = false;           // promo_pipe_wanted() at the ring's setup
     bool promo_pipe = false;
     int ring_half = 0;                  // the half the current (or last) decode step took
-    CopyEnt* promo_h = nullptr;         // [moe layer][10] admission copies of the step (pinned; bytes 0: none)
+    CopyEnt* promo_h = nullptr;         // [moe layer][promo_w] admission copies of the step (pinned; bytes 0: none)
+    int promo_w = 10;                   // admissions a layer and step: 10, or 80 with Opts::spec (a verify window misses up to 80 a layer)
+    int promo_fill = 10;                // with Opts::spec: the entries the fullest row of the step holds (the copy launches take that many)
+    int promo_n() const { return o.spec ? promo_fill : 10; }
     int ring_base() const { return promo_pipe ? ring_half * (nring / 2) : 0; }
     int ring_slots() const { return promo_pipe ? nring / 2 : nring; }
     uint64_t tick_no = 0;
@@ -289,6 +292,19 @@ public:
     bool vexact = false;
     bool record_hist = false;
     bool win_rows_moe = false;                          // the last window's MoE took the rows path (it fills the expert cache's history)
+    // the window's experts grouped by expert (nc_moe_vdedup.comp, nc_multi2t.comp; NCVK_WIN_NODEDUP=1: one item a token and expert)
+    VItem* vitems_d = nullptr;                          // [2][80]
+    int32_t *whist_d = nullptr, *whist_h = nullptr;     // [moe layer][160]: the window's routed ids [80], then their ring slots [80]
+    bool hist_win = false;
+    bool win_dedup = true;                              // the last window's MoE took the grouped path                              // the cache's history to read is the window's (whist_h), not a step's (hist_h)
+    // ring_cnt[8] (Opts::spec): [0] the step's ring slots taken, [1] the layer's item count, [2] layer-ring slots, [3] misses read from pinned
+    // RAM, [4..5] the layer ring's address, [6] layer-ring copies, [7] items (the last three: statistics).  The LAYER RING is the prompt's
+    // expert scratch (y1), free during a window: a miss past the step's ring is copied there and computed, and the next layer reuses it.
+    int n_lring = 0;
+    // window statistics (NCVK_WIN_STATS=1; a read after every window): windows, routed pairs, items, misses, layer-ring copies, RAM reads
+    bool win_stat = false;
+    double ws[6] = {};
+    uint32_t ws_prev[8] = {};
     float* hfin_raw = nullptr;                          // [kHistSlots][D] the window's final hidden rows, before the lm_head's rotation
     std::vector<float*> gdp_S_hist, gdp_prev_hist;      // per GDP layer [kHistSlots][state]
     CopyEnt* rb_ents = nullptr;                         // [slot][n_rb]: the copies that put the state after token `slot` back
