@@ -179,8 +179,14 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     if (const char* why = strata::kernels::rope_scaling_invalid(scaling))
         refuse(what, std::string("invalid rope scaling: ") + why);
     no_table(what, scaling);
+    // STRATA_VK_RMS_ROPE_SG (read at each call; vk_prefill_test runs both): not set or 1 = mode 4, a subgroup a row,
+    // 8 rows a workgroup (the same bits as mode 2, a 256-thread block a row: vk_prefill_test compares them bitwise);
+    // 0 = mode 2.  2026-12-22, Flash-Next IQ3_S, a 16,057-token prompt, the "qsa: norm/rope/kv append/q prep" stage
+    // summed, mode 2 -> 4: RX 7900 XTX 91 -> 34 ms (HIP 0.2.37: 32), RX 9070 XT 135 -> 41 (35), RX 6900 XT 186 -> 64 (61).
+    const char* sg = std::getenv("STRATA_VK_RMS_ROPE_SG");
+    const bool by_sg = !(sg != nullptr && sg[0] == '0');
     PcQsa pc{};
-    pc.mode = 2;
+    pc.mode = by_sg ? 4 : 2;
     pc.width = int32_t(dim);
     pc.n_rot = 64;
     pc.heads = int32_t(heads);
@@ -196,7 +202,7 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
     pc.c = addr(w, what);
     if (const int32_t* mt = strata::kernels::mrope_table(); mt != nullptr) pc.d = addr(mt, what);
     Grid g;
-    g.x = uint32_t(T * heads);
+    g.x = uint32_t(by_sg ? (T * heads + 7) / 8 : T * heads);
     run(pc, g, what, stream);
 }
 

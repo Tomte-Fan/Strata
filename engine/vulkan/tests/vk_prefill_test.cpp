@@ -531,6 +531,22 @@ int main() {
                 std::printf("vk_prefill_test: rms_rope_rows (dim %lld): worst rel %.2e, padding %s\n",
                             (long long) dim, worst, pad ? "untouched" : "*** WRITTEN ***");
                 if (worst > 1e-6 || !pad) ++g_fail;
+                // the other form (STRATA_VK_RMS_ROPE_SG: a subgroup a row, or a block a row): the same bits
+                const char* was = std::getenv("STRATA_VK_RMS_ROPE_SG");
+                const bool sg_now = !(was != nullptr && was[0] == '0');
+                setenv("STRATA_VK_RMS_ROPE_SG", sg_now ? "0" : "1", 1);
+                CHECK_OK(memset_device(dout, 0xCD, want.size() * 4));
+                rms_rope_rows(static_cast<const float*>(din), in_ts, in_hs, static_cast<float*>(dout), out_ts,
+                              static_cast<const float*>(dw), T, heads, dim, eps, 0, sc, stream);
+                CHECK_OK(stream_synchronize(stream));
+                if (was) setenv("STRATA_VK_RMS_ROPE_SG", was, 1); else unsetenv("STRATA_VK_RMS_ROPE_SG");
+                std::vector<float> got2(want.size());
+                CHECK(download(got2.data(), dout, got2.size() * 4));
+                const bool same = std::memcmp(got.data(), got2.data(), got.size() * 4) == 0;
+                ++g_checks;
+                std::printf("vk_prefill_test: rms_rope_rows (dim %lld): a subgroup a row against a block a row: %s\n",
+                            (long long) dim, same ? "bitwise" : "*** DIFFERENT ***");
+                if (!same) ++g_fail;
             }
             for (void* p : {din, dout, dw}) if (p) CHECK_OK(free_device(p));
         }
