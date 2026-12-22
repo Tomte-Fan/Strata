@@ -156,6 +156,7 @@ static const Expected kExpected[] = {
     {"pf_qsa", "pf_qsa", false, 32, 256},
     {"pf_iq_dequant", "pf_iq_dequant", false, 0, 32},
     {"qsa_block", "qsa_block", false, 32, 256},
+    {"qsa_score_t", "qsa_score_t", false, 32, 256},
     {"fused_gr_read", "fused_gr_read", false, 32, 256},
     {"vw_small", "vw_small", false, 0, 256},
     {"mtp_small", "mtp_small", false, 0, 256},

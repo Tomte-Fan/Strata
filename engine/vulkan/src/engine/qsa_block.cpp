@@ -9,6 +9,7 @@
 // here is the CUDA's base path bit for bit.
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/core/geometry.hpp"
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
 
 namespace strata::kernels {
 namespace {
@@ -27,6 +29,21 @@ using strata::gpu::Stream;
 using namespace strata::gpu::vulkan;
 
 constexpr int IDX_DIM = 128, IDX_HEADS = 4, RB = 4, SCORE_WARPS = 8, TOPK_T = 256;
+
+Pipeline find_pipe(const char* name) {
+    for (int i = 0; i < shader_count(); ++i) {
+        if (std::strcmp(shader_info(i).name, name) != 0) continue;
+        std::string err;
+        Pipeline p = pipeline_module(i, err);
+        if (!p) {
+            std::fprintf(stderr, "vulkan qsa block: %s\n", err.c_str());
+            std::exit(1);
+        }
+        return p;
+    }
+    std::fprintf(stderr, "vulkan qsa block: shader '%s' is not in the embedded set\n", name);
+    std::exit(1);
+}
 
 Pipeline module_pipe() {
     static Pipeline p = nullptr;
@@ -104,12 +121,55 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     if (e != kSuccess) refuse(what, "dispatch failed (" + std::to_string(int(e)) + ")");
 }
 
-// qsa_select.cu:2206, the tensor-core scorer: not this backend's kernel, and false is its answer where it does not
-// apply (the caller then runs qsa_block_scores, bit for bit the CUDA's own fallback)
-bool qsa_block_scores_tc(const float*, const float*, const float*, const int32_t*, int64_t nq, int64_t, const QsaShapes&,
-                         float*, void*, int64_t) {
-    return nq <= 0;   // "nothing to score" counts as handled; anything else declines
+// qsa_select.cu's qsa_block_scores_tc: the prompt's other scorer, where the warp kernel's bits are not kept.  HIP runs its
+// gfx12 WMMA scorer there (STRATA_SELECT_WMMA, on in its gfx12 table) or the FP32 tiled one (STRATA_SELECT_SIMT=2); this is
+// the FP32 tiled one (qsa_score_t.comp: 32 queries x 128 blocks a workgroup, so each pooled key is read once per 32 queries
+// instead of once per query) and the tail block in the warp kernel's arithmetic.  FP32 in another summation order than the
+// warp kernel: a score at the cut-off may land on the other side (vk-qblock bounds the scores and counts the ids that move).
+// vk-qblock, 4,096 queries from cell 12,001, ms a call warp -> tiled: RX 7900 XTX 3.52 -> 0.70, RX 9070 XT 7.20 -> 1.71,
+// RX 6900 XT 4.22 -> 1.12 (2 of 8.4 M selected cells differ from the warp kernel's).  Qwen4-35B-A3B compact pack, 16,057-token
+// prompt (the second run), "qsa select", 2026-12-22: XTX 84 -> 39 ms, 9070 XT 111 -> 47, 6900 XT 130 -> 82 (HIP 0.1.89: 73
+// on the XTX, 63 on the 9070 XT).  STRATA_VK_SEL_TILE: 0 = never (the caller runs the warp kernel), 1 = always; not set =
+// sel_tile_default(): Qwen4 (q4_lite) on every card; Flash-Next is not measured and keeps the warp kernel.  Read at each call
+// (vk-qblock runs both).
+bool sel_tile_default();
+bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                         int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
+    if (nq <= 0) return true;   // "nothing to score" counts as handled
+    const char* e = std::getenv("STRATA_VK_SEL_TILE");
+    const bool on = e != nullptr && e[0] != '\0' ? e[0] != '0' : sel_tile_default();
+    if (!on) return false;
+    const char* what = "qsa_block_scores_tc";
+    geometry(what, s);
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    if ((nq + 31) / 32 > 65535 || reach > 0x7FFFFFFF) return false;
+    static const Pipeline p = find_pipe("qsa_score_t");
+    PcBlock pc{};
+    pc.mode = 0;
+    pc.pad0 = int32_t(reach);
+    pc.max_blocks = max_blocks;
+    pc.cap = nq;
+    pc.pooled = addr(pooled, what);
+    pc.dead = addr(dead, what);
+    pc.q_idx = addr(q_idx, what);
+    pc.steps = addr(steps, what);
+    pc.dst = addr(scores, what);
+    if ((pc.pooled % 16) != 0 || (pc.q_idx % 16) != 0) return false;   // float4 loads
+    Grid g;
+    g.x = static_cast<uint32_t>((reach + 127) / 128);
+    g.y = static_cast<uint32_t>((nq + 31) / 32);
+    Error r = g.x > 0 ? dispatch((Stream) stream, p, &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1}) : kSuccess;
+    if (r == kSuccess) {
+        PcBlock pt = pc;
+        pt.mode = 1;
+        Grid gt;
+        gt.x = static_cast<uint32_t>((nq + 7) / 8);
+        r = dispatch((Stream) stream, p, &pt, sizeof pt, nullptr, 0, gt, Grid{256, 1, 1});
+    }
+    if (r != kSuccess) refuse(what, "dispatch failed (" + std::to_string(int(r)) + ")");
+    return true;
 }
+bool sel_tile_default() { return std::string_view(strata::core::kGeometryName) == "q4_lite"; }
 
 // qsa_select.cu:2913, the one-CTA weighted radix select: one workgroup a query
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
