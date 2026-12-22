@@ -28,9 +28,17 @@ bool vk_hcdown_default();
 
 // moe_combine on 16-byte rows (prefill_moe.cpp, pf_comb4.comp; the bits of pf_moe's combine).  False, nothing
 // launched, where a buffer is not aligned or pf_comb4 is off on this card (STRATA_VK_COMB4; any_card: run it wherever
-// it applies, for the tests): the caller then runs pf_moe.
+// it applies, for the tests): the caller then runs pf_moe.  h16: Dm's rows are FP16 (moe_combine16; pf_moe's mode 5 bits).
 bool vk_combine4(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, bool any_card = false);
+                 int64_t T, void* stream, bool any_card = false, bool h16 = false);
+
+// prefill.cpp's pf_dm16() where STRATA_PF_DM16 is not set: whether the fused prompt experts write their down rows as
+// FP16 for moe_combine16 (prefill_moe.cpp: RX 7000 and 9000, the cards whose fused experts are the FLOAT16 kernels).
+bool vk_dm16_default();
+
+// moe_combine16 in its first form (pf_moe.comp mode 5, a thread an element; prefill_moe.cpp)
+void moe_combine16_first_form(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                              const float* sg, float* bo, int64_t T, void* stream);
 
 // moe_combine in its first form (pf_moe.comp mode 4, a thread an element), as moe_combine runs it where pf_comb4 does
 // not apply (prefill_moe.cpp)

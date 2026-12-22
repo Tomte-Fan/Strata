@@ -169,7 +169,7 @@ void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void*
 // ---- pf_comb4: moe_combine a workgroup a token on 16-byte rows (pf_comb4.comp; the bits of pf_moe's combine) ----------
 namespace {
 struct PcComb4 {
-    int32_t T, t0, pad0, pad1;
+    int32_t T, t0, h16, pad1;
     uint64_t Dm, slot, w, shared_, sg, bo;
 };
 static_assert(sizeof(PcComb4) == 64, "pf_comb4.comp's push block");
@@ -192,12 +192,27 @@ bool comb4_default() {
 }
 }  // namespace
 
+// STRATA_PF_DM16's default on this backend: on for the Flash-Next build where the fused prompt experts run on the
+// FLOAT16 kernels (gfx11, gfx12: the model and cards it was measured on; other shapes keep FP32 rows).  Flash-Next IQ3_S, 16K prompt, untimed one-shot, with the FP16 rows' combine on pf_comb4
+// (below): see the commit for the RX 9070 XT and RX 7900 XTX numbers.
+// The first-window logits move by at most 0.68 (KL <= 0.004, top-1 the same on 2K, 8K, 16K prompts), less than
+// they already differ from HIP's (up to 1.56), which writes FP16 rows on gfx11 too.
+bool vk_dm16_default() {
+    static const bool on = [] {
+        if (std::string_view(strata::core::kGeometryName) != "flash_next") return false;
+        const std::string_view gfx = strata::gpu::device_gfx(0);
+        return gfx.substr(0, 5) == "gfx11" || gfx.substr(0, 5) == "gfx12";
+    }();
+    return on;
+}
+
 bool vk_combine4(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, bool any_card) {
+                 int64_t T, void* stream, bool any_card, bool h16) {
     if (!(any_card || comb4_default()) || T <= 0 || T * int64_t(N) >= (int64_t(1) << 32) || N % 4 != 0) return false;
     PcComb4 pc{};
     pc.T = int32_t(T);
-    if (!aligned_addr(Dm, &pc.Dm, 16) || !aligned_addr(shared, &pc.shared_, 16) || !aligned_addr(bo, &pc.bo, 16) ||
+    pc.h16 = h16 ? 1 : 0;
+    if (!aligned_addr(Dm, &pc.Dm, h16 ? 8 : 16) || !aligned_addr(shared, &pc.shared_, 16) || !aligned_addr(bo, &pc.bo, 16) ||
         !aligned_addr(slot, &pc.slot, 4) || !aligned_addr(w, &pc.w, 4) || !aligned_addr(sg, &pc.sg, 4))
         return false;
     for (int64_t t0 = 0; t0 < T; t0 += 65535) {   // one workgroup a token, at most 65535 a launch
@@ -241,6 +256,16 @@ void moe_combine_first_form(const float* Dm, const int32_t* slot, const float* w
 
 void moe_combine16(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared, const float* sg,
                    float* bo, int64_t T, void* stream) {
+    if (T <= 0) return;
+    // pf_comb4's FP16 form (the same bits as pf_moe's mode 5) unless STRATA_VK_COMB4=0: RX 9070 XT, Flash-Next 16K
+    // untimed one-shot with FP16 rows, 4,800 / 4,801 ms on mode 5 -> 4,679 / 4,675 on pf_comb4
+    static const bool c16 = [] { const char* e = std::getenv("STRATA_VK_COMB4"); return !(e != nullptr && e[0] == '0'); }();
+    if (vk_combine4(reinterpret_cast<const float*>(Dm16), slot, w, shared, sg, bo, T, stream, c16, true)) return;
+    moe_combine16_first_form(Dm16, slot, w, shared, sg, bo, T, stream);
+}
+
+void moe_combine16_first_form(const uint16_t* Dm16, const int32_t* slot, const float* w, const float* shared,
+                              const float* sg, float* bo, int64_t T, void* stream) {
     if (T <= 0) return;
     const char* what = "prefill/moe_combine16";
     PcMoe pc{};

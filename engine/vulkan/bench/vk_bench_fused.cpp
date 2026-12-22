@@ -105,6 +105,7 @@ int main(int argc, char** argv) {
             fused::experts_native(b, g, NE, n, scratch, xa, (const int32_t*) src, ha, (float*) dm, s);
         }
     };
+    fused::want_dm_f16(std::getenv("BENCH_DM16") != nullptr);   // BENCH_DM16: Dm's rows as FP16 (STRATA_PF_DM16's form)
     call();   // warm (pipelines)
     stream_synchronize(s);
     Event a = nullptr, z = nullptr;

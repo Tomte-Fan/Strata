@@ -61,6 +61,7 @@ layout(std430, binding = 3) readonly buffer EMAP { int emap[]; };
 layout(std430, binding = 4) readonly buffer GNG { int gng[]; };
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer UOUT { uint u[]; };
 
 #include "iq_dots_impl.glsl"
 #include "q8_1_quant.glsl"
@@ -601,6 +602,31 @@ void main() {
         barrier();
     }
 
+    if (down && (pc.mode & 4) != 0) {   // mode 7 (STRATA_PF_DM16): the rows as FP16, clamped to +-65504, a half pair a lane
+        UOUT o = UOUT(pc.o1_addr);   // (its words: two halves each; n_embd and every row offset are even)
+        [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
+            [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) {
+                const int el = int(ESG * wn + 16u * nt);
+                if (el >= ne) continue;
+                const uint rl = n0 + 32u * wm + 16u * mt;
+                coopMatStore(acc[mt][nt], pool, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);   // [entry][row]
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+                for (uint i = gl_SubgroupInvocationID; i < 128u; i += 32u) {
+                    const uint ec = i >> 3u, rr = (i & 7u) * 2u, j = ec * 16u + rr;
+                    if (el + int(ec) < ne) {
+                        const float sc = esc[uint(el) + ec];
+                        const float v0 = clamp(uintBitsToFloat(pool[sg * 64u + (j >> 2u)][j & 3u]) * sc, -65504.0, 65504.0);
+                        const float v1 = clamp(uintBitsToFloat(pool[sg * 64u + ((j + 1u) >> 2u)][(j + 1u) & 3u]) * sc, -65504.0, 65504.0);
+                        const uint row = uint(tiled ? e0 + el + int(ec) : emap[e0 + el + int(ec)]);
+                        o.u[(row * uint(pc.n_embd) + rl + rr) >> 1u] = packHalf2x16(vec2(v0, v1));
+                    }
+                }
+                subgroupMemoryBarrierShared();
+                subgroupBarrier();
+            }
+        return;
+    }
     if (down) {   // each entry's row block to out[ent_dst[e]], times the entry's scale: through the subgroup's 1 KB of the pool
         FOUT o = FOUT(pc.o1_addr);
         [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)

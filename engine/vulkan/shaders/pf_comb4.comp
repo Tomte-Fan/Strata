@@ -27,13 +27,14 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #define NV ((N4 + 255) / 256)   // vec4s a thread
 
 layout(push_constant) uniform Pc {   // prefill_moe.cpp PcComb4, 64 bytes
-    int T, t0, pad0, pad1;
+    int T, t0, h16, pad1;   // h16: Dm's rows are FP16 (moe_combine16: pf_moe's mode 5, widened, the same fma order)
     uint64_t Dm, slot, w, shared_, sg, bo;
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer H16x4 { uvec2 v[]; };
 
 float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }   // __expf, as pf_moe.comp writes it
 float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
@@ -55,7 +56,13 @@ void main() {
         if (d4 < uint(N4)) {
             vec4 s = vec4(0.0f);
             [[unroll]] for (uint k = 0u; k < uint(KU); ++k) {
-                const vec4 v = Dm4.v[r[k] * uint(N4) + d4];
+                vec4 v;
+                if (pc.h16 != 0) {
+                    const uvec2 h = H16x4(pc.Dm).v[r[k] * uint(N4) + d4];
+                    v = vec4(unpackHalf2x16(h.x), unpackHalf2x16(h.y));
+                } else {
+                    v = Dm4.v[r[k] * uint(N4) + d4];
+                }
                 s = vec4(fma(wk[k], v.x, s.x), fma(wk[k], v.y, s.y), fma(wk[k], v.z, s.z), fma(wk[k], v.w, s.w));
             }
             const vec4 sv = Sh4.v[t * uint(N4) + d4];

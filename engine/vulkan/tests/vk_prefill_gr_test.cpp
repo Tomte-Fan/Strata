@@ -49,6 +49,27 @@ using namespace strata::kernels;
 using namespace strata::prefill;
 
 static int g_fail = 0;
+// float -> IEEE half bits, round to nearest even (finite inputs in half range; the combine16 check's Dm values)
+static uint16_t f32_to_f16_bits(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t e = int32_t((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (e <= 0) {   // subnormal or zero
+        if (e < -10) return uint16_t(sign);
+        m |= 0x800000u;
+        const uint32_t sh = uint32_t(14 - e);
+        uint32_t h = m >> sh;
+        const uint32_t rem = m & ((1u << sh) - 1u), half = 1u << (sh - 1u);
+        if (rem > half || (rem == half && (h & 1u))) ++h;
+        return uint16_t(sign | h);
+    }
+    uint32_t h = (uint32_t(e) << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+    return uint16_t(sign | h);
+}
 static int g_checks = 0;
 #define CHECK(cond)                                                                             \
     do {                                                                                        \
@@ -890,6 +911,30 @@ int main() {
                                           static_cast<const float*>(dsh), static_cast<const float*>(dsg), static_cast<float*>(bo), Tc, stream,
                                           /*any_card=*/true));
                 };
+                {   // the FP16 rows (moe_combine16): pf_comb4's h16 form against pf_moe's mode 5, bit for bit
+                    std::vector<uint16_t> d16(Dm.size());
+                    for (size_t i = 0; i < Dm.size(); ++i) d16[i] = f32_to_f16_bits(Dm[i]);
+                    void* dD16 = dev_alloc(d16.size() * 2);
+                    CHECK(dD16 != nullptr);
+                    if (dD16) {
+                        CHECK(upload(dD16, d16.data(), d16.size() * 2));
+                        moe_combine16_first_form(static_cast<const uint16_t*>(dD16), static_cast<const int32_t*>(dslot),
+                                                 static_cast<const float*>(dw), static_cast<const float*>(dsh),
+                                                 static_cast<const float*>(dsg), static_cast<float*>(dbo0), Tc, stream);
+                        CHECK(vk_combine4(static_cast<const float*>(dD16), static_cast<const int32_t*>(dslot), static_cast<const float*>(dw),
+                                          static_cast<const float*>(dsh), static_cast<const float*>(dsg), static_cast<float*>(dbo1), Tc, stream,
+                                          /*any_card=*/true, /*h16=*/true));
+                        CHECK_OK(stream_synchronize(stream));
+                        std::vector<float> c0(size_t(Tc) * N), c1(size_t(Tc) * N);
+                        CHECK(download(c0.data(), dbo0, c0.size() * 4));
+                        CHECK(download(c1.data(), dbo1, c1.size() * 4));
+                        const bool same16 = std::memcmp(c0.data(), c1.data(), c0.size() * 4) == 0;
+                        std::printf("vk_prefill_gr_test: combine16 T %lld: pf_comb4 h16 %s pf_moe mode 5\n", (long long) Tc,
+                                    same16 ? "==" : "!=");
+                        CHECK(same16);
+                        free_device(dD16);
+                    }
+                }
                 comb(0, dbo0);
                 comb(1, dbo1);
                 CHECK_OK(stream_synchronize(stream));
