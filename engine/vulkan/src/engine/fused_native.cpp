@@ -159,6 +159,13 @@ uint64_t* blob_table(int i) {
 
 }  // namespace
 
+// STRATA_PF_DM16 (prefill.cpp asks per call): the down rows as FP16, clamped to +-65504 and rounded to nearest, for
+// moe_combine16 (half the bytes written and read; HIP's gfx11 default).  dm_f16_used(): the form the last call wrote.
+// Per host thread, as HIP's.
+static thread_local bool g_dm16_want = false, g_dm16_used = false;
+void want_dm_f16(bool on) { g_dm16_want = g_dm16_used = on; }
+bool dm_f16_used() { return g_dm16_used; }
+
 size_t act_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 32) * 36u; }
 
 size_t group_bytes(int64_t n, int n_expert) {
@@ -215,6 +222,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         (n_ff / 32) % 2 != 0 || (int64_t) g.up_off != n_ff * (int64_t) g.gu_row)
         fail("experts_native", "the layer's geometry is not one the FLOAT16 kernel takes");
 
+    g_dm16_used = g_dm16_want;
     uint64_t tab[kMaxBatch] = {};
     for (int i = 0; i < nb; ++i)
         if (b.blob[i] != nullptr) tab[i] = addr_of(b.blob[i], "experts_native: an expert blob");
@@ -236,7 +244,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
     {   // down: H's rows in, Dm's rows out
         const PcMmq pc{g.d_type, int32_t(n_ff / 32), int32_t(n_embd), int32_t(n_ff), uint32_t(g.d_row),
-                       uint32_t(g.down_off), 3, int32_t(n_ff / 32 * 36), int32_t(n_embd), n_expert,
+                       uint32_t(g.down_off), g_dm16_want ? 7 : 3, int32_t(n_ff / 32 * 36), int32_t(n_embd), n_expert,
                        addr_of(ha, "experts_native: ha"), addr_of(dm, "experts_native: dm"), range};
         grid.x = uint32_t(n_embd / 128);
         launched("experts_native/down", dispatch((Stream) stream, h11_fmt_pipe(g.d_type), &pc, sizeof pc, binds, 4, grid, Grid{256, 1, 1}));

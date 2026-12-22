@@ -285,10 +285,12 @@ void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, 
                     float*, void*) {}
 #endif
 bool native_wide() { return false; }
-#if !defined(STRATA_GPU_METAL)   // (the Metal engine has its own want_dm_f16: metal/src/engine/stubs_prompt_f16.cpp)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)   // (the Metal engine has its own want_dm_f16: metal/src/engine/stubs_prompt_f16.cpp; the Vulkan build's are fused_native.cpp's)
 void want_dm_f16(bool) {}   // STRATA_PF_DM16: prefill.cpp calls these; moe_fused_iq.cu is not built here
 #endif
+#if !defined(STRATA_GPU_VULKAN)
 bool dm_f16_used() { return false; }
+#endif
 void experts_native(const WideBatch&, const NativeGeom&, int, int64_t, const void*, const void*, const int32_t*, void*,
                     float*, void*) {}
 void set_down_rotation(bool, const float*) {}
@@ -1276,7 +1278,11 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
 inline bool pf_dm16() {
     static const int env = [] { const char* e = std::getenv("STRATA_PF_DM16"); return e == nullptr || e[0] == '\0' ? -1 : (e[0] == '1' ? 1 : 0); }();
     if (env >= 0) return env == 1;
+#if defined(STRATA_GPU_VULKAN)
+    return strata::prefill::vk_dm16_default();   // the Vulkan engine's per-card answer (prefill_moe.cpp)
+#else
     return strata::core::r9700_pf_fast() && strata::core::r9700_pf_sub("STRATA_R9700_Q4_PF_DM16", true);
+#endif
 }
 // STRATA_PF_R16 (CUDA opt-in =1, default 0): keep the 4-stream hyper-connection residual R in scaled FP16 (R * 0.25f)
 // across layers 1..L-1, halving all 78 HC read+write DRAM hops (clean-room MIT).
