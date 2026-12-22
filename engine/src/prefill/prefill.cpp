@@ -1397,7 +1397,12 @@ inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
 // inject projections as one WMMA GEMM over xn16 (strata_pf_hcdown_bf16), xn16 written with token stride
 // 10240 + 64.  Rounding-level (another k order than hipBLASLt): quality-gated.
 inline bool pf_hcdown() {
+#if defined(STRATA_GPU_VULKAN)
+    // the Vulkan engine's per-card answer where STRATA_PF_HCDOWN is not set (STRATA_VK_HCDOWN=0: the two products)
+    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] ? e[0] == '1' : strata::prefill::vk_hcdown_default(); }();
+#else
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] == '1'; }();
+#endif
     return v;
 }
 constexpr int64_t XN_PAD = 64;

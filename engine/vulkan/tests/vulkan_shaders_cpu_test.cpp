@@ -223,6 +223,8 @@ static const Expected kExpected[] = {
     {"pf_gemm_cm256", "pf_gemm_cm256", false, 32, 256},
     {"pf_upmix_cm", "pf_upmix_cm", false, 32, 256},
     {"pf_upmix_d2", "pf_upmix_d2", false, 32, 256},
+    {"pf_hcd_cm", "pf_gemm_cm", false, 32, 256},
+    {"pf_gemm_red_hcd", "pf_gemm_red", false, 0, 256},
     {"pf_gemm_red", "pf_gemm_red", false, 0, 256},
 };
 
