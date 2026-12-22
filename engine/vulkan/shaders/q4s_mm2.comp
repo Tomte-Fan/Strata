@@ -7,8 +7,9 @@
 // The weights are staged as exact small integers in FP16: 2 q for the signed codecs (S1.5, E8P, S8), 2 u - (2^bits - 1) for the
 // unsigned ones (u - half the range, doubled), so no weight is rounded.  Each 64-value K step is one scale group of the superblock:
 // its product sums into a zeroed FP32 tile, which is added to the output tile times the row's D * u / 255 / 2 (u / 255 correctly
-// rounded, as q4s_gemv.comp's div255).  The activations are FP32 rounded to FP16 as they are staged, as q4s_mm.comp's.  So the only
-// rounding against the decode kernels' FP32 sums is the activations' (q4s_mm.comp also rounded each weight D * u / 255 * q to FP16).
+// rounded, as q4s_gemv.comp's div255).  The activations are FP32 rounded to the nearest FP16 as they are staged (f16vec2, not
+// packHalf2x16: RADV packs that toward zero, which made every output 3.5e-4 too small).  So the only rounding against the decode
+// kernels' FP32 sums is the activations' (q4s_mm.comp also rounded each weight D * u / 255 * q to FP16).
 // Which row of the tile an accumulator element is belongs to the implementation: coopmat_layout()'s measured map (push block `cmap`).
 //
 // The decode is integer bit work: a codec's 8 codes become two words of 4 bytes (weights 0, 2, 4, 6 and 1, 3, 5, 7), each byte
@@ -334,8 +335,8 @@ void main() {
         /* 8 activations as (x0 x4) (x2 x6) (x1 x5) (x3 x7) */                                                                \
         uvec4 xh[XV / 2u];                                                                                                    \
         [[unroll]] for (uint q = 0u; q < XV / 2u; ++q)                                                                        \
-            xh[q] = uvec4(packHalf2x16(vec2(R.x[2u * q].x, R.x[2u * q + 1u].x)), packHalf2x16(vec2(R.x[2u * q].z, R.x[2u * q + 1u].z)), \
-                          packHalf2x16(vec2(R.x[2u * q].y, R.x[2u * q + 1u].y)), packHalf2x16(vec2(R.x[2u * q].w, R.x[2u * q + 1u].w))); \
+            xh[q] = uvec4(packFloat2x16(f16vec2(R.x[2u * q].x, R.x[2u * q + 1u].x)), packFloat2x16(f16vec2(R.x[2u * q].z, R.x[2u * q + 1u].z)), \
+                          packFloat2x16(f16vec2(R.x[2u * q].y, R.x[2u * q + 1u].y)), packFloat2x16(f16vec2(R.x[2u * q].w, R.x[2u * q + 1u].w))); \
         barrier(); /* the previous step's products have read the stage */                                                     \
         const uint o = WT0 + wr * LD + 4u * wj;                                                                               \
         pool[o] = h[0];                                                                                                       \
