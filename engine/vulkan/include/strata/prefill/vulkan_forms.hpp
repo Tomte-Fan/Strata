@@ -12,6 +12,12 @@ void gr_mix_r_first_form(const float* R, const float* rs, const float* w_norm, c
                          uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h = nullptr,
                          uint16_t* mixed16_lo = nullptr);
 
+// gr_write_norm_rs in its first form (pf_gr.comp mode 7, the scalar loop).  gr_write_norm_rs runs pf_gr_w4 where
+// the rows are 16-byte aligned.
+void gr_write_norm_rs_first_form(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                 float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo,
+                                 int64_t ldx);
+
 // prefill.cpp's hc_upmix() where STRATA_HC_UPMIX is not set: whether gr_upmix (prefill_gr.cpp) has a form on this
 // card, unless STRATA_VK_UPMIX=0 (=1 asks for it on any card that has one).
 bool vk_upmix_default();

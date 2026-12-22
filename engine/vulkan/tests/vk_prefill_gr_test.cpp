@@ -775,6 +775,55 @@ int main() {
             std::printf("vk_prefill_gr_test: gr_write_norm_rs rs worst rel %.2e, image %s\n", worst_rs,
                         img ? "exact" : "*** NO ***");
             if (worst_rs > 1e-6 || !img) ++g_fail;
+            // the 16-byte form (pf_gr_w4) against mode 7's scalar loop, bit for bit: R, rs and both images, with the
+            // padded image stride the prompt uses (D + 64) and the plain one
+            for (const int64_t ldw : {int64_t(D), int64_t(D + 64)}) {
+                void* p[2][4] = {};
+                bool okp = true;
+                for (int k = 0; k < 2; ++k) {
+                    p[k][0] = dev_alloc(R.size() * 4);
+                    p[k][1] = dev_alloc(size_t(T * HC) * 4);
+                    p[k][2] = dev_alloc(size_t(T) * size_t(ldw) * 2);
+                    p[k][3] = dev_alloc(size_t(T) * size_t(ldw) * 2);
+                    for (void* q : p[k]) okp = okp && q != nullptr;
+                }
+                CHECK(okp);
+                if (okp) {
+                    for (int k = 0; k < 2; ++k) {
+                        CHECK(upload(p[k][0], R.data(), R.size() * 4));
+                        auto f = k == 0 ? gr_write_norm_rs_first_form
+                                        : [](float* a, const float* b, const float* c, int64_t cl, const float* w, float e,
+                                             float* r, uint16_t* x, int64_t tt, void* st, uint16_t* xl, int64_t l) {
+                                              gr_write_norm_rs(a, b, c, cl, w, e, r, x, tt, st, xl, l);
+                                          };
+                        f(static_cast<float*>(p[k][0]), static_cast<const float*>(dbo), static_cast<const float*>(dinj), HC,
+                          static_cast<const float*>(dw), eps, static_cast<float*>(p[k][1]), static_cast<uint16_t*>(p[k][2]), T,
+                          stream, static_cast<uint16_t*>(p[k][3]), ldw);
+                    }
+                    CHECK_OK(stream_synchronize(stream));
+                    bool same = true;
+                    const size_t bytes[4] = {R.size() * 4, size_t(T * HC) * 4, size_t(T) * size_t(ldw) * 2,
+                                             size_t(T) * size_t(ldw) * 2};
+                    for (int j = 0; j < 4; ++j) {
+                        std::vector<uint8_t> a(bytes[j]), b(bytes[j]);
+                        CHECK(download(a.data(), p[0][j], bytes[j]));
+                        CHECK(download(b.data(), p[1][j], bytes[j]));
+                        if (j >= 2)   // the pad columns are not written by either form
+                            for (int64_t t = 0; t < T; ++t)
+                                for (int64_t d = D; d < ldw; ++d) {
+                                    a[size_t((t * ldw + d) * 2)] = b[size_t((t * ldw + d) * 2)] = 0;
+                                    a[size_t((t * ldw + d) * 2 + 1)] = b[size_t((t * ldw + d) * 2 + 1)] = 0;
+                                }
+                        same = same && std::memcmp(a.data(), b.data(), bytes[j]) == 0;
+                    }
+                    ++g_checks;
+                    std::printf("vk_prefill_gr_test: gr_write_norm_rs ldx %lld: the 16-byte form %s mode 7\n", (long long) ldw,
+                                same ? "bitwise" : "*** DIFFERS FROM ***");
+                    if (!same) ++g_fail;
+                }
+                for (auto& k : p)
+                    for (void* q : k) if (q) CHECK_OK(free_device(q));
+            }
         }
         for (void* p : {dR, dbo, dinj, dw, drs, dx16, dlo}) if (p) CHECK_OK(free_device(p));
     }
