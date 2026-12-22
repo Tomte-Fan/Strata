@@ -515,6 +515,8 @@ void Engine::alloc_spec() {
     rb_ents = dalloc<CopyEnt>(ents.size());
     q.memcpy(rb_ents, ents.data(), ents.size() * sizeof(CopyEnt));
     hfin_raw = dalloc<float>(static_cast<size_t>(kHistSlots) * D);
+    dsc_r = dalloc<float>(static_cast<size_t>(kHistSlots) * 16 * 2048);
+    dpart_r = dalloc<float>(static_cast<size_t>(kHistSlots) * 32 * 16 * 256);
     vones = dalloc<uint8_t>(128);
     q.memset(vones, 1, 128);
     am_h = halloc<int32_t>(16);
@@ -651,8 +653,11 @@ void Engine::dsa_layer(int lid, int Tn) {
     static const int abl2 = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;
     if (Tn == 1 && (abl2 & 64)) {} else if (Tn == 1) dsa_attn_decode2(q, qd, kc[di], vc[di], sel, 2048, ato, past, dsc, dpart);
     else if (vexact && Tn <= kHistSlots) {
-        // a verify window: row t is the decode step at past + t (its own causal length and, past 2048 keys, its own top-2048 row)
-        for (int t = 0; t < Tn; ++t)
+        // a verify window: row t is the decode step at past + t (its own causal length and, past 2048 keys, its own top-2048 row); the
+        // rows in one launch a mode (NCVK_WIN_DSA_ROWS=0: a launch a row and mode, as before)
+        static const bool dsa_rows = !std::getenv("NCVK_WIN_DSA_ROWS") || std::atoi(std::getenv("NCVK_WIN_DSA_ROWS")) != 0;
+        if (dsa_rows && dsc_r && dpart_r) dsa_attn_decode2_rows(q, qd, kc[di], vc[di], sel, 2048, ato, past, Tn, dsc_r, dpart_r);
+        else for (int t = 0; t < Tn; ++t)
             dsa_attn_decode2(q, qd + static_cast<size_t>(t) * 4096, kc[di], vc[di], sel ? sel + static_cast<size_t>(t) * 2048 : nullptr, 2048,
                              ato + static_cast<size_t>(t) * 4096, past + t, dsc, dpart);
     }

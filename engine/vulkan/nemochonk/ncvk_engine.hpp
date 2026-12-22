@@ -400,6 +400,7 @@ public:
     // activation buffers
     int CH = 1024;
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
+    float *dpart_r = nullptr, *dsc_r = nullptr;  // (Opts::spec) a verify window's attention scratch, kHistSlots rows
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 

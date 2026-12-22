@@ -129,6 +129,9 @@ void gdp_scan_hist(Stream q, float* S, float* S_hist, const float* qn, const flo
 void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, const float* onorm, float* u, int T);
 void dsa_attn(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int T, int past);
 void dsa_attn_decode2(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part);
+// a verify window's T rows at once (nc_dsa_dec_r): row t is dsa_attn_decode2 at past + t (q / out / sel rows t; sc and part: T rows of
+// 16 * 2048 and 32 * 16 * 256 floats), the same bits
+void dsa_attn_decode2_rows(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, int T, float* sc, float* part);
 void dsa_scores(Stream q, const float* qi, const float* wi, const float* IK, float* scores, size_t stride, int T, int past);
 void dsa_topk(Stream q, const float* scores, size_t stride, int32_t* sel, int T, int past, int k);
 void moe_route(Stream q, const float* logits, const float* bias, int32_t* idx, float* w, int T, float scale);

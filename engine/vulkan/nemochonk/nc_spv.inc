@@ -75,6 +75,7 @@
 #include "nc_moe_vprep_spv.h"
 #include "nc_gdp_h_spv.h"
 #include "nc_norm_r_spv.h"
+#include "nc_dsa_dec_r_spv.h"
 #include "nc_g1m_16_m2_spv.h"
 #include "nc_g1m_16_m3_spv.h"
 #include "nc_g1m_16_m4_spv.h"
