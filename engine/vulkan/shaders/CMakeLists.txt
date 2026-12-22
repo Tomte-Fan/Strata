@@ -188,7 +188,7 @@ set(STRATA_SHADER_SOURCES
 )
 # the Qwen4 .strata (Q4S) experts' kernels (src/engine/q4s.cpp): a q4_lite build with STRATA_HAVE_Q4S only
 if(STRATA_HAVE_Q4S_BUILD)
-  list(APPEND STRATA_SHADER_SOURCES q4s_gemv.comp q4s_act.comp q4s_mm.comp q4s_mm_d2.comp)
+  list(APPEND STRATA_SHADER_SOURCES q4s_gemv.comp q4s_act.comp q4s_mm.comp q4s_mm_d2.comp q4s_mm2.comp)
   set(q4s_mm_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q4s_mm_fetch.glsl")
   set(q4s_mm_d2_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q4s_mm_fetch.glsl")
 endif()
@@ -281,7 +281,8 @@ set(STRATA_DEFINE_VARIANTS "mmvq_lds\;mmvq\;-DMMVQ_LDS=1" "mmvq_multi\;mmvq\;-DM
     "gr_q8_down_p1\;gr_q8\;-DGRQ8_CFG=1" "gr_q8_down_p2\;gr_q8\;-DGRQ8_CFG=2" "gr_q8_down_p4\;gr_q8\;-DGRQ8_CFG=4" "gr_q8_up_p1\;gr_q8\;-DGRQ8_CFG=17" "gr_q8_up_p2\;gr_q8\;-DGRQ8_CFG=18" "gr_q8_up_p4\;gr_q8\;-DGRQ8_CFG=20" "gr_q8_up_p8\;gr_q8\;-DGRQ8_CFG=24" "gr_q8_mid\;gr_q8\;-DGRQ8_CFG=40" "bf16_gemv_multi\;bf16_gemv\;-DBF16_MULTI=1" "kv_stream_reset\;kv_stream\;-DKV_MODE=0" "kv_stream_resolve\;kv_stream\;-DKV_MODE=1" "kv_stream_copy\;kv_stream\;-DKV_MODE=2" "wait_spin_atomic\;wait_spin\;-DWAIT_ATOMIC=1" "pf_gemm_cm256\;pf_gemm_cm\;-DCM_BN=256" "iq_mmq_big\;iq_mmq\;-DMMQ_BIG=1" "pf_gemm_big_d2\;pf_gemm_big\;-DPGB_D2=1" "pf_hcd_cm\;pf_gemm_cm\;-DHCD=1" "pf_gemm_red_hcd\;pf_gemm_red\;-DHCD=1" "pf_gr_w4\;pf_gr\;-DGRW4=1")
 if(STRATA_HAVE_Q4S_BUILD)   # q4s_gemv.comp's down rows, q4s_act.comp's FWHT-128
   list(APPEND STRATA_DEFINE_VARIANTS "q4s_gemv_dn\;q4s_gemv\;-DQ4S_DN=1" "q4s_fwht\;q4s_act\;-DQ4S_FWHT=1" "q4s_act_t\;q4s_act\;-DQ4S_ACT_TILES=1" "q4s_mm_dn\;q4s_mm\;-DQ4S_DN=1"
-       "q4s_mm_d2_dn\;q4s_mm_d2\;-DQ4S_DN=1")
+       "q4s_mm_d2_dn\;q4s_mm_d2\;-DQ4S_DN=1" "q4s_mm2_dn\;q4s_mm2\;-DQ4S_DN=1"
+       "q4s_mm2f\;q4s_mm2\;-DQ4S_FOLD=1" "q4s_mm2f_dn\;q4s_mm2\;-DQ4S_CFG=3")
 endif()
 foreach(entry ${STRATA_DEFINE_VARIANTS})
   list(GET entry 0 vname)
