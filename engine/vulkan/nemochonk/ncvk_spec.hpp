@@ -54,6 +54,7 @@ struct SpecRun {
     MtpState* m = nullptr;
     bool hfin_raw1 = false;
     int32_t y = 0;  // the last emitted token (not fed yet)
+    int since_win = 0;  // cycles since the last window (Engine::hist_loan)
     SpecRun(Engine& e, Look& l, SpecStats& s, const SpecOpts& o) : E(e), lk(l), st(s), so(o) {}
     void begin(const int32_t* prompt, int n, int32_t y0, bool mtp);
     int cycle(int budget, int max_rows, int32_t* em);
