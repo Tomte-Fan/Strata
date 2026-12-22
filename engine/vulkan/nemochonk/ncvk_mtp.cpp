@@ -128,6 +128,25 @@ void flush_ctx(Engine& E, MtpState& m) {
     m.pend_rows.erase(std::unique(m.pend_rows.begin(), m.pend_rows.end()), m.pend_rows.end());
     const Tensor& lm = E.T("output.weight");
     const int K = E.D, n = static_cast<int>(m.pend_rows.size());
+    static const bool host_rows = std::getenv("NCVK_MTP_CTX_HOST") != nullptr;
+    if (lm.code == C_S8R && K % 64 == 0 && m.ctx_ents && n <= 2 * MtpState::kCtx && !host_rows) {
+        // the rows from the trunk's lm_head on the card (S8R already: the same bytes the host repack gives), one copy launch.  The host
+        // path read them from the mapped pack: page faults, ~0.5 ms a row (RX 9070 XT box, 2026-12-22)
+        const size_t sb = static_cast<size_t>(K / 64) * 2;
+        uint8_t* sc_base = m.head + static_cast<size_t>(m.head_rows) * K;
+        const uint8_t* lsc = lm.dev + static_cast<size_t>(lm.rows) * K;
+        for (int i = 0; i < n; ++i) {
+            const size_t r = static_cast<size_t>(m.pend_rows[static_cast<size_t>(i)]);
+            const int32_t t = m.map_h[r];
+            const size_t tok = static_cast<size_t>(t < 0 ? 0 : t);
+            m.ctx_ents[2 * i] = CopyEnt{addr(lm.dev + tok * K), addr(m.head + r * K), static_cast<uint32_t>(K), 0};
+            m.ctx_ents[2 * i + 1] = CopyEnt{addr(lsc + tok * sb), addr(sc_base + r * sb), static_cast<uint32_t>(sb), 0};
+        }
+        copy_slabs(E.q, m.ctx_ents, 2 * n, static_cast<uint32_t>(K));
+        E.q.memcpy(m.map_d + m.head_base, m.map_h.data() + m.head_base, MtpState::kCtx * sizeof(int32_t));
+        m.pend_rows.clear();
+        return;
+    }
     const size_t src_row = static_cast<size_t>(K / 256) * 262;
     std::vector<uint8_t> s8k(static_cast<size_t>(n) * src_row), s8r(mat_bytes(C_S8R, static_cast<size_t>(n), static_cast<size_t>(K)));
     for (int i = 0; i < n; ++i) {
@@ -230,6 +249,8 @@ bool mtp_load(Engine& E, const std::string& path) {
     m.exp_rot = envi("NCVK_MTP_EXP_ROT", 0) != 0;
     m.policy = envi("NCVK_MTP_POLICY", m.policy);
     m.gate_on = envi("NCVK_MTP_GATE", m.policy == 1 ? 1 : 0);
+    m.adapt = envi("NCVK_MTP_ADAPT", 1);
+    m.times = envi("NCVK_MTP_TIMES", 0) != 0;
     m.max_depth = std::max(1, std::min(MtpState::kMaxDepth, envi("NCVK_MTP_DEPTH", m.max_depth)));
     if (const char* e = std::getenv("NCVK_MTP_DCUT")) m.dcut = static_cast<float>(std::atof(e));
     if (E.o.mtp_depth > 0) m.max_depth = std::max(1, std::min(MtpState::kMaxDepth, E.o.mtp_depth));
@@ -372,6 +393,16 @@ bool mtp_load(Engine& E, const std::string& path) {
         E.q.memcpy(m.head, s8r.data(), base.size() * D);
         E.q.memcpy(m.head + static_cast<size_t>(m.head_rows) * D, s8r.data() + base.size() * D, base.size() * (D / 64) * 2);
         m.map_d = E.dalloc<int32_t>(static_cast<size_t>(m.head_rows));
+        m.ctx_ents = E.halloc<CopyEnt>(4 * MtpState::kCtx);
+        if (std::getenv("NCVK_MTP_TIMES") && lm.code == C_S8R && !base.empty()) {  // (a test) the card's lm_head rows are the host repack's bytes
+            const size_t b0 = static_cast<size_t>(base[0]), sbb = static_cast<size_t>(D / 64) * 2;
+            std::vector<uint8_t> w(static_cast<size_t>(D)), sc(sbb);
+            E.q.memcpy(w.data(), lm.dev + b0 * D, w.size());
+            E.q.memcpy(sc.data(), lm.dev + static_cast<size_t>(lm.rows) * D + b0 * sbb, sc.size());
+            E.q.wait();
+            const bool same = std::memcmp(w.data(), s8r.data(), w.size()) == 0 && std::memcmp(sc.data(), s8r.data() + base.size() * D, sc.size()) == 0;
+            std::fprintf(stderr, "[ncvk] dmtp5: lm_head row %zu on the card %s the host repack\n", b0, same ? "equals" : "DIFFERS FROM");
+        }
         E.q.memcpy(m.map_d, m.map_h.data(), m.map_h.size() * 4);
         m.head_logits = E.dalloc<float>(static_cast<size_t>(m.head_rows));
         m.head_part = E.dalloc<float>(MtpState::kHeadG * 4);
@@ -487,8 +518,12 @@ void mtp_draft(Engine& E, int32_t y_cur, int depth) {
     MtpState& m = *E.mtp;
     depth = std::max(1, std::min(depth, MtpState::kMaxDepth));
     const double t0 = now_s();
+    m.n_flush += m.pend_tok.size();
     flush_cells(E, m);
+    if (m.times) { E.q.wait(); m.t_flush += now_s() - t0; }
+    const double t1 = now_s();
     flush_ctx(E, m);
+    if (m.times) { E.q.wait(); m.t_ctx += now_s() - t1; }
     E.q.memcpy(m.tok_d, &y_cur, 4);
     const int p0 = m.mpos;
     for (int d = 0; d < depth; ++d) {
@@ -503,10 +538,11 @@ void mtp_draft(Engine& E, int32_t y_cur, int depth) {
     m.t_step += now_s() - t0;
 }
 
-// the start of the tables: RX 9070 XT, 2026-12-22, spec nc-prompts8 --gen 200, depth 3, dcut 0.35 (accepted share per tenth of probability;
-// window ms by rows from bench-window, T = 1 the plain step)
+// the start of the tables: RX 9070 XT, 2026-12-22, spec nc-prompts8 --gen 200, depth 3, dcut 0.35 (accepted share per tenth of probability);
+// window ms by rows with the grouped window experts, T = 1 the plain step: spec runs (nc-prompts8, look4) for T = 1, 2, 4, 8, bench-window
+// for the others
 static const double kCal0[10] = {0.04, 0.09, 0.17, 0.27, 0.26, 0.33, 0.36, 0.46, 0.57, 0.75};
-static const double kCw0[9] = {0, 16.6, 24.5, 32.0, 41.5, 52.3, 63.8, 73.5, 84.7};
+static const double kCw0[9] = {0, 14.7, 22.5, 29.0, 34.5, 43.5, 51.5, 57.5, 63.0};
 static constexpr double kCalW = 20.0;  // the start counts as 20 drafts in each tenth
 
 int MtpState::choose_k(const float* prob, int n) const {
@@ -519,6 +555,22 @@ int MtpState::choose_k(const float* prob, int n) const {
     for (int k = 1; k <= n && k + 1 <= 8; ++k) {
         const int b = std::max(0, std::min(9, static_cast<int>(prob[k - 1] * 10.f)));
         pa *= (kCal0[b] * kCalW + cal_a[b]) / (kCalW + cal_n[b]);
+        e += pa;
+        const double v = e / t_of(k + 1);
+        if (v > best_v) { best_v = v; best = k; }
+    }
+    return best;
+}
+
+int MtpState::useful_depth() const {
+    double scale = 1.0;
+    if (cw[1] > 0) scale = cw[1] / kCw0[1];
+    auto t_of = [&](int T) { return cw[T] > 0 ? cw[T] : kCw0[T] * scale; };
+    const double p = (kCal0[9] * kCalW + cal_a[9]) / (kCalW + cal_n[9]);
+    int best = 0;
+    double best_v = 1.0 / t_of(1), pa = 1.0, e = 1.0;
+    for (int k = 1; k <= max_depth && k + 1 <= 8; ++k) {
+        pa *= p;
         e += pa;
         const double v = e / t_of(k + 1);
         if (v > best_v) { best_v = v; best = k; }

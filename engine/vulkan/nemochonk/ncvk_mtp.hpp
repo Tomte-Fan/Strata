@@ -37,6 +37,10 @@ struct MtpState {
     // is a plain step.  The chance of a draft comes from its probability through a table per tenth of probability (a start from the
     // RX 9070 XT, 2026-12-22, nc-prompts8, then counted); the window times are measured (moving averages), the start is from the same card.
     int policy = 1;
+    // (policy 1) the chain runs only as deep as the time model could use it: the k it picks if every draft had the acceptance of the
+    // most sure tenth (useful_depth); 0: drafting cannot pay now (NCVK_MTP_ADAPT=0: the whole depth every cycle)
+    int adapt = 1;
+    int useful_depth() const;
     double cal_n[10] = {}, cal_a[10] = {};
     double cw[9] = {};             // ms a window of T rows (T = 1: a plain step), 0 = not measured
     uint64_t cycles = 0;
@@ -70,6 +74,7 @@ struct MtpState {
     std::vector<int32_t> ctx_ids;  // [kCtx]
     int ctx_prompt_used = 0, ctx_reply_cursor = 0;
     std::vector<int32_t> pend_rows;
+    CopyEnt* ctx_ents = nullptr;   // pinned: the copies of new context rows from the trunk's lm_head (flush_ctx)
     uint8_t* stage = nullptr;      // pinned staging of context rows (kCtx S8R rows)
     float *head_logits = nullptr, *head_part = nullptr;
     static constexpr int kHeadG = 64;
@@ -95,6 +100,10 @@ struct MtpState {
     // stats
     uint64_t steps = 0;
     double t_step = 0;
+    // (NCVK_MTP_TIMES=1, a test: the card waits after the catch-up) the catch-up's share of t_step, and its cells
+    bool times = false;
+    double t_flush = 0, t_ctx = 0;
+    uint64_t n_flush = 0;
 };
 
 // load the shard (Opts::dmtp5); called by Engine::load before the expert pool is sized.  false: drafting off (said on stderr)
