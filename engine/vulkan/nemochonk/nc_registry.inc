@@ -83,6 +83,7 @@
     {"nc_moe_vprep", "nc_moe_vprep", nc_moe_vprep_spv, sizeof(nc_moe_vprep_spv), false, 32, 32},
     {"nc_gdp_h", "nc_gdp", nc_gdp_h_spv, sizeof(nc_gdp_h_spv), false, 32, 64},
     {"nc_norm_r", "nc_norm", nc_norm_r_spv, sizeof(nc_norm_r_spv), false, 32, 256},
+    {"nc_dsa_dec_r", "nc_dsa_dec", nc_dsa_dec_r_spv, sizeof(nc_dsa_dec_r_spv), false, 32, 256},
     {"nc_g1m_16_m2", "nc_gemv1m", nc_g1m_16_m2_spv, sizeof(nc_g1m_16_m2_spv), false, 32, 128},
     {"nc_g1m_16_m3", "nc_gemv1m", nc_g1m_16_m3_spv, sizeof(nc_g1m_16_m3_spv), false, 32, 128},
     {"nc_g1m_16_m4", "nc_gemv1m", nc_g1m_16_m4_spv, sizeof(nc_g1m_16_m4_spv), false, 32, 128},

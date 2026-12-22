@@ -68,6 +68,7 @@ _nc_shader(nc_gdp_h nc_gdp "-DGHIST=1")
 _nc_shader(nc_g1rot nc_g1rot "")
 _nc_shader(nc_g1rot_r nc_g1rot "-DGRELU=1")
 _nc_shader(nc_norm_r nc_norm "-DNROWS=1")
+_nc_shader(nc_dsa_dec_r nc_dsa_dec "-DROWS=1")
 # a verify window's experts grouped by expert: one slab read for up to 4 tokens
 _nc_shader(nc_moe_vdedup nc_moe_vdedup "")
 _nc_shader(nc_multi2t nc_multi2t "")
