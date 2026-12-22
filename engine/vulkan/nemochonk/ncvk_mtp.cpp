@@ -249,6 +249,7 @@ bool mtp_load(Engine& E, const std::string& path) {
     m.exp_rot = envi("NCVK_MTP_EXP_ROT", 0) != 0;
     m.policy = envi("NCVK_MTP_POLICY", m.policy);
     m.gate_on = envi("NCVK_MTP_GATE", m.policy == 1 ? 1 : 0);
+    if (const char* e = std::getenv("NCVK_MTP_GATE_RATIO")) m.gate_ratio = std::atof(e);
     m.adapt = envi("NCVK_MTP_ADAPT", 1);
     m.times = envi("NCVK_MTP_TIMES", 0) != 0;
     m.max_depth = std::max(1, std::min(MtpState::kMaxDepth, envi("NCVK_MTP_DEPTH", m.max_depth)));
@@ -576,6 +577,12 @@ int MtpState::useful_depth() const {
         if (v > best_v) { best_v = v; best = k; }
     }
     return best;
+}
+
+double MtpState::win_ratio() const {
+    const double scale = cw[1] > 0 ? cw[1] / kCw0[1] : 1.0;
+    const double t1 = cw[1] > 0 ? cw[1] : kCw0[1], t2 = cw[2] > 0 ? cw[2] : kCw0[2] * scale;
+    return t2 / t1;
 }
 
 void MtpState::note_window(int T, double ms) {

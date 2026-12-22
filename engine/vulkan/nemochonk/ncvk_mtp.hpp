@@ -50,6 +50,11 @@ struct MtpState {
     double gain = 0.0;
     uint64_t gated = 0;
     double plain_ms() const { return cw[1] > 0 ? cw[1] : 16.6; }
+    // the gain gate closes only on a card where a window of 2 rows costs more than gate_ratio plain steps (NCVK_MTP_GATE_RATIO).
+    // RX 9070 XT 1.50 (spec runs): the gate gave 65.1-65.4 tok/s on nc-prompts8 against 64.0-64.6 without it.  RX 7900 XTX 1.30: the
+    // gate cost: nc-prompts8 decode-only 103.6-103.8 with it, 105.0-107.1 without; look4 131.8-136.7 with, 139.9 without (2026-12-22)
+    double gate_ratio = 1.4;
+    double win_ratio() const;
     int choose_k(const float* prob, int n) const;
     void note_window(int T, double ms);
     void note_draft(float prob, bool accepted);
