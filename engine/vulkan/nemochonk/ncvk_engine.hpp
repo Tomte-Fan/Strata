@@ -296,6 +296,11 @@ public:
     void verify(const int32_t* vt, int T);
     void rollback(int n_acc);
     void step_begin();                                  // the decode expert cache's work before a step or a window
+    // a window's expert layer gives the decode step's bits only on the no-sync path (every expert in VRAM or pinned RAM, the miss ring).
+    // Otherwise (some experts in pageable RAM, NCVK_NO_ASYNC, NCVK_SIMPLE_MOE) its rows differ from the decode step's from the first MoE
+    // layer on (RX 9070 XT, 2026-12-22, --ram-gib 16: ident T=4 11780/12288 final hidden floats differ), so drafting is turned off there.
+    bool window_moe_rows_ok() const { return uniform_flags && async_ok && ring_ents && ring_cnt && hist_d && ones_d; }
+    bool window_exact() const { return window_moe_rows_ok() && !std::getenv("NCVK_SIMPLE_MOE") && !gdp_S_hist.empty() && am_h; }
     std::function<void(int bi, int n)> tap_cb;          // (ident) after every block, the state flushed
     std::function<void(const char* name, const float* p, size_t n)> sub_cb;  // (ident) named buffers inside a block (cur_block)
     int cur_block = -1;
