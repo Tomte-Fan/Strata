@@ -1,5 +1,6 @@
 // ncvk_spec_cmd.cpp - the speculative-decoding commands of the dev program (upstream ncx has the same ones):
-//   strata-nemochonk spec   --model PACK --prompts P.json [--first-prompt A] [--max-prompts N] [--gen G] [--look-min K] [--no-look]
+//   strata-nemochonk spec   --model PACK [--dmtp5 SHARD] --prompts P.json [--first-prompt A] [--max-prompts N] [--gen G] [--look-min K] [--no-look]
+//                           [--no-mtp] [--mtp-depth D] [--dcut F]
 //       plain greedy vs speculative greedy on the same prompts, upstream's SPEC lines (prompt included in the timing), then a SPEC-DECODE line
 //       per prompt (decode only, prompt time taken out) with `identical YES/NO`, the totals and the window cost by rows
 //   strata-nemochonk ident  --model PACK --prompts P.json [--first-prompt A] [--rows T|all]
@@ -10,8 +11,10 @@
 //   strata-nemochonk bench-window --model PACK --prompts P.json [--first-prompt A] [--reps R]
 //       the cost of a window of T = 1..8 rows (all drafts right), of a plain step, and of the rollback copy
 // P.json: [{"id": "...", "ids": [token ids]}, ...] (upstream's prompt file).  Engine flags: --ctx --chunk --ram-gib --reserve-gib --pool-gib --vram-gib.
-// --dmtp5 FILE is accepted; this build has no DMTP-5 drafter yet, so the drafts come from LOOK only (said on stderr).
+// --dmtp5 FILE loads the DMTP-5 drafter (ncvk_mtp.hpp): a cycle tries LOOK first, then DMTP-5.
 #include "ncvk_spec.hpp"
+
+#include "ncvk_mtp.hpp"
 
 #include "ncx_pack.hpp"
 
@@ -83,9 +86,12 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
     SpecStats st, tot;
     double tp = 0, ts = 0, dp = 0, ds = 0;
     uint64_t ntp = 0, nts = 0, same = 0, cmp = 0, ident = 0, nprompt = 0;
-    const char* label = "look";
-    std::printf("SPEC drafter: %s (no DMTP-5 shard in this build), windows of up to %d rows, a window from %d LOOK drafts\n", look_on ? "LOOK 4/5-gram" : "none",
-                so.max_window, std::max(1, so.look_min));
+    const bool mtp = so.mtp && E.mtp && E.mtp->loaded;
+    const char* label = mtp ? "dmtp5" : "look";
+    std::printf("SPEC drafter: %s%s%s, windows of up to %d rows, a window from %d LOOK drafts\n", look_on ? "LOOK 4/5-gram" : "", look_on && mtp ? " + " : "",
+                mtp ? "DMTP-5" : (look_on ? "" : "none"), so.max_window, std::max(1, so.look_min));
+    if (mtp) std::printf("SPEC DMTP-5: depth %d, dcut %.2f, top-%d of %d hot experts, head %d rows, window W=%d\n", E.mtp->max_depth, E.mtp->dcut, E.mtp->topk,
+                         E.mtp->n_hot, E.mtp->head_rows, E.mtp->W);
     for (int pi = first; pi < static_cast<int>(P.size()) && static_cast<int>(nprompt) < maxp; ++pi, ++nprompt) {
         const Prompt& pr = P[static_cast<size_t>(pi)];
         std::vector<int32_t> o1, o2;
@@ -114,6 +120,10 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
         std::fflush(stdout);
         tot.cycles += st.cycles; tot.windows += st.windows; tot.plain_steps += st.plain_steps; tot.drafted += st.drafted; tot.accepted += st.accepted;
         tot.emitted += st.emitted; tot.t_draft += st.t_draft; tot.t_verify += st.t_verify; tot.t_post += st.t_post;
+        tot.mtp_cycles += st.mtp_cycles; tot.mtp_drafted += st.mtp_drafted; tot.mtp_accepted += st.mtp_accepted; tot.mtp_steps += st.mtp_steps;
+        tot.look_cycles += st.look_cycles; tot.look_drafted += st.look_drafted; tot.look_accepted += st.look_accepted;
+        for (int d = 0; d < 8; ++d) { tot.d_tried[d] += st.d_tried[d]; tot.d_acc[d] += st.d_acc[d]; }
+        for (int b = 0; b < 10; ++b) { tot.p_tried[b] += st.p_tried[b]; tot.p_acc[b] += st.p_acc[b]; }
         for (int t = 0; t <= Engine::kHistSlots; ++t) { tot.win_ms[t] += st.win_ms[t]; tot.win_n[t] += st.win_n[t]; }
     }
     const double c = static_cast<double>(std::max<uint64_t>(1, st.cycles));
@@ -125,6 +135,18 @@ int cmd_spec(Engine& E, const std::vector<Prompt>& P, int first, int maxp, int g
                 (ntp - nprompt) / dp, (nts - nprompt) / ds, ((nts - nprompt) / ds) / ((ntp - nprompt) / dp), static_cast<unsigned long long>(ident),
                 static_cast<unsigned long long>(nprompt), static_cast<unsigned long long>(tot.drafted), static_cast<unsigned long long>(tot.accepted),
                 100.0 * tot.accepted / std::max<uint64_t>(1, tot.drafted), static_cast<unsigned long long>(tot.windows), static_cast<unsigned long long>(tot.plain_steps));
+    std::printf("SPEC SOURCES dmtp5 cycles %llu drafted %llu accepted %llu (%.1f%%), steps %llu (%.3f ms a step) | look cycles %llu drafted %llu accepted %llu (%.1f%%)\n",
+                static_cast<unsigned long long>(tot.mtp_cycles), static_cast<unsigned long long>(tot.mtp_drafted), static_cast<unsigned long long>(tot.mtp_accepted),
+                100.0 * tot.mtp_accepted / std::max<uint64_t>(1, tot.mtp_drafted), static_cast<unsigned long long>(tot.mtp_steps),
+                tot.mtp_steps && E.mtp ? 1e3 * E.mtp->t_step / static_cast<double>(E.mtp->steps) : 0.0, static_cast<unsigned long long>(tot.look_cycles),
+                static_cast<unsigned long long>(tot.look_drafted), static_cast<unsigned long long>(tot.look_accepted), 100.0 * tot.look_accepted / std::max<uint64_t>(1, tot.look_drafted));
+    std::printf("SPEC DMTP-5 accepted by depth (checked):");
+    for (int d = 0; d < 8; ++d) if (tot.d_tried[d]) std::printf(" d%d %.1f%% (%llu)", d, 100.0 * tot.d_acc[d] / tot.d_tried[d], static_cast<unsigned long long>(tot.d_tried[d]));
+    std::printf("\nSPEC DMTP-5 accepted by draft probability:");
+    for (int b = 0; b < 10; ++b) if (tot.p_tried[b]) std::printf(" %.1f-%.1f %.0f%% (%llu)", b / 10.0, (b + 1) / 10.0, 100.0 * tot.p_acc[b] / tot.p_tried[b], static_cast<unsigned long long>(tot.p_tried[b]));
+    std::printf("\n");
+    std::printf("SPEC TOTAL draft %.2f ms, verify %.2f ms, post %.2f ms per cycle (%llu cycles)\n", 1e3 * tot.t_draft / std::max<uint64_t>(1, tot.cycles),
+                1e3 * tot.t_verify / std::max<uint64_t>(1, tot.cycles), 1e3 * tot.t_post / std::max<uint64_t>(1, tot.cycles), static_cast<unsigned long long>(tot.cycles));
     std::printf("SPEC WINDOW ms by rows (spec runs, verify + argmax readback):");
     for (int t = 1; t <= Engine::kHistSlots; ++t) if (tot.win_n[t]) std::printf(" T%d %.2f (%llu)", t, tot.win_ms[t] / tot.win_n[t], static_cast<unsigned long long>(tot.win_n[t]));
     std::printf("\n");
@@ -338,7 +360,7 @@ int spec_main(int argc, char** argv) {
     Opts o;
     o.chunk = 1024;
     o.spec = true;
-    std::string prompts, dmtp5;
+    std::string prompts;
     int first = 0, maxp = 1 << 30, gen = 200, reps = 20, rows = 0;
     bool look_on = true, rows_all = false;
     SpecOpts so;
@@ -346,7 +368,10 @@ int spec_main(int argc, char** argv) {
         const std::string a = argv[i];
         auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
         if (a == "--model" || a == "--pack") o.pack = nx();
-        else if (a == "--dmtp5") dmtp5 = nx();
+        else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--no-mtp") so.mtp = false;
+        else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else if (a == "--prompts") prompts = nx();
         else if (a == "--first-prompt") first = std::atoi(nx().c_str());
         else if (a == "--max-prompts") maxp = std::atoi(nx().c_str());
@@ -366,7 +391,6 @@ int spec_main(int argc, char** argv) {
         else { std::fprintf(stderr, "%s: unknown argument %s\n", cmd.c_str(), a.c_str()); return 2; }
     }
     if (o.pack.empty() || prompts.empty()) { std::fprintf(stderr, "%s needs --model PACK and --prompts P.json\n", cmd.c_str()); return 2; }
-    if (!dmtp5.empty()) std::fprintf(stderr, "[ncvk] --dmtp5 %s: this build has no DMTP-5 drafter yet; the drafts come from LOOK only\n", dmtp5.c_str());
     std::vector<Prompt> P;
     if (!read_prompts(prompts, P)) return 2;
     if (first < 0 || first >= static_cast<int>(P.size())) { std::fprintf(stderr, "--first-prompt out of range\n"); return 2; }

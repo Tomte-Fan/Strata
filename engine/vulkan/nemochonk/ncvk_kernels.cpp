@@ -465,4 +465,52 @@ void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows) {
     launch(q, pr, pc, static_cast<uint32_t>(rows));
 }
 
+// ---- the DMTP-5 drafter --------------------------------------------------------------------------------------------------------------------
+namespace {
+struct PcMtp { uint64_t a, b, c, d, e, f, g; int32_t mode, N, K, pos, pos_lo, W, nsplit, n; float scale, eps; };
+void mtp_launch(Stream q, const PcMtp& pc, uint32_t gx, uint32_t gy = 1) {
+    PIPE(pm, "nc_mtp");
+    launch(q, pm, pc, gx, gy);
+}
+}  // namespace
+void mtp_router(Stream q, const float* logits, const float* bias, const uint8_t* mask, int32_t* idx, float* w, int N, int K, float scale) {
+    PcMtp pc{addr(logits), addr(bias), mask ? addr(mask) : 0, addr(idx), addr(w), 0, 0, 0, N, K, 0, 0, 0, 0, 0, scale, 0.f};
+    mtp_launch(q, pc, static_cast<uint32_t>(N));
+}
+void mtp_items(Stream q, const int32_t* idx, const ExpDev* dir, MultiItem* items, const float* zin, float* h, float* eo, int K) {
+    PcMtp pc{addr(idx), addr(dir), addr(items), addr(zin), addr(h), addr(eo), 0, 1, 1, K, 0, 0, 0, 0, 0, 0.f, 0.f};
+    mtp_launch(q, pc, 1);
+}
+void mtp_ring_append(Stream q, const float* k, const float* v, int8_t* kc, int8_t* vc, float* ks, float* vs, int pos, int N, int W) {
+    PcMtp pc{addr(k), addr(v), addr(kc), addr(vc), addr(ks), addr(vs), 0, 2, N, 0, pos, 0, W, 0, 0, 0.f, 0.f};
+    mtp_launch(q, pc, static_cast<uint32_t>(N));
+}
+void mtp_ring_attn(Stream q, const float* qv, const int8_t* kc, const int8_t* vc, const float* ks, const float* vs, int pos, int pos_lo, int N, int W, int nsplit,
+                   float* split_o, float* split_ml, float* out) {
+    nsplit = std::max(1, std::min(32, nsplit));
+    PcMtp pc{addr(qv), addr(kc), addr(vc), addr(ks), addr(vs), addr(split_o), addr(split_ml), 3, N, 0, pos, pos_lo, W, nsplit, 0, 0.f, 0.f};
+    mtp_launch(q, pc, static_cast<uint32_t>(nsplit), static_cast<uint32_t>(N));
+    pc.mode = 4;
+    pc.a = addr(out);
+    pc.f = addr(split_o);
+    pc.g = addr(split_ml);
+    mtp_launch(q, pc, 16, static_cast<uint32_t>(N));
+}
+void mtp_combine_rms(Stream q, const float* eo, const float* w, float* zn, int N, int K, float eps) {
+    PcMtp pc{addr(eo), addr(w), addr(zn), 0, 0, 0, 0, 5, N, K, 0, 0, 0, 0, 0, 0.f, eps};
+    mtp_launch(q, pc, static_cast<uint32_t>(N));
+}
+void mtp_res3_rms(Stream q, const float* a, const float* b, const float* c, const float* w, float* out, int N, int H, float eps) {
+    PcMtp pc{addr(a), addr(b), addr(c), addr(w), addr(out), 0, 0, 6, N, H, 0, 0, 0, 0, 0, 0.f, eps};
+    mtp_launch(q, pc, static_cast<uint32_t>(N));
+}
+void mtp_head_top1(Stream q, const float* logits, const int32_t* map, int n, float* part, int G, MtpRes* res, int32_t* tok_out) {
+    PcMtp pc{addr(logits), addr(part), 0, addr(map), 0, 0, 0, 7, 0, 0, 0, 0, 0, G, n, 0.f, 0.f};
+    mtp_launch(q, pc, static_cast<uint32_t>(G));
+    pc.mode = 8;
+    pc.c = addr(res);
+    pc.e = tok_out ? addr(tok_out) : 0;
+    mtp_launch(q, pc, 1);
+}
+
 }  // namespace ncvk

@@ -1,8 +1,8 @@
 #pragma once
 // ncvk_spec.hpp - speculative greedy decoding on the Vulkan NemoChonk engine: the drafters and the cycle around Engine::verify.
-// Today's drafter is LOOK, the 4/5-gram lookup of the SYCL engine (ncsy_mtp.cpp look_*): when the last 4 tokens appeared before in the
-// prompt or the answer, the tokens that followed them there are the drafts.  It needs no drafter model, and it pays where the answer copies
-// text (an agent turn that repeats a file).  The DMTP-5 drafter (the .strata shard) comes next and uses the same cycle.
+// Two drafters, as the SYCL engine's mtp_spec_cycle (ncsy_mtp.cpp): LOOK, the 4/5-gram lookup (when the last 4 tokens appeared before in the
+// prompt or the answer, the tokens that followed them there are the drafts; it pays where the answer copies text, an agent turn that
+// repeats a file), tried first; else the DMTP-5 drafter (ncvk_mtp.hpp, the .strata shard) when it is loaded.
 #include "ncvk_engine.hpp"
 
 #include <cstdint>
@@ -23,6 +23,9 @@ struct Look {
 
 struct SpecStats {
     uint64_t cycles = 0, windows = 0, plain_steps = 0, drafted = 0, accepted = 0, emitted = 0;
+    uint64_t mtp_cycles = 0, mtp_drafted = 0, mtp_accepted = 0, look_cycles = 0, look_drafted = 0, look_accepted = 0, mtp_steps = 0;
+    uint64_t d_tried[8] = {}, d_acc[8] = {};     // DMTP-5 draft d: checked (the ones before it accepted), accepted
+    uint64_t p_tried[10] = {}, p_acc[10] = {};   // by the draft's probability (tenths), the same
     double t_draft = 0, t_verify = 0, t_post = 0;
     double win_ms[Engine::kHistSlots + 1] = {};  // time of a window by its rows (verify + argmax readback), summed
     uint64_t win_n[Engine::kHistSlots + 1] = {};
@@ -32,6 +35,8 @@ struct SpecStats {
 struct SpecOpts {
     int look_min = 1;      // fewest LOOK drafts that make a window (else a plain decode step)
     int max_window = Engine::kHistSlots;
+    bool mtp = true;       // draft with DMTP-5 when the engine has the drafter (Engine::mtp) and LOOK has nothing
+    int32_t eos = 2;       // the token that ends the answer (-1: none, max_new tokens always, as the dev program's plain loop)
 };
 
 // greedy generation of up to max_new tokens after the prompt (EOS ends it); use_spec = false is the plain decode loop (the same entry

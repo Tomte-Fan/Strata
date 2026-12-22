@@ -212,6 +212,10 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--prof") o.prof = true;
+        else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
+        else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else {
             // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
             std::string val;
@@ -223,6 +227,11 @@ static int strata_entry(int argc, char** argv) {
     if (!serve) { std::fprintf(stderr, "strata-nemochonk: no command (use --serve --model PACK, --info FILE [--kv], --version)\n"); return 1; }
     if (model.empty()) { std::fprintf(stderr, "strata-nemochonk: --serve needs --model PACK\n"); return 1; }
     if (o.chunk != 0 && (o.chunk < 64 || o.chunk > 8192)) o.chunk = 0;
+    if (!o.dmtp5.empty() || o.spec) {  // (the serve loop decodes one token a step: the drafter's VRAM stays with the expert pool)
+        std::fprintf(stderr, "[ncvk] the server does not draft yet: --dmtp5 / --spec not used\n");
+        o.dmtp5.clear();
+        o.spec = false;
+    }
     o.pack = model;
     try {
         Engine E;
@@ -277,6 +286,10 @@ int main(int argc, char** argv) {
         else if (a == "--speed-tokens") speed_tokens = nx();
         else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
         else if (a == "--bench-pcie") bench_pcie_on = true;
+        else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
+        else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     try {
@@ -324,6 +337,25 @@ int main(int argc, char** argv) {
                     }
                     E.all_cb = nullptr;
                     std::printf("golden %s: %zu positions in %.1fs\n", name.c_str(), ids.size(), now_s() - g0);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (E.o.spec && !df) {  // --spec 1 / --dmtp5: the same greedy tokens through the speculative cycle (LOOK, then DMTP-5 when loaded)
+                    static Look lk;
+                    SpecStats st;
+                    SpecOpts so;
+                    so.eos = -1;  // (gen tokens, as the plain loop below)
+                    std::vector<int32_t> gens;
+                    double tpf = 0;
+                    const double s0 = now_s();
+                    spec_generate(E, ids, gen, gens, true, lk, st, so, &tpf);
+                    const double s1 = now_s();
+                    std::printf("%s prompt %zu gen", name.c_str(), ids.size());
+                    for (auto g : gens) std::printf(" %d", g);
+                    std::printf("  | prefill %.2fs (%.1f tok/s) decode %.1f tok/s (speculative: windows %llu drafted %llu accepted %llu, dmtp5 %llu/%llu, look %llu/%llu)\n",
+                                tpf, ids.size() / tpf, (gens.size() - 1) / std::max(1e-9, (s1 - s0) - tpf), static_cast<unsigned long long>(st.windows),
+                                static_cast<unsigned long long>(st.drafted), static_cast<unsigned long long>(st.accepted), static_cast<unsigned long long>(st.mtp_accepted),
+                                static_cast<unsigned long long>(st.mtp_drafted), static_cast<unsigned long long>(st.look_accepted), static_cast<unsigned long long>(st.look_drafted));
                     std::fflush(stdout);
                     continue;
                 }

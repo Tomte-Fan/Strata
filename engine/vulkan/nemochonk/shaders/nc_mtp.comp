@@ -1,0 +1,296 @@
+// nc_mtp.comp - the DMTP-5 drafter's own kernels (the port of ncsy_mtp_kernels.hpp, engine/src/nemochonk/sycl/ncsy; ncx_mtp_kernels.cuh for
+// the algorithm).  The drafter is one MTP block (mtp_layers.0 of the .strata DMTP5 shard) run on one token at a time; its output only
+// proposes tokens, the trunk's verify window decides, so nothing here has to match another kernel bit for bit.  256 invocations a
+// workgroup, 32-lane subgroups (the pipeline pins 32).
+//   mode 0 router: logits a [N][512] -> sigmoid; top-K (K <= 10) of sigmoid + bias b over the experts the mask c marks (null: all), lower
+//          index wins ties; idx d [N][K], w e [N][K] = sigmoid / max(sum, 1e-20) * scale.  One workgroup a token (its first subgroup works).
+//   mode 1 expert items: K expert products for token 0 from idx a and the directory b (ExpDev, ncvk_kernels.hpp): items c [2K]
+//          (w1: zin d -> h e + j*4096; w2: h e + j*4096 -> eo f + j*768).
+//   mode 2 INT8 window append: k a, v b [N][256] -> rows (pos + t) & (W - 1) of kc c, vc d (int8, symmetric, amax / 127), scales ks e, vs f.
+//   mode 3 attention, one split: q a [N][16][256] over the window rows [max(q_pos + 1 - W, pos_lo), q_pos], q_pos = pos + t, split
+//          gl_WorkGroupID.x of nsplit; kc b, vc c, ks d, vs e; partial out f [N][nsplit][16][256] (unnormalised), (m, l) g [N][nsplit][16][2].
+//          256 invocations = 16 heads x 16 lanes (a 16-lane cluster a head), 16 window rows staged in shared memory at a time.
+//   mode 4 attention combine: f [N][nsplit][16][256], g -> out a [N][16][256]; workgroup (head, t).
+//   mode 5 expert combine + RMS (no weight): eo a [N][K][768], w b [N][K] -> zn c [N][768].
+//   mode 6 residual + RMS: out e [N][H] = rms(a + b + c) * w d.
+//   mode 7 head, partial: logits a [n], token map d [n] (-1: an empty row); workgroup g of gridX: its rows' max, argmax and sum of
+//          exp(l - max) -> b [g][4].
+//   mode 8 head, final: partials b [nsplit][4] -> result c {tok, prob, logit, row} (prob = the top-1 softmax probability), token e[0] = tok.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t a, b, c, d, e, f, g;
+    int mode, N, K, pos, pos_lo, W, nsplit, n;
+    float scale, eps;
+} p;
+
+shared float sred[64];
+shared int sidx[64];
+shared uint sm_k[16 * 64];
+shared uint sm_v[16 * 64];
+shared float sm_ks[16];
+shared float sm_vs[16];
+shared float sm_w[32];
+
+float wg_sum(float v) {  // the sum over the workgroup's 256 invocations (8 subgroups of 32)
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = v;
+    barrier();
+    float t = 0.0;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) t += sred[i];
+    barrier();
+    return t;
+}
+float wg_max(float v) {
+    v = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0u) sred[gl_SubgroupID] = v;
+    barrier();
+    float t = -3.4e38;
+    for (uint i = 0u; i < gl_NumSubgroups; ++i) t = max(t, sred[i]);
+    barrier();
+    return t;
+}
+int i8(uint w, uint s) { return int(w << (24u - 8u * s)) >> 24; }
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    if (p.mode == 0) {
+        if (gl_SubgroupID != 0u) return;
+        const int t = int(gl_WorkGroupID.x);
+        const uint l = gl_SubgroupInvocationID;
+        const uint64_t lg = p.a + uint64_t(t) * 512u * 4u;
+        float v[16];
+        [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+            const uint e = k * 32u + l;
+            const bool ok = p.c == 0ul || U8(p.c).v[e] != uint8_t(0);
+            v[k] = ok ? 1.0 / (1.0 + exp(-F32(lg).v[e])) + F32(p.b).v[e] : -3.4e38;
+        }
+        float wsum = 0.0;
+        for (int j = 0; j < p.K; ++j) {
+            float bv = -3.0e38;
+            int bi = 0x7fffffff;
+            [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+                const int e = int(k * 32u + l);
+                if (v[k] > bv || (v[k] == bv && e < bi)) { bv = v[k]; bi = e; }
+            }
+            for (uint s = 1u; s < 32u; s <<= 1) {
+                const float ov = subgroupShuffleXor(bv, s);
+                const int oi = subgroupShuffleXor(bi, s);
+                if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+            }
+            if (uint(bi) % 32u == l) {
+                const uint kk = uint(bi) / 32u;
+                [[unroll]] for (uint k = 0u; k < 16u; ++k) if (k == kk) v[k] = -3.4e38;
+            }
+            const float sg = 1.0 / (1.0 + exp(-F32(lg).v[bi]));
+            wsum += sg;
+            if (l == 0u) { I32(p.d).v[t * p.K + j] = bi; F32(p.e).v[t * p.K + j] = sg; }
+        }
+        subgroupBarrier();
+        if (l == 0u) {
+            const float inv = p.scale / max(wsum, 1e-20);
+            for (int j = 0; j < p.K; ++j) F32(p.e).v[t * p.K + j] = F32(p.e).v[t * p.K + j] * inv;
+        }
+        return;
+    }
+    if (p.mode == 1) {
+        if (tid >= p.K) return;
+        const int e = I32(p.a).v[tid];
+        const uint64_t de = p.b + uint64_t(e) * 24u;
+        const uint64_t W = U64(de).v[0];
+        const uint w2 = U32(de + 8u).v[0];
+        const uint c1 = uint(U8(de + 12u).v[0]), c2 = uint(U8(de + 13u).v[0]);
+        const uint64_t h = p.e + uint64_t(tid) * 4096u * 4u;
+        const uint64_t i1 = p.c + uint64_t(tid) * 32u, i2 = p.c + uint64_t(p.K + tid) * 32u;
+        U64(i1).v[0] = W; U64(i1).v[1] = p.d; U64(i1).v[2] = h; I32(i1 + 24u).v[0] = int(c1); I32(i1 + 24u).v[1] = 0;
+        U64(i2).v[0] = W + uint64_t(w2); U64(i2).v[1] = h; U64(i2).v[2] = p.f + uint64_t(tid) * 768u * 4u; I32(i2 + 24u).v[0] = int(c2); I32(i2 + 24u).v[1] = 0;
+        return;
+    }
+    if (p.mode == 2) {
+        const int t = int(gl_WorkGroupID.x);
+        const int slot = (p.pos + t) & (p.W - 1);
+        const float kv = F32(p.a).v[t * 256 + tid], vv = F32(p.b).v[t * 256 + tid];
+        const float mk = wg_max(abs(kv)), mv = wg_max(abs(vv));
+        const float iks = mk > 0.0 ? 127.0 / mk : 0.0, ivs = mv > 0.0 ? 127.0 / mv : 0.0;
+        const int qk = clamp(int(roundEven(kv * iks)), -127, 127), qv = clamp(int(roundEven(vv * ivs)), -127, 127);
+        U8(p.c).v[slot * 256 + tid] = uint8_t(qk & 255);
+        U8(p.d).v[slot * 256 + tid] = uint8_t(qv & 255);
+        if (tid == 0) { F32(p.e).v[slot] = mk > 0.0 ? mk / 127.0 : 1.0; F32(p.f).v[slot] = mv > 0.0 ? mv / 127.0 : 1.0; }
+        return;
+    }
+    if (p.mode == 3) {
+        const int sp = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y);
+        const int hh = tid >> 4, l = tid & 15;
+        const int q_pos = p.pos + t, hi = q_pos + 1;
+        int lo = max(hi - p.W, p.pos_lo);
+        lo = min(lo, q_pos);
+        const int total = hi - lo;
+        const int per = (total + p.nsplit - 1) / p.nsplit;
+        const int s_beg = sp * per, s_end = min(total, s_beg + per);
+        const uint ml = uint((t * p.nsplit + sp) * 32 + hh * 2);
+        const uint64_t so = p.f + uint64_t(((t * p.nsplit + sp) * 16 + hh) * 256) * 4u;
+        if (s_beg >= s_end) {  // (uniform over the workgroup)
+            if (l == 0) { F32(p.g).v[ml] = -3.4e38; F32(p.g).v[ml + 1u] = 0.0; }
+            for (int e = 0; e < 16; ++e) F32(so).v[l * 16 + e] = 0.0;
+            return;
+        }
+        const uint64_t qh = p.a + uint64_t((t * 16 + hh) * 256) * 4u;
+        float qr[16], o[16];
+        [[unroll]] for (int e = 0; e < 4; ++e) {
+            const int d0 = (l + 16 * e) * 4;
+            [[unroll]] for (int j = 0; j < 4; ++j) { qr[e * 4 + j] = F32(qh).v[d0 + j] * 0.0625; o[e * 4 + j] = 0.0; }
+        }
+        float m_i = -3.4e38, l_i = 0.0;
+        for (int base = s_beg; base < s_end; base += 16) {
+            const int cnt = min(16, s_end - base);
+            if (hh < cnt) {
+                const int slot = (lo + base + hh) & (p.W - 1);
+                [[unroll]] for (int e = 0; e < 4; ++e) {
+                    const int w = l + 16 * e;
+                    sm_k[hh * 64 + w] = U32(p.b + uint64_t(slot) * 256u).v[w];
+                    sm_v[hh * 64 + w] = U32(p.c + uint64_t(slot) * 256u).v[w];
+                }
+                if (l == 0) { sm_ks[hh] = F32(p.d).v[slot]; sm_vs[hh] = F32(p.e).v[slot]; }
+            }
+            barrier();
+            for (int r = 0; r < cnt; ++r) {
+                float dot = 0.0;
+                [[unroll]] for (int e = 0; e < 4; ++e) {
+                    const uint pk = sm_k[r * 64 + l + 16 * e];
+                    dot += qr[e * 4 + 0] * float(i8(pk, 0u)) + qr[e * 4 + 1] * float(i8(pk, 1u)) + qr[e * 4 + 2] * float(i8(pk, 2u)) + qr[e * 4 + 3] * float(i8(pk, 3u));
+                }
+                dot = NC_RED16(dot);
+                const float sc = dot * sm_ks[r];
+                const float m_new = max(m_i, sc);
+                const float alpha = m_i > -3.0e38 ? exp(m_i - m_new) : 0.0;
+                const float pr = exp(sc - m_new);
+                l_i = l_i * alpha + pr;
+                m_i = m_new;
+                const float pv = pr * sm_vs[r];
+                [[unroll]] for (int e = 0; e < 4; ++e) {
+                    const uint v4 = sm_v[r * 64 + l + 16 * e];
+                    [[unroll]] for (uint j = 0u; j < 4u; ++j) o[e * 4 + int(j)] = o[e * 4 + int(j)] * alpha + pv * float(i8(v4, j));
+                }
+            }
+            barrier();
+        }
+        [[unroll]] for (int e = 0; e < 4; ++e) {
+            const int d0 = (l + 16 * e) * 4;
+            [[unroll]] for (int j = 0; j < 4; ++j) F32(so).v[d0 + j] = o[e * 4 + j];
+        }
+        if (l == 0) { F32(p.g).v[ml] = m_i; F32(p.g).v[ml + 1u] = l_i; }
+        return;
+    }
+    if (p.mode == 4) {
+        const int hh = int(gl_WorkGroupID.x), t = int(gl_WorkGroupID.y);
+        if (tid == 0) {
+            float mg = -3.4e38;
+            for (int s = 0; s < p.nsplit; ++s) {
+                const uint off = uint((t * p.nsplit + s) * 32 + hh * 2);
+                if (F32(p.g).v[off + 1u] > 0.0) mg = max(mg, F32(p.g).v[off]);
+            }
+            float lg = 0.0;
+            for (int s = 0; s < p.nsplit; ++s) {
+                const uint off = uint((t * p.nsplit + s) * 32 + hh * 2);
+                const float ls = F32(p.g).v[off + 1u];
+                float w = 0.0;
+                if (ls > 0.0) { w = exp(F32(p.g).v[off] - mg); lg += ls * w; }
+                sm_w[s] = w;
+            }
+            sred[0] = lg > 0.0 ? 1.0 / lg : 0.0;
+        }
+        barrier();
+        float acc = 0.0;
+        for (int s = 0; s < p.nsplit; ++s) {
+            const float w = sm_w[s];
+            if (w > 0.0) acc += F32(p.f).v[((t * p.nsplit + s) * 16 + hh) * 256 + tid] * w;
+        }
+        F32(p.a).v[(t * 16 + hh) * 256 + tid] = acc * sred[0];
+        return;
+    }
+    if (p.mode == 5) {
+        const int t = int(gl_WorkGroupID.x);
+        float v[3];
+        float ss = 0.0;
+        [[unroll]] for (int k = 0; k < 3; ++k) {
+            const int d = tid + 256 * k;
+            float acc = 0.0;
+            for (int j = 0; j < p.K; ++j) acc += F32(p.b).v[t * p.K + j] * F32(p.a).v[(t * p.K + j) * 768 + d];
+            v[k] = acc;
+            ss += acc * acc;
+        }
+        const float inv = inversesqrt(wg_sum(ss) / 768.0 + p.eps);
+        [[unroll]] for (int k = 0; k < 3; ++k) F32(p.c).v[t * 768 + tid + 256 * k] = v[k] * inv;
+        return;
+    }
+    if (p.mode == 6) {
+        const int r = int(gl_WorkGroupID.x), H = p.K;
+        const uint b0 = uint(r * H);
+        float ss = 0.0;
+        for (int d = tid; d < H; d += 256) {
+            const float x = F32(p.a).v[b0 + uint(d)] + F32(p.b).v[b0 + uint(d)] + F32(p.c).v[b0 + uint(d)];
+            ss += x * x;
+        }
+        const float inv = inversesqrt(wg_sum(ss) / float(H) + p.eps);
+        for (int d = tid; d < H; d += 256)
+            F32(p.e).v[b0 + uint(d)] = (F32(p.a).v[b0 + uint(d)] + F32(p.b).v[b0 + uint(d)] + F32(p.c).v[b0 + uint(d)]) * inv * F32(p.d).v[d];
+        return;
+    }
+    if (p.mode == 7) {
+        const int g = int(gl_WorkGroupID.x), G = int(gl_NumWorkGroups.x);
+        const int per = (p.n + G - 1) / G;
+        const int r0 = g * per, r1 = min(p.n, r0 + per);
+        float m = -3.4e38, s = 0.0;
+        int bi = 0x7fffffff;
+        for (int r = r0 + tid; r < r1; r += 256) {
+            if (I32(p.d).v[r] < 0) continue;
+            const float x = F32(p.a).v[r];
+            if (x > m) { s = s * exp(m - x) + 1.0; m = x; bi = r; }
+            else { s += exp(x - m); if (x == m && r < bi) bi = r; }
+        }
+        // the workgroup's max and argmax, then the sums rescaled to it
+        float bv = m;
+        int bb = bi;
+        for (uint o = 1u; o < 32u; o <<= 1) {
+            const float ov = subgroupShuffleXor(bv, o);
+            const int oi = subgroupShuffleXor(bb, o);
+            if (ov > bv || (ov == bv && oi < bb)) { bv = ov; bb = oi; }
+        }
+        if (gl_SubgroupInvocationID == 0u) { sred[gl_SubgroupID] = bv; sidx[gl_SubgroupID] = bb; }
+        barrier();
+        float M = -3.4e38;
+        int MI = 0x7fffffff;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) if (sred[i] > M || (sred[i] == M && sidx[i] < MI)) { M = sred[i]; MI = sidx[i]; }
+        barrier();
+        const float z = wg_sum(m > -3.0e38 ? s * exp(m - M) : 0.0);
+        if (tid == 0) {
+            F32(p.b).v[g * 4] = M;
+            F32(p.b).v[g * 4 + 1] = z;
+            I32(p.b).v[g * 4 + 2] = MI;
+        }
+        return;
+    }
+    if (p.mode == 8) {
+        if (tid != 0) return;
+        float M = -3.4e38;
+        int MI = 0x7fffffff;
+        for (int g = 0; g < p.nsplit; ++g) {
+            const float m = F32(p.b).v[g * 4];
+            const int i = I32(p.b).v[g * 4 + 2];
+            if (m > M || (m == M && i < MI)) { M = m; MI = i; }
+        }
+        float Z = 0.0;
+        for (int g = 0; g < p.nsplit; ++g) {
+            const float m = F32(p.b).v[g * 4];
+            if (m > -3.0e38) Z += F32(p.b).v[g * 4 + 1] * exp(m - M);
+        }
+        const int tok = MI == 0x7fffffff ? 2 : I32(p.d).v[MI];
+        I32(p.c).v[0] = tok;
+        F32(p.c).v[1] = Z > 0.0 ? 1.0 / Z : 0.0;
+        F32(p.c).v[2] = M;
+        I32(p.c).v[3] = MI;
+        if (p.e != 0ul) I32(p.e).v[0] = tok;
+        return;
+    }
+}
