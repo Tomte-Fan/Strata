@@ -336,7 +336,16 @@ void Engine::moe_layer_rows(int lid, int Tn) {
     t0 = now_s();
     const uint32_t sb = static_cast<uint32_t>(scratch_bytes);
     static const bool nodedup = std::getenv("NCVK_WIN_NODEDUP") != nullptr;
-    static const int win_group = std::getenv("NCVK_WIN_GROUP") ? std::max(1, std::min(4, std::atoi(std::getenv("NCVK_WIN_GROUP")))) : 4;
+    // NCVK_WIN_GROUP=G: at most G of the window's tokens an item (1..4).  2 by default on the RX 7900 XTX (NAVI31): an item of 2 rows
+    // keeps the product's registers low (nc_multi2t built for 2 tokens).  bench-window look4, ms a window G 4 / 2 / 1, 2026-12-22:
+    // RX 7900 XTX T2 12.13 / 11.78 / 11.98, T4 16.15 / 15.91 / 16.52, T8 22.05 / 21.67 / 22.98; RX 6900 XT G 4 / 2: T2 23.93 / 23.73,
+    // T4 35.35 / 35.46, T8 55.08 / 55.51 (no gain: 4 stays)
+    static const int win_group = [] {
+        if (const char* e = std::getenv("NCVK_WIN_GROUP")) return std::max(1, std::min(4, std::atoi(e)));
+        gpu::DeviceProp dp{};
+        const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
+        return std::strstr(nm, "NAVI31") || std::strstr(nm, "7900") ? 2 : 4;
+    }();
     win_dedup = !nodedup && vitems_d && whist_d;
     if (win_dedup) {
         moe_vdedup(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, vitems_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
@@ -347,8 +356,8 @@ void Engine::moe_layer_rows(int lid, int Tn) {
                   scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
                   hist_d + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(moe_lids.size() * 10 * 4));
     }
-    auto w1 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d, n, ring_cnt + 1, 4096, 768, sel); else gemv_multi(q, items_d, n, 4096, 768, sel); };
-    auto w2 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d + n, n, ring_cnt + 1, 768, 4096, sel); else gemv_multi(q, items_d + n, n, 768, 4096, sel); };
+    auto w1 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d, n, ring_cnt + 1, 4096, 768, sel, win_group); else gemv_multi(q, items_d, n, 4096, 768, sel); };
+    auto w2 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d + n, n, ring_cnt + 1, 768, 4096, sel, win_group); else gemv_multi(q, items_d + n, n, 768, 4096, sel); };
     copy_slabs(q, ring_ents, n, sb);
     if (promo_pipe && slot + 1 < static_cast<int>(moe_lids.size())) {  // the next MoE layer's admissions (VRAM -> VRAM) beside the PCIe copy
         no_barrier_next(q.s);

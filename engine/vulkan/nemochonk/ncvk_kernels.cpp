@@ -297,19 +297,24 @@ void moe_vdedup(Stream q, int T, const int32_t* idx, const ExpDev* ed, VItem* it
     launch(q, pp, pc, 1);
 }
 
-void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, int N, int K, int sel) {
+void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, int N, int K, int sel, int ntok) {
     if (nmax <= 0) return;
     if (K % 256 != 0 || N % 32 != 0) { std::fprintf(stderr, "ncvk: gemv_multi_t needs K %% 256 == 0 and N %% 32 == 0 (N %d K %d)\n", N, K); std::exit(1); }
     struct { uint64_t items, e8p, d255, cntp; int32_t nitems, N, K, pad; } pc{addr(items), g_e8p, g_d255, addr(cntp), nmax, N, K, sel << 1};
     // the shape gemv_multi gives the decode step's items (nc_multi2 / nc_multi2_ks by K), so every row is the decode step's
     static const int ks_min_k = std::getenv("NCVK_MULTI_KS_K") ? std::atoi(std::getenv("NCVK_MULTI_KS_K")) : 2048;
+    // (ntok: the most tokens an item holds; a build for 1 or 2 keeps fewer registers)
     if (K >= ks_min_k) {
         PIPE(pks, "nc_multi2t_ks");
-        launch(q, pks, pc, static_cast<uint32_t>(N / 4), static_cast<uint32_t>(nmax));
+        PIPE(pks2, "nc_multi2t_ks_n2");
+        PIPE(pks1, "nc_multi2t_ks_n1");
+        launch(q, ntok <= 1 ? pks1 : ntok == 2 ? pks2 : pks, pc, static_cast<uint32_t>(N / 4), static_cast<uint32_t>(nmax));
         return;
     }
     PIPE(pm2, "nc_multi2t");
-    launch(q, pm2, pc, static_cast<uint32_t>(N / 32), static_cast<uint32_t>(nmax));
+    PIPE(pm22, "nc_multi2t_n2");
+    PIPE(pm21, "nc_multi2t_n1");
+    launch(q, ntok <= 1 ? pm21 : ntok == 2 ? pm22 : pm2, pc, static_cast<uint32_t>(N / 32), static_cast<uint32_t>(nmax));
 }
 
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
