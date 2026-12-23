@@ -269,7 +269,8 @@ def _amd_apu(cfg: dict) -> bool:
 
 def vulkan_engine(exe) -> bool:
     """Is `exe` the AMD Vulkan engine (its folder says backend vulkan: drafting.engine_family_of)?  The run config says "hip" for it too.  It reads no pictures
-    (nemochonk_family.VULKAN_NO_PICTURES_WORDS) and drafts with DMTP-5 by its own rule (VULKAN_DRAFTING_WORDS, vulkan_default_dmtp5).  False when `exe` is not given; never raises."""
+    (nemochonk_family.VULKAN_NO_PICTURES_WORDS) and drafts with DMTP-5 by its own rule (VULKAN_DRAFTING_WORDS, vulkan_default_dmtp5), or with LOOK alone (look_args).  False when `exe` is not
+    given; never raises."""
     if not exe:
         return False
     try:
@@ -484,11 +485,25 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out = memory_args(_pack_keys(args, cfg, [str(a) for a in mine]), cfg, [str(a) for a in mine], exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
+    out = look_args(out, cfg, [str(a) for a in mine], exe=exe)
     if announce:
         note = drafting_default_note(cfg, out, exe=exe)
         if note:
             print(f"[strata] {note}", flush=True)
     return out
+
+
+def look_args(args: list[str], cfg: dict, mine: list[str], *, exe: str | None = None) -> list[str]:
+    """LOOK drafting alone on the AMD Vulkan engine (nemochonk_family.VULKAN_LOOK_WORDS): `--spec 1` is made from the run config's key (LOOK_CONFIG_KEY, written by setup and `strata launch`
+    on the RX 9070 XT / RX 6900 XT class) at every start, unless the app's Off ("mtp": false) says no or the DMTP5 shard drafts (--dmtp5 turns LOOK on with it).  A `--spec` the person wrote
+    by hand stays as it is.  Any other engine (HIP, CUDA, SYCL, Metal) and a community GGUF: the arguments as they are."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if not model.lower().endswith(".strata") or str(cfg.get("backend") or "").lower() not in ("hip", "rocm") or "--spec" in mine or not vulkan_engine(exe):
+        return args
+    args = _drop(args, "--spec")
+    if cfg.get(nemochonk_family.LOOK_CONFIG_KEY) and cfg.get("mtp") is not False and "--dmtp5" not in args:
+        args = [*args, *nemochonk_family.VULKAN_LOOK_FLAG]
+    return args
 
 
 def drafting_default_note(cfg: dict, args: list[str], *, exe: str | None = None) -> str:

@@ -295,6 +295,42 @@ def vulkan_default_dmtp5(card: dict | None, vram_gib: float | None = None) -> bo
     return vram is not None and vram >= VULKAN_DRAFT_DEFAULT_MIN_VRAM_GIB
 
 
+#: LOOK drafting alone (`--spec 1`: the engine drafts from earlier text of the conversation, its lookup, with no DMTP-5 head; no file, no download).  Lossless as --dmtp5: the verify windows
+#: give the plain decode's bits.  ON BY DEFAULT where it was measured faster than plain decode AND at least as fast as --dmtp5, so the 1 GiB DMTP5 file is not worth fetching there.  Server decode
+#: tok/s after the first token, engine 97a0aa37e, 2026-12-23 (chat t0 / t0.7 / conversation / regenerate / stop-f / long prompt):
+#:   RX 9070 XT (gfx1201, 16 GB): plain 70.3/70.3/67.9/69.2/71.5/68.2, --spec 1 74.3/74.2/109.1/98.9/75.9/88.3, --dmtp5 73.3/74.0/106.5/97.3/74.0/87.0: --spec 1 best on every phase but stop-r.
+#:   RX 6900 XT (gfx1030, 16 GB): plain 58.8/57.4/56.5/57.3/59.2/56.2, --spec 1 61.6/60.1/93.7/79.0/61.7/75.4, --dmtp5 61.7/60.0/93.0/78.6/61.8/75.4: the same, without the download.
+#:   RX 7900 XTX: --dmtp5 102.6/95.4/181-194/158/101/145 beats --spec 1 (100.4/94.2/168.8/143.4/99/133): it keeps DMTP-5 (vulkan_default_dmtp5).
+#: The rule is the chip and its memory, as the XTX rule: a 16 GB gfx1201 card (Navi 48: the RX 9070 XT, also the RX 9070) and a 16 GB gfx1030 card (Navi 21: the RX 6900 XT, also the RX 6800 /
+#: 6800 XT / 6950 XT).  On Linux a card often has no product name (setup names it by its chip, AMD_NAMES), so the chip is what a start can tell apart.  Other cards (the RX 7900 XT, RX 7800 XT,
+#: RX 9060 XT, AI PRO R9700 ...) were not measured: they keep today's rule (plain unless `--mtp on`).
+VULKAN_LOOK_DEFAULT_CLASSES = (("gfx1201", 15.0, 20.0), ("gfx1030", 15.0, 20.0))     # (chip, at least GiB, under GiB)
+VULKAN_LOOK_DEFAULT_NAMES = ("9070 xt", "6900 xt")                                     # a card named so, when its chip is not given
+VULKAN_LOOK_FLAG = ["--spec", "1"]
+#: The run config's key: LOOK drafting is on for this start (setup and `strata launch` write it on such a card when drafting is not turned off and no DMTP5 shard drafts).  serve makes
+#: VULKAN_LOOK_FLAG from it at every start on the AMD Vulkan engine only (serve/nemochonk_kind.look_args); the app's Off ("mtp": false) wins.  Other engines never read it.
+LOOK_CONFIG_KEY = "nemochonk_look"
+VULKAN_LOOK_WORDS = ("lookup drafting is on by default on this card with the AMD Vulkan engine: no download, the answers stay the same "
+                     "(--mtp on adds DMTP-5 and downloads a 1 GiB file; --mtp off turns drafting off)")
+VULKAN_DRAFTING_SAID_OFF_WORDS = "drafting is off (--mtp on turns it on)"
+
+
+def vulkan_default_look(card: dict | None, vram_gib: float | None = None) -> bool:
+    """Does a start on the AMD Vulkan engine draft with LOOK alone (`--spec 1`) when nothing is said: only on the card classes where it was measured best (VULKAN_LOOK_DEFAULT_*: a 16 GB
+    gfx1201 or gfx1030 card, the RX 9070 XT and the RX 6900 XT).  Never on a card where DMTP-5 is the default (vulkan_default_dmtp5).  A card that is not known is off."""
+    if not isinstance(card, dict) or vulkan_default_dmtp5(card, vram_gib):
+        return False
+    name = str(card.get("name") or "").lower()
+    text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
+    vram = float(vram_gib) if vram_gib is not None else _card_vram(card)
+    classes = [c for c in VULKAN_LOOK_DEFAULT_CLASSES if c[0] in text]
+    if classes:
+        return vram is not None and any(lo <= vram < hi for _gfx, lo, hi in classes)
+    if "gfx" in text:
+        return False                                  # another chip
+    return any(n in name for n in VULKAN_LOOK_DEFAULT_NAMES) and (vram is None or any(lo <= vram < hi for _gfx, lo, hi in VULKAN_LOOK_DEFAULT_CLASSES))
+
+
 def vulkan_engine(components=None) -> bool:
     """Is the NemoChonk engine in use here the AMD Vulkan engine?  The package a start resolves: the chosen one (the pin; add-build pins it), else the newest released one (a local build is
     used only when chosen).  False when none is installed; never raises (as qwen4_family.vulkan_engine)."""

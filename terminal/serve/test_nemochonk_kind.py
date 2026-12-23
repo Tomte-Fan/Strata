@@ -307,6 +307,30 @@ class VulkanEngine(unittest.TestCase):
                     self.assertEqual(K.drafting_default_note(plain, list(self.PACK_ARGS), exe=exe), want)
             self.assertEqual(K.drafting_default_note({**plain, "mtp": False}, list(self.PACK_ARGS), exe=vk), "")        # the app's Off
 
+    def test_the_look_key_is_spec_1_on_the_vulkan_engine_only(self):
+        """LOOK drafting alone (nemochonk_family.LOOK_CONFIG_KEY, setup writes it on an RX 9070 XT / RX 6900 XT): `--spec 1` at every start on the Vulkan engine.  The app's Off ("mtp": false)
+        and the DMTP5 shard (which turns LOOK on with it) leave it out; a `--spec` the person wrote stays as it is; a stale one with no key goes.  The HIP engine never reads the key."""
+        import tempfile
+        from strata_control import nemochonk_family as F
+        look = {"args": list(self.PACK_ARGS), "backend": "hip", F.LOOK_CONFIG_KEY: True}
+        with tempfile.TemporaryDirectory() as td:
+            vk, hip = self.engine(td, "vulkan"), self.engine(td, "hip")
+            got, said = self.run_args(look, vk, self.RX6900, 16.0)
+            self.assertEqual(got, [*self.PACK_ARGS, "--spec", "1"])
+            self.assertFalse([c for c in said.call_args_list if "draft" in str(c).lower()])
+            self.assertEqual(self.run_args({**look, "mtp": False}, vk, self.RX6900, 16.0)[0], self.PACK_ARGS)                  # the app's Drafting Off: nothing drafts
+            got, _ = self.run_args({**look, "nemochonk_dmtp5": "C:/m/D.strata"}, vk, self.RX6900, 16.0)
+            self.assertEqual(got, [*self.PACK_ARGS, "--dmtp5", "C:/m/D.strata"])                                               # DMTP-5 drafts (with LOOK): no --spec
+            self.assertEqual(self.run_args({"args": [*self.PACK_ARGS, "--spec", "1"], "backend": "hip"}, vk, self.RX6900, 16.0)[0], self.PACK_ARGS)   # no key: no LOOK
+            mine = {**look, "mtp": False, "args": [*self.PACK_ARGS, "--spec", "0"], "user_args": ["--spec", "0"]}
+            self.assertEqual(self.run_args(mine, vk, self.RX6900, 16.0)[0], [*self.PACK_ARGS, "--spec", "0"])                  # the person's own word stays
+            for cfg in (look, {**look, "args": [*self.PACK_ARGS, "--spec", "1"]}):
+                with self.subTest(hip=cfg["args"]):
+                    got, _ = self.run_args(cfg, hip, self.RX6900, 16.0)
+                    self.assertEqual(got, cfg["args"])                                                                         # the HIP engine: the args as they are
+            gguf = {"args": ["--model", "C:/m/NemoChonk.gguf", "--ctx", "8192"], "backend": "hip", F.LOOK_CONFIG_KEY: True}
+            self.assertEqual(self.run_args(gguf, vk, self.RX6900, 16.0)[0], gguf["args"])                                      # a community GGUF: untouched
+
 
 class DraftingDefaultNote(unittest.TestCase):
     """0.2.35.1: a pack installed by 0.2.35 (no nemochonk_dmtp5 key) on a card that drafts by default (RTX 5090 / RTX PRO 6000 Blackwell / R9700) starts plain with one line; a drafting start keeps
