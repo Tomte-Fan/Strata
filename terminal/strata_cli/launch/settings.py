@@ -602,10 +602,19 @@ def _cards_unified(cards, vendor: str | None = None) -> bool:
 
 def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, unified: bool = False, vendor: str | None = None, cards=None) -> list[Notice]:
     """NemoChonk-Nano-95B-A7B: where the model will sit on this computer (strata_control/nemochonk_fit.py): one warning when part of it is read from the SSD or does not fit, the notes of a card of
-    another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error: recommend, never force."""
+    another make, and a plain line for a NemoChonk-only flag given to another model.  Never an error (recommend, never force), but for one thing the engine cannot do: a GSQ-RCO GGUF build named
+    (--model or --model-path) on the AMD Vulkan engine, which reads only the .strata builds (nemochonk_family.VULKAN_GSQ_WORDS)."""
     out: list[Notice] = []
     if s.family != "nemochonk":
         return out
+    try:
+        from strata_control import nemochonk_family
+        named = next((str(m) for m in (s.model, s.model_path) if m and (nemochonk_family.is_gsqrco_build(str(m)) or nemochonk_family.is_gsqrco_path(str(m)))), None)
+        if named and str(vendor or "").lower() == "amd" and nemochonk_family.vulkan_engine():
+            return [Notice("error", f"NemoChonk-Nano-95B-A7B {nemochonk_family.build_of_file(named) or named}: {nemochonk_family.VULKAN_GSQ_WORDS}.",
+                           "Choose Compact or Ultra (--model Compact), or return to the released engine: strata components use newest.")]
+    except Exception:                                         # noqa: BLE001 - not knowing the engine: the checks below
+        pass
     try:
         from strata_control import nemochonk_family, nemochonk_fit
         build = str(s.model) if str(s.model) in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD

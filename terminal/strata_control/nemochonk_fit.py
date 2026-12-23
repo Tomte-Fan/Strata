@@ -660,7 +660,10 @@ def recommend_gsqrco(cards, ram_gib: float, *, unified: bool = False, mac: bool 
 
 def recommend(cards, ram_gib: float, *, unified: bool = False, mac: bool = False, include_gsqrco: bool = False, **kw) -> str:
     """The build this PC should get: Ultra (the better one) when it fits with at most RECOMMEND_SSD_GIB read from the SSD and at least RECOMMEND_RAM_MARGIN_GIB of free RAM headroom left
-    whenever Ultra uses host RAM; otherwise Compact (or the best-fitting GSQ-RCO build when `include_gsqrco=True`)."""
+    whenever Ultra uses host RAM; otherwise Compact (or the best-fitting GSQ-RCO build when `include_gsqrco=True`, never on the AMD Vulkan engine (`vulkan=True`): it reads only the .strata builds,
+    F.VULKAN_GSQ_WORDS)."""
+    if kw.get("vulkan"):
+        include_gsqrco = False
     if mac:
         kw.setdefault("backend", "metal")                # a Mac is judged by the Metal rule (the whole pack must fit the pool): a 64 GB Mac is recommended Compact, not an Ultra its row says does not fit
     ultra = plan("Ultra", cards, ram_gib, unified=unified, mac=mac, **kw)

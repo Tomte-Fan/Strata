@@ -465,6 +465,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine) if str(a) != "--serve"]
+    model = next((args[i + 1] for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if nemochonk_family.is_gsqrco_path(model) and vulkan_engine(exe):
+        # the AMD Vulkan engine reads the .strata packs only: a GSQ-RCO GGUF build would stop it at the file, so the start says why instead (nemochonk_family.VULKAN_GSQ_WORDS)
+        raise SystemExit(f"[strata] NemoChonk-Nano-95B-A7B: {nemochonk_family.VULKAN_GSQ_WORDS}. Install Compact or Ultra, or return to the released engine: strata components use newest.")
     if "--pool-workers" in args:
         pw_val = None
         out_args: list[str] = []

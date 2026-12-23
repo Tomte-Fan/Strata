@@ -56,6 +56,21 @@ export const isNemochonkGsqrcoPath = path => {
 };
 export const NEMOCHONK_TITLE = 'NemoChonk-Nano-95B-A7B';
 export const NEMOCHONK_COMPONENT = 'strata-nemochonk';
+/** The AMD Vulkan engine reads only the .strata packs (Ultra, Compact), not the GSQ-RCO GGUF builds (mirrors nemochonk_family.VULKAN_GSQ_WORDS; the host test pins the two). */
+export const NEMOCHONK_VULKAN_GSQ_WORDS = 'the AMD Vulkan engine reads the .strata builds (Ultra, Compact); the GSQ-RCO GGUF builds need the HIP engine';
+/** The backend of the NemoChonk engine in use (Control's engine status: the shape row of component strata-nemochonk), e.g. 'vulkan'; null when it is not known.  The run config says "hip" for the
+ *  Vulkan engine too. */
+export const nemochonkEngineBackend = engine => {
+  const row = Array.isArray(engine?.shapes) ? engine.shapes.find(s => s?.component === NEMOCHONK_COMPONENT) : null;
+  return row?.backend ? String(row.backend).toLowerCase() : null;
+};
+/** The plain sentence a Load gets when the run config names a GSQ-RCO GGUF build and the NemoChonk engine is the AMD Vulkan one (it would stop at the file); null for every other build and engine. */
+export const nemochonkVulkanGsqRefusal = (config, engineBackend) => {
+  if (String(engineBackend ?? '').toLowerCase() !== 'vulkan') return null;
+  const args = (Array.isArray(config?.args) ? config.args : []).map(String), at = args.indexOf('--model');
+  if (at < 0 || at + 1 >= args.length || !isNemochonkGsqrcoPath(args[at + 1])) return null;
+  return `${NEMOCHONK_TITLE}: ${NEMOCHONK_VULKAN_GSQ_WORDS}. Install Compact or Ultra, or return to the released engine (Settings > Engine).`;
+};
 /** The run config's keys for the two shards (nemochonk_family.DMTP5_CONFIG_KEY / VISION_CONFIG_KEY). */
 export const NEMOCHONK_DMTP5_KEY = 'nemochonk_dmtp5';
 export const NEMOCHONK_VISION_KEY = 'nemochonk_vision';
