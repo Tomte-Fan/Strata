@@ -262,10 +262,37 @@ METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"
 METAL_NO_DRAFTING_WORDS = "drafting is off (--mtp on turns it on; it needs the 1 GiB DMTP5 file)"
 METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
 #: The AMD Vulkan engine (engine/vulkan/nemochonk, `strata-nemochonk` added with `strata components add-build ... --backend vulkan`): the same --serve line protocol and flags as the HIP
-#: engine; it reads NO pictures yet (INFO images=0: serve answers a picture with a 400) and has no DMTP-5 drafting (off by default everywhere but the Mac).  On it, a start plans no Vision shard.
+#: engine; it reads NO pictures yet (INFO images=0: serve answers a picture with a 400).  On it, a start plans no Vision shard.
 VULKAN_NO_PICTURES_WORDS = "pictures are not on the AMD Vulkan engine yet"
-#: ... and no DMTP-5 drafter: 0.2.36 drafts by default on an RDNA4 card (nemochonk_fit.default_drafting), which the Vulkan engine cannot do.  On it nothing drafts and no DMTP5 file is fetched.
-VULKAN_NO_DRAFTING_WORDS = "drafting (DMTP-5) is not on the AMD Vulkan engine yet"
+#: ... and it drafts with DMTP-5 since engine/vulkan/nemochonk round 2 (vk0237/nc2, 2026-12-22): `--dmtp5 FILE`, the same DMTP5 shard as the HIP engine, turns on LOOK + DMTP-5 drafting for greedy
+#: requests (sampled requests decode plain).  Its verify windows give the plain decode's bits, so a drafted answer is the plain answer: the same tokens as plain decode on the RX 7900 XTX and the
+#: RX 6900 XT (12-22, dev md5, ident T=2..8 and server runs) and on the RX 9070 XT (round 1).  The HIP engine's drafting is not bit-identical; this one is.  The engine loads the drafter before it
+#: sizes its expert pool, so serve holds no drafter room beside it (nemochonk_kind.memory_args).
+#: `--mtp on` turns it on on any card with this engine; `--mtp off` (the app's Drafting Off) leaves it out.  ON BY DEFAULT only where it was measured faster, by this rule: agent and conversation
+#: turns faster AND no other phase more than 1 % slower than plain decode.  Server decode tok/s after the first token, plain -> --dmtp5, rig, 2026-12-22 (round-2 tester, averages of 2 and 3 runs):
+#:   RX 7900 XTX (gfx1100, 24 GB): chat 98.85 -> 100.6, sampled 94.1 -> 93.5 (-0.6 %), conversation 96.0 -> 171.4, regenerate 96.15 -> 151.5, stop-r 87.3 -> 112.4, stop-f 99.85 -> 98.9 (-0.9 %),
+#:     long prompt 93.1 -> 141.1: ON (a cold first prompt of a server run loses about 7 %).
+#:   RX 6900 XT (gfx1030): chat 58.8 -> 58.35, sampled 57.3 -> 56.7, conversation 56.5 -> 82.45, stop-f 59.15 -> 58.05 (-1.9 %): off by default (its DMTP-5 gate sits on its threshold).
+#:   RX 9070 XT (gfx1201): not measured in round 2 (round 1: greedy chat 68.6 -> 64.1): off by default.
+#: So the default is on for a gfx1100 card with VULKAN_DRAFT_DEFAULT_MIN_VRAM_GIB or more (the RX 7900 XTX; the Radeon Pro W7800 / W7900 are the same chip with more memory and were not measured).
+VULKAN_DRAFT_DEFAULT_GFX = ("gfx1100",)
+VULKAN_DRAFT_DEFAULT_NAMES = ("7900 xtx",)
+VULKAN_DRAFT_DEFAULT_MIN_VRAM_GIB = 23.0
+VULKAN_DRAFTING_WORDS = "drafting (DMTP-5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
+VULKAN_DRAFTING_OFF_WORDS = "drafting (DMTP-5) is off by default on this card with the AMD Vulkan engine (--mtp on turns it on; it downloads a 1 GiB file)"
+
+
+def vulkan_default_dmtp5(card: dict | None, vram_gib: float | None = None) -> bool:
+    """Does a start on the AMD Vulkan engine draft with DMTP-5 when nothing is said: only on the card class where it was measured faster (VULKAN_DRAFT_DEFAULT_*: a gfx1100 card with 24 GB,
+    the RX 7900 XTX).  A card that is not known is off."""
+    if not isinstance(card, dict):
+        return False
+    name = str(card.get("name") or "").lower()
+    text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
+    if not (any(g in text for g in VULKAN_DRAFT_DEFAULT_GFX) or any(n in name for n in VULKAN_DRAFT_DEFAULT_NAMES)):
+        return False
+    vram = float(vram_gib) if vram_gib is not None else _card_vram(card)
+    return vram is not None and vram >= VULKAN_DRAFT_DEFAULT_MIN_VRAM_GIB
 
 
 def vulkan_engine(components=None) -> bool:
