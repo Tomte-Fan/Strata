@@ -284,14 +284,21 @@ void Engine::load(const Opts& op) {
         for (size_t r = 0; r < order.size(); ++r) seed_rank[static_cast<size_t>(order[r])] = static_cast<int>(r);
         const size_t chunk_sz = 1u << 30;
         uint8_t* cur_chunk = nullptr;
-        size_t used = 0, cap = 0;
+        size_t used = 0, cap = 0, chunk_alloc = 0;
         const size_t bud = static_cast<size_t>(budget * 1073741824.0);
         for (int i : order) {
             const size_t bb = ents[i].body_bytes;
             if (pool_bytes + bb > bud) continue;
             if (!cur_chunk || used + bb > cap) {
-                cap = std::max(chunk_sz, bb);
+                // A whole GiB chunk past the free VRAM is cut to what is left of the budget (+1 MiB for the slabs' 16-byte alignment).
+                // Whole chunks went up to 1 GiB past the budget: RX 9070 XT, reserve 0.6, an 8.38 GiB pool in 9 GiB with 8.98 GiB free.
+                // The server then used 15.91 of 15.92 GiB of VRAM, and when another program held some, about 1 GiB of ours went to GTT
+                // (the conversation phase 100.4 tok/s against 108.9 when it fit).  Where a whole chunk fits (RX 7900 XTX, RX 6900 XT at
+                // reserve 0.6) the pool is as before.
+                const bool whole = fg <= 0 || chunk_alloc + chunk_sz <= static_cast<size_t>(fg * 1073741824.0);
+                cap = std::max(whole ? chunk_sz : std::min(chunk_sz, bud - pool_bytes + (static_cast<size_t>(1) << 20)), bb);
                 try { cur_chunk = dalloc<uint8_t>(cap); } catch (...) { break; }
+                chunk_alloc += cap;
                 used = 0;
             }
             exp_dev[i] = cur_chunk + used;
