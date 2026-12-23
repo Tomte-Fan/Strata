@@ -299,6 +299,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             if (e.cache_check_wanted()) e.cache_check(spec_req ? "greedy request start" : "sampled request start");
             if (best) {
                 ckpt_restore(e, *best, mtp_resume);
+                e.pp_fresh = false;  // (no prompt-end admissions: Engine::pp_fresh)
                 reused = static_cast<int>(best->toks.size());
                 const_cast<Ckpt*>(best)->used = ++clock;
                 live.resize(static_cast<size_t>(reused));  // KV beyond the resume point is about to be overwritten

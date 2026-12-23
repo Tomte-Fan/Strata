@@ -241,7 +241,8 @@ public:
     uint8_t *rf1_d = nullptr, *rf2_d = nullptr;
     size_t tiles_cap = 0;
     struct Pool* pool = nullptr;
-    void stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done);
+    // dst (not null): slab i goes to dst[i] when that is not null (a decode cache slot: Engine::pp_admit), else to its scratch slot
+    void stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done, const std::vector<uint8_t*>* dst = nullptr);
     std::vector<gpu::Event> ev_round, ev_copy_round;  // prefill MoE: per round, its kernels done / its expert copies done
     gpu::Event ev_dec = nullptr;                      // decode MoE: the staged misses landed
     size_t scratch_bytes = 0;
@@ -287,6 +288,29 @@ public:
     gpu::Event ev_flush[kFlushEv] = {};  // the decode step's mid-step submits (one event per submit point of the step)
     void init_cache();
     void promote_step();
+    // PROMPT-END ADMISSIONS (NCVK_PP_ADMIT=K, 0: off; 80 by default): the last chunk of a prompt admits up to K of each MoE layer's missed
+    // experts into the decode cache: the last row's experts first, then the ones more of the chunk's last pp_admit_rows rows used.  Their
+    // slabs are copied over PCIe into a cache slot instead of a scratch slot (the copy the prompt makes anyway), the prompt's products read
+    // them there.  The answer's first decode steps route much as the prompt's last rows did; without it they miss and copy those experts
+    // over PCIe again
+    int pp_admit = 80;
+    int pp_admit_rows = 32;             // (NCVK_PP_ADMIT_ROWS) the candidates: the experts of the chunk's last rows
+    int pp_admit_pct = 50;              // (NCVK_PP_ADMIT_PCT) the victims: among the oldest this percent of the layer's slots
+    bool pp_admit_now = false;          // this prompt chunk is the last one: its MoE layers admit
+    // only a prompt read from position 0 (reset sets it; the server clears it when it resumes from a checkpoint): a resumed conversation's
+    // answer runs on the experts its last answer left in the cache.  RX 9070 XT, --spec 1, admitting on resumed prompts too: a 4-turn
+    // conversation 109.0-109.2 -> 108.4-108.9 tok/s, regenerate 98.6-99.1 -> 97.5-98.5 (2026-12-23)
+    bool pp_fresh = true;
+    long n_pp_admitted = 0;
+    // a cache slot for expert g (layer slot * 512 + id): the next LRU slot of its size that the current tick has not used and that is free
+    // or holds an expert of g's own layer not in `busy` (the experts of that layer the running chunk reads); its old expert goes back to RAM.
+    // Null: none
+    uint8_t* take_slot(int g, const std::vector<std::vector<int32_t>>* busy);
+    int adm_layer = -1;  // take_slot's victim list: for this layer, tick and slot size
+    uint64_t adm_tick = 0;
+    uint32_t adm_bytes = 0;
+    std::vector<int> adm_victims;
+    size_t adm_vi = 0;
     size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
     int n_ram = 0;
     std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null

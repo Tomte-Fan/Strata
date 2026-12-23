@@ -14,7 +14,7 @@ namespace ncvk {
 
 // Copy the slabs of `slots` (pair: scratch slot index, expert entry) from the mapped pack into pinned memory (thread pool) and enqueue the
 // pinned -> VRAM copies on the copy queue; `done` is the event of the last copy.
-void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done) {
+void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done, const std::vector<uint8_t*>* dst) {
     if (slots.empty()) return;
     const double t0 = now_s();
     // experts of the RAM tier are copied to VRAM straight from pinned RAM; the others are read from the mapped pack into pinned staging first
@@ -25,9 +25,11 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
         std::memcpy(pin[s.first], sec4 + s.second->body_off, s.second->body_bytes);
     });
     static const bool fake = std::getenv("NCVK_FAKE_STAGE") != nullptr;  // timing experiment only: skip the copies (wrong output)
-    for (const auto& s : slots) {
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const auto& s = slots[i];
         const uint8_t* src = exp_host[s.second - ents.data()];
-        if (!fake) qc.memcpy(scratch[s.first], src ? src : pin[s.first], s.second->body_bytes);
+        uint8_t* to = dst && (*dst)[i] ? (*dst)[i] : scratch[s.first];
+        if (!fake) qc.memcpy(to, src ? src : pin[s.first], s.second->body_bytes);
         ++(src ? n_ram_hit : n_disk_hit);
     }
     gpu::event_record(done, qc.s);
@@ -202,6 +204,27 @@ void Engine::moe_layer(int lid, int Tn) {
         std::vector<Tile> t1, t2;
         std::vector<int> r_rs(rounds.size()), r_re(rounds.size()), r_t1b(rounds.size()), r_t1e(rounds.size());
         std::vector<std::vector<std::pair<int, const ExpertEntry*>>> r_stage(rounds.size());
+        std::vector<std::vector<uint8_t*>> r_dst(rounds.size());
+        // PROMPT-END ADMISSIONS (Engine::pp_admit): which missed experts go into a cache slot (the last row's first, then by rows)
+        std::vector<uint8_t> admit_e;
+        if (pp_admit_now && !mis.empty()) {
+            admit_e.assign(512, 0);
+            std::vector<int> cand;
+            for (int j = 0; j < 10; ++j) {
+                const int e = idx[static_cast<size_t>(Tn - 1) * 10 + j];
+                if (!exp_dev[slot * 512 + e] && !admit_e[e]) { admit_e[e] = 1; cand.push_back(e); }
+            }
+            // then the experts of the chunk's last pp_admit_rows rows, by how many of those rows use them (a long prompt's other rows: no)
+            std::vector<int> nt(512, 0), rest;
+            for (int t = std::max(0, Tn - pp_admit_rows); t < Tn; ++t)
+                for (int j = 0; j < 10; ++j) ++nt[idx[static_cast<size_t>(t) * 10 + j]];
+            for (int e : mis) if (!admit_e[e] && nt[e] > 0) rest.push_back(e);
+            std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) { return nt[a] > nt[b]; });
+            cand.insert(cand.end(), rest.begin(), rest.end());
+            if (static_cast<int>(cand.size()) > pp_admit) cand.resize(static_cast<size_t>(pp_admit));
+            std::fill(admit_e.begin(), admit_e.end(), 0);
+            for (int e : cand) admit_e[e] = 1;
+        }
         rows_all.reserve(static_cast<size_t>(Tn) * 10); pos_all.reserve(static_cast<size_t>(Tn) * 10);
         for (size_t r = 0; r < rounds.size(); ++r) {
             r_rs[r] = static_cast<int>(rows_all.size());
@@ -213,8 +236,11 @@ void Engine::moe_layer(int lid, int Tn) {
                 if (r == 0) slab = exp_dev[slot * 512 + e];
                 else {
                     const int sl = static_cast<int>((r - 1) % 2) * kBank + si++;
-                    slab = scratch[sl];
+                    uint8_t* to = !admit_e.empty() && admit_e[e] ? take_slot(slot * 512 + e, &byexp) : nullptr;
+                    if (to) ++n_pp_admitted;
+                    slab = to ? to : scratch[sl];
                     r_stage[r].push_back({sl, en});
+                    r_dst[r].push_back(to);
                 }
                 const int row0 = static_cast<int>(rows_all.size());
                 const int R = static_cast<int>(byexp[e].size());
@@ -286,7 +312,7 @@ void Engine::moe_layer(int lid, int Tn) {
                 gpu::event_synchronize(ev_copy_round[r - 2]);
                 gpu::stream_wait_event(qc.s, ev_round[r - 2]);
             }
-            stage_slots(r_stage[r], ev_copy_round[r]);
+            stage_slots(r_stage[r], ev_copy_round[r], &r_dst[r]);
         };
         issue_copy(1);
         launch_round(0);

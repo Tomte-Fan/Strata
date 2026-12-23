@@ -555,6 +555,7 @@ void Engine::alloc_spec() {
 
 void Engine::reset() {
     past = 0;
+    pp_fresh = true;
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
     for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
     q.wait();
@@ -871,6 +872,8 @@ static void trace_state(Engine& E, int lid, int Tn, const char* what) {
 
 void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
     if (n > 1 && !vexact) loan_take(kLoanPrompt);  // a prompt chunk: its rows back from the cache
+    pp_admit_now = pp_admit > 0 && pp_fresh && want_logits && n > 1 && !vexact && ed_h && uniform_flags;
+    if (pp_admit_now) ++tick_no;  // (the admitted slots: not victims of this prompt's later layers)
     if (!vexact) kv_need(past + n);
     q.memcpy(ids_d, ids, n * 4);
     const Tensor& te = T("tok_embeddings.weight");
@@ -1086,6 +1089,9 @@ void Engine::init_cache() {
     }
     if (gpu::event_create(&ev_hist) != gpu::kSuccess) throw std::runtime_error("event creation failed");
     max_promote = std::getenv("NCVK_PROMOTE_MAX") ? std::atoi(std::getenv("NCVK_PROMOTE_MAX")) : nring;
+    pp_admit = std::getenv("NCVK_PP_ADMIT") ? std::max(0, std::atoi(std::getenv("NCVK_PP_ADMIT"))) : 80;
+    pp_admit_rows = std::getenv("NCVK_PP_ADMIT_ROWS") ? std::max(1, std::atoi(std::getenv("NCVK_PP_ADMIT_ROWS"))) : 32;
+    pp_admit_pct = std::getenv("NCVK_PP_ADMIT_PCT") ? std::clamp(std::atoi(std::getenv("NCVK_PP_ADMIT_PCT")), 0, 100) : 50;
     std::fprintf(stderr, "[ncvk] decode expert cache: %zu slots in %zu size classes, up to %d admissions a step\n", slots.size(), lru.size(), max_promote);
 }
 
@@ -1498,6 +1504,51 @@ void Engine::promote_step() {
     }
     n_promoted += admitted;
     if (o.prof) { prof.t["promote_host"] += now_s() - t0; prof.n["promote_host"] += 1; }
+}
+
+uint8_t* Engine::take_slot(int g, const std::vector<std::vector<int32_t>>* busy) {
+    if (!ed_h || exp_slot[g] >= 0) return nullptr;
+    auto it = lru.find(ents[g].body_bytes);
+    if (it == lru.end()) return nullptr;
+    const int layer = g / 512;
+    if (adm_layer != layer || adm_tick != tick_no || adm_bytes != ents[g].body_bytes) {
+        // the victims of this layer's admissions, oldest first: free slots and slots of this layer's experts that the chunk does not read
+        // (an expert of another layer may be one that a later layer of this prompt chunk would have hit)
+        adm_layer = layer; adm_tick = tick_no; adm_bytes = ents[g].body_bytes;
+        // and only the oldest pp_admit_pct percent of the layer's slots: the newer ones hold the last answer's experts (a regenerated
+        // answer reads them again)
+        adm_victims.clear(); adm_vi = 0;
+        int n_layer = 0;
+        for (const auto& v : it->second) { const int gv = slots[v.second].expert; if (gv >= 0 && gv / 512 == layer) ++n_layer; }
+        const int old_n = n_layer * pp_admit_pct / 100;
+        int seen = 0;
+        for (const auto& v : it->second) {
+            if (v.first >= tick_no || static_cast<int>(adm_victims.size()) >= pp_admit) break;
+            const int gv = slots[v.second].expert;
+            if (gv >= 0 && gv / 512 == layer && ++seen > old_n) break;
+            if (gv < 0 || (gv / 512 == layer && exp_host[gv] && !(busy && !(*busy)[static_cast<size_t>(gv % 512)].empty())))
+                adm_victims.push_back(v.second);
+        }
+    }
+    if (adm_vi >= adm_victims.size()) return nullptr;
+    const int s = adm_victims[adm_vi++];
+    Slot& sl = slots[s];
+    it->second.erase({sl.last, s});
+    const int gv = sl.expert;
+    if (gv >= 0) {
+        exp_dev[gv] = nullptr;
+        exp_slot[gv] = -1;
+        ed_h[gv].ptr = addr(exp_host[gv]);
+        ed_h[gv].vram = 0;
+    }
+    sl.expert = g;
+    sl.last = tick_no;
+    it->second.insert({tick_no, s});
+    exp_slot[g] = s;
+    exp_dev[g] = sl.ptr;
+    ed_h[g].ptr = addr(sl.ptr);
+    ed_h[g].vram = 1;
+    return sl.ptr;
 }
 
 int32_t Engine::next_token_greedy() {
