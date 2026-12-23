@@ -23,7 +23,7 @@ const NOTE = 'NemoChonk-Nano-95B-A7B has no engine for an AMD card on windows-x8
 /** one row as nemochonk_fit_row writes it */
 const row = (over = {}) => ({ tier: 'B', tier_word: 'hybrid', placement: { vram_gb: 7.4, ram_gb: 40.1, ssd_gb: 0 }, mode: 'ram_vram_zero_ssd', words: 'hot experts on the card, the rest in RAM', recommended: true, unified: false, context: 131072,
   warnings: [], feasible: true, need_more_gb: 0, vision: true, dmtp5: true, kv: 'bf16', elastic: false, resident_pct: 38, backend: 'cuda', mac: false, no_card: false, cards: 1, shipped: true, backend_words: null,
-  vision_words: 'Pictures: read on the processor (needs ~1.6 GiB RAM)', vision_device: 'cpu', vision_ram_gib: 1.62, drafting_words: null, ...over });
+  vision_words: 'Pictures: read on the processor (needs ~1.6 GiB RAM)', vision_device: 'cpu', vision_ram_gib: 1.62, drafting_words: null, look: false, ...over });
 const size = (model, over = {}, nemo = {}) => ({ id: `nemochonk-${model.toLowerCase()}`, model, about: '', download_gb: model === 'Ultra' ? 50.7 : 38.2, ram_needed_gb: 16, experts_gb: 40, memory_gb: 50, fit_gb: 50, on_this_pc: null, installed: false, images: true, nemochonk: row(nemo), ...over });
 const family = sizes => ({ family: 'nemochonk', title: 'NemoChonk-Nano-95B-A7B', about: '', experimental: false, images: true, sizes });
 const offered = family([size('Ultra'), size('Compact', {}, { recommended: false, tier: 'C', mode: 'cross_tier_ssd' })]);
