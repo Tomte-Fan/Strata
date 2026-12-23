@@ -578,7 +578,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         # auto-drafting must never prevent a requested context from fitting when plain mode fits
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
-                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card)
+                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, vulkan=vulkan)
     if (not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
             and resident_pct * ENGINE_RESIDENT_FACTOR >= 100.0 * F.DRAFT_MIN_RESIDENT):
         # a plain start that keeps 40 % of the experts in VRAM turns the engine's speculative decoding on, whose state history is allocated after READY; with pictures on the card the engine's
@@ -612,7 +612,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         warnings.append(f"The engine uses two cards at most: the {MAX_GPUS} biggest are used.")
     if refused:
         warnings.append(F.DRAFT_NOT_ON_THIS_CARD_WORDS)
-    return {"build": build, "format": "gguf" if is_gsq else "strata", "trunk_gib": round(trunk_gib(build), 2), "embd_ram_gib": round(embd_ram, 2),
+    out = {"build": build, "format": "gguf" if is_gsq else "strata", "trunk_gib": round(trunk_gib(build), 2), "embd_ram_gib": round(embd_ram, 2),
             "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
             "dmtp5": use_dmtp5, "dmtp5_refused": refused, "vram_hold_gib": round(hold, 2), "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2),
             "vision_words": (F.METAL_NO_PICTURES_WORDS if backend == "metal" else vision_words(vdev, bool(vision))), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
@@ -620,6 +620,10 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
             "ram_budget_gib": F.pinned_ram_gib(experts, ram, ram_available_gib, profile=profile, user_reserve_gib=ram_reserve_gib, extra_gib=vision_ram + embd_ram) if not unified else 0.0,
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
             "words": words, "warnings": warnings, "unified": bool(unified), "cards": used_cards, "source": "table"}
+    if vulkan:                                        # the AMD Vulkan engine: LOOK drafting alone (`--spec 1`, no file) where it is the card's default and DMTP-5 does not draft
+        out["look_default"] = bool(discrete and F.vulkan_default_look(card, _total_vram_gib(card) or used_cards[0]))      # (the card itself: not the person's budget of it, nor what a desktop leaves free)
+        out["look"] = bool(out["look_default"] and not use_dmtp5 and word != "off")
+    return out
 
 
 def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: float, experts: float, fits: bool, need_more: float, *, discrete: bool, unified: bool, cards: int = 1) -> str:
@@ -735,8 +739,17 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     memory_args = [x for pair in ((f["vram_gib"], f"{cap:g}") if cap and not vram_budget_gib else (), (f["vram_gib1"], f"{cap1:g}") if cap1 else (), (f["ram_gib"], f"{float(ram_arg):g}") if ram_arg is not None else ()) for x in pair]
     out = {**p, "args": args, "memory_args": memory_args, "mode": pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
     out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flag for
+    if vulkan:                                        # LOOK drafting alone on the AMD Vulkan engine (the config key nemochonk_family.LOOK_CONFIG_KEY; serve writes `--spec 1` from it): the card's
+        out["look"] = bool(p.get("look") or (p.get("look_default") and p["dmtp5"] and not use_dmtp5))      # default, or `--mtp on` there without the shard
     out["engine"] = "ncx"
     return out
+
+
+def default_look(gpus: list[dict], *, unified: bool = False) -> bool:
+    """On the AMD Vulkan engine: would a start with nothing said draft with LOOK alone (`--spec 1`, no file): the lead card is one where it was measured best
+    (nemochonk_family.vulkan_default_look: the RX 9070 XT and RX 6900 XT class).  Never on a unified-memory PC or with no card."""
+    lead = max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)
+    return bool(not unified and lead is not None and F.vulkan_default_look(lead, _total_vram_gib(lead) or _vram_gib(lead)))
 
 
 def default_drafting(build: str, gpus: list[dict], ram_gib: float, *, backend: str = "cuda", unified: bool = False, vision: bool = True, ctx: int = F.DEFAULT_CONTEXT,
@@ -747,7 +760,7 @@ def default_drafting(build: str, gpus: list[dict], ram_gib: float, *, backend: s
         return bool(F.DEFAULT_DMTP5_METAL)
     lead = max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)
     if vulkan:
-        if unified or not gpus or lead is None or not F.vulkan_default_dmtp5(lead, _vram_gib(lead)):
+        if unified or not gpus or lead is None or not F.vulkan_default_dmtp5(lead, _total_vram_gib(lead) or _vram_gib(lead)):
             return False
         try:
             return bool(plan(build if build in F.MODEL_FILES else F.DEFAULT_BUILD, [_vram_gib(g) for g in gpus], ram_gib, ctx=ctx, vision=vision, backend=backend, card=lead, vulkan=True)["dmtp5"])
