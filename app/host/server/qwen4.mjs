@@ -318,9 +318,25 @@ function qwen4PlacedGpus(config, hardware) {
   const matched = gpus.filter(g => g && placement.includes(g.index));
   return matched.length ? matched : gpus.filter(g => g && g.usable !== false);
 }
-export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, config = null) => {
+/** The AMD Vulkan engine keeps this much video memory free by itself when no number is given (engine/src/program/generate.cpp kVkAutoReserveMib): its driver's own allocations are not in what
+ *  the engine counts, and on an RX 9070 XT less left the draft head evicted to system memory.  The engine applies it on every card, with or without a display, and a number on the command line
+ *  replaces it.  So on that engine the app sends a number only where its own rule asks for more (1536 on a <= 16 GB display card); a smaller number (1024 under "work" above 16 GB) is not sent,
+ *  so the engine's 1280 stays.  The person's own number is sent as it is.  Mirrors serve/qwen4_kind.py VULKAN_AUTO_RESERVE_MIB. */
+export const QWEN4_VULKAN_AUTO_RESERVE_MIB = 1280;
+/** The backend of the Qwen4 engine in use (Control's engine status: the shape row of component strata-q4-lite), e.g. 'vulkan' for the AMD Vulkan engine; null when it is not known.
+ *  A run config says "hip" for the Vulkan engine too, so the config's backend cannot tell them apart. */
+export const qwen4EngineBackend = engine => {
+  const row = Array.isArray(engine?.shapes) ? engine.shapes.find(s => s?.component === 'strata-q4-lite') : null;
+  return row?.backend ? String(row.backend).toLowerCase() : null;
+};
+export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, config = null, engineBackend = null) => {
   const user = Number(userMib);
   if (userMib !== null && userMib !== undefined && Number.isFinite(user) && user > 0) return Math.round(user);
+  const mib = qwen4DisplayReserveMib(profile, hardware, config);
+  const vulkan = String(engineBackend ?? '').toLowerCase() === 'vulkan' || String(config?.backend ?? '').toLowerCase() === 'vulkan';
+  return vulkan && mib <= QWEN4_VULKAN_AUTO_RESERVE_MIB ? 0 : mib;
+};
+function qwen4DisplayReserveMib(profile, hardware, config) {
   const backend = String(config?.backend ?? '').toLowerCase();
   if (backend === 'metal') return 0;
   const placed = qwen4PlacedGpus(config, hardware);
@@ -332,13 +348,14 @@ export const qwen4VramReserveMib = (profile, userMib = null, hardware = null, co
   if (String(profile ?? '').toLowerCase() === 'work') {
     return minVram !== null && minVram > 16 ? QWEN4_VRAM_RESERVE_WORK_LARGE_MIB : QWEN4_VRAM_RESERVE_WORK_MIB;
   }
-  if (backend === 'hip' && minVram !== null && minVram <= 16) {
+  if ((backend === 'hip' || backend === 'vulkan') && minVram !== null && minVram <= 16) {
     return QWEN4_VRAM_RESERVE_WORK_MIB;
   }
   return 0;
-};
-/** The args of a Qwen4 run config for a Load (userMib: the settings field, MiB): the q4-lite `--vram-reserve` out, and the resolved reserve as `--vram-reserve-mib`. */
-export function qwen4VramReserveArgs(config, profile, userMib = null, hardware = null) {
+}
+/** The args of a Qwen4 run config for a Load (userMib: the settings field, MiB; engineBackend: qwen4EngineBackend of Control's engine status): the q4-lite `--vram-reserve` out, and the resolved
+ *  reserve as `--vram-reserve-mib`. */
+export function qwen4VramReserveArgs(config, profile, userMib = null, hardware = null, engineBackend = null) {
   const list = [];
   const args = (Array.isArray(config?.args) ? config.args : []).map(String);
   for (let i = 0; i < args.length; i++) {
@@ -346,7 +363,7 @@ export function qwen4VramReserveArgs(config, profile, userMib = null, hardware =
     list.push(args[i]);
   }
   const hasUser = userMib !== null && userMib !== undefined && Number.isFinite(Number(userMib)) && Number(userMib) > 0;
-  const mib = qwen4VramReserveMib(profile, userMib, hardware, config);
+  const mib = qwen4VramReserveMib(profile, userMib, hardware, config, engineBackend);
   if (!(mib > 0) || String(config?.backend ?? '').toLowerCase() === 'metal') return list;
   const at = list.indexOf(QWEN4_VRAM_RESERVE_FLAG);
   if (at >= 0 && at + 1 < list.length && !list[at + 1].startsWith('--')) {

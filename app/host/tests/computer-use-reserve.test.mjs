@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { QWEN4_VRAM_RESERVE_WORK_MIB, QWEN4_VRAM_RESERVE_FLAG, QWEN4_STALE_VRAM_RESERVE_FLAG, qwen4VramReserveMib, qwen4VramReserveArgs, qwen4RamReserveArgs } from '../server/qwen4.mjs';
+import { QWEN4_VRAM_RESERVE_WORK_MIB, QWEN4_VRAM_RESERVE_FLAG, QWEN4_STALE_VRAM_RESERVE_FLAG, QWEN4_VULKAN_AUTO_RESERVE_MIB, qwen4VramReserveMib, qwen4VramReserveArgs, qwen4RamReserveArgs, qwen4EngineBackend } from '../server/qwen4.mjs';
 import { withRamReserve, ramKeepGib } from '../server/native-resources.mjs';
 import { LING32_VRAM_RESERVE_WORK_GIB, LING32_RAM_BUDGET_WORK_FRACTION, LING32_BUDGET_FLAGS, ling32ReserveArgs } from '../server/ling32.mjs';
 
@@ -61,6 +61,42 @@ test('Leave room for my work applies RAM reserve and display-aware --vram-reserv
   assert.equal(value(qwen4VramReserveArgs({ ...gguf, backend: 'hip' }, 'performance', null, rx9070), '--vram-reserve-mib'), '1536', '#10791: RX 9070 HIP auto-fit upgrades 512 MiB to 1536 MiB');
 });
 
+test('the AMD Vulkan engine keeps 1280 MiB by itself: the app sends a number there only when its rule asks for more, or the person set one; every other engine is unchanged', () => {
+  assert.equal(QWEN4_VULKAN_AUTO_RESERVE_MIB, Number(/constexpr int kVkAutoReserveMib = (\d+);/.exec(engine)[1]), 'the engine\'s own number (generate.cpp kVkAutoReserveMib)');
+  const engineStatus = backend => ({ version: '0.1.90', backend: 'hip', shapes: [{ shape: 'q4_lite', component: 'strata-q4-lite', usable: true, version: '0.1.90', backend }] });
+  assert.equal(qwen4EngineBackend(engineStatus('vulkan')), 'vulkan');
+  assert.equal(qwen4EngineBackend(engineStatus('hip')), 'hip');
+  assert.equal(qwen4EngineBackend({ backend: 'vulkan', shapes: [{ component: 'strata-nemochonk', backend: 'vulkan' }] }), null, 'another shape\'s engine says nothing about Qwen4\'s');
+  assert.equal(qwen4EngineBackend(null), null);
+  const big = { gpus: [{ index: 0, vram_gb: 24 }] };
+  const small = { gpus: [{ index: 0, vram_gb: 16 }] };
+  const headless = { gpus: [{ index: 0, vram_gb: 16, drives_display: false }] };
+  const amd = { ...gguf, backend: 'hip' };                                     // a run config says "hip" for the Vulkan engine too
+  assert.equal(qwen4VramReserveMib('work', null, big, amd, 'vulkan'), 0, 'work on a 24 GB card: 1024 is under the engine\'s 1280, so none is sent');
+  assert.equal(qwen4VramReserveMib('performance', null, big, amd, 'vulkan'), 0);
+  assert.equal(qwen4VramReserveMib('work', null, headless, amd, 'vulkan'), 0, 'a card without a display: the engine\'s 1280');
+  assert.equal(qwen4VramReserveMib('work', null, small, amd, 'vulkan'), 1536, 'a 16 GB display card: more than 1280, sent');
+  assert.equal(qwen4VramReserveMib('performance', null, small, amd, 'vulkan'), 1536);
+  assert.equal(qwen4VramReserveMib('performance', null, small, { ...gguf, backend: 'vulkan' }), 1536, 'a config that says "vulkan" itself');
+  assert.equal(qwen4VramReserveMib('work', 1024, big, amd, 'vulkan'), 1024, 'the person\'s own number is sent as it is');
+  assert.equal(qwen4VramReserveMib('work', null, big, amd, 'hip'), 1024, 'the HIP engine: as before');
+  assert.equal(qwen4VramReserveMib('work', null, big, amd), 1024, 'no engine known: as before');
+  // the launch copy: on the Vulkan engine the args are left as they are (serve leaves setup's 512 out at the start: serve/qwen4_kind.without_vulkan_low_reserve)
+  assert.deepEqual(qwen4VramReserveArgs(amd, 'work', null, big, 'vulkan'), amd.args);
+  assert.equal(value(qwen4VramReserveArgs(amd, 'work', null, small, 'vulkan'), '--vram-reserve-mib'), '1536');
+  assert.equal(value(qwen4VramReserveArgs(amd, 'work', null, big, 'hip'), '--vram-reserve-mib'), '1024', 'the HIP engine: as before');
+  for (const [route, cfg] of Object.entries(qwen4Routes)) {
+    for (const profile of ['work', 'performance']) {
+      for (const hardware of [big, small, headless, hw]) {
+        for (const userMib of [null, 3000]) {
+          assert.deepEqual(qwen4VramReserveArgs(cfg, profile, userMib, hardware, 'hip'), qwen4VramReserveArgs(cfg, profile, userMib, hardware), `${route} / ${profile}: a non-Vulkan engine changes nothing`);
+          assert.deepEqual(qwen4VramReserveArgs(cfg, profile, userMib, hardware, null), qwen4VramReserveArgs(cfg, profile, userMib, hardware));
+        }
+      }
+    }
+  }
+});
+
 test('strata-q4-lite\'s --vram-reserve is taken out of every Qwen4 launch; the person\'s own number goes in as --vram-reserve-mib', () => {
   for (const [route, cfg] of Object.entries(qwen4Routes)) {
     const stale = { ...cfg, args: [...cfg.args, QWEN4_STALE_VRAM_RESERVE_FLAG, '2048'] };
@@ -94,7 +130,7 @@ test('Ling: Work turns the reserve into the engine\'s budgets (the card less 2 G
 
 test('the Load applies them to the launch copy of the run config only', () => {
   const control = read('server/native-control.mjs');
-  assert.match(control, /if\(isQwen4\(launch\)&&Array\.isArray\(launch\.args\)\)launch\.args=qwen4VramReserveArgs\(launch,args\.resourceProfile,launch\.vram_reserve_mib,snapshot\.hardware\);/);
+  assert.match(control, /if\(isQwen4\(launch\)&&Array\.isArray\(launch\.args\)\)launch\.args=qwen4VramReserveArgs\(launch,args\.resourceProfile,launch\.vram_reserve_mib,snapshot\.hardware,qwen4EngineBackend\(snapshot\.engine\)\);/);
   assert.match(control, /if\(isLing32\(launch\)&&Array\.isArray\(launch\.args\)\)launch\.args=ling32ReserveArgs\(launch,args\.resourceProfile,snapshot\.hardware\);/);
   assert.match(control, /qwen4RamReserveArgs\(launch,args\.resourceProfile/);
   assert.match(control, /const launch=withRamReserve\(cfg,ramReserve\(\)\.gib\);/);

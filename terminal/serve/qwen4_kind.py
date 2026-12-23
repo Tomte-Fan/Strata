@@ -525,7 +525,48 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     from serve import kqp_default
     args = args + kqp_default.lookup_args(cfg, args, announce=announce)       # a single chat on a wide-window (W>8) CUDA package gets the 8-row build's --lookup-max-t 12 (serve/kqp_default.py)
+    args = without_vulkan_low_reserve(cfg, args, exe, announce=announce)
     return with_windows_vram_rule(cfg, args, announce=announce)
+
+
+# ---- the AMD Vulkan engine: the video memory it keeps free by itself ----
+#: The AMD Vulkan engine keeps this much video memory free when no --vram-reserve-mib is given (engine/src/program/generate.cpp kVkAutoReserveMib): its driver's own allocations are not in what
+#: the engine counts, and with less the draft head was moved to system memory on an RX 9070 XT.  A number on the command line replaces it, so the 512 that setup writes for the GGUF builds
+#: (qwen4_family.GGUF_RUN_ARGS) would leave the card 768 MiB shorter than the engine's own rule.  app/host/server/qwen4.mjs QWEN4_VULKAN_AUTO_RESERVE_MIB mirrors it.
+VULKAN_AUTO_RESERVE_MIB = 1280
+VULKAN_RESERVE_NOTE = ("the AMD Vulkan engine keeps {auto} MiB of video memory free by itself, so the {mib} MiB that setup wrote is left out "
+                       "(`--vram-reserve-mib N` in this model's options sets a number)")
+
+
+def _persons_vram_reserve(cfg: dict) -> bool:
+    """Did the person set the video memory to keep free: `--vram-reserve-mib` among their own options (user_args), or the run config's `vram_reserve_mib` (the app's "GPU memory for other apps")
+    unless it is the number the app itself wrote (`ui_reserve_applied`)?"""
+    from strata_control import user_args
+    if "--vram-reserve-mib" in user_args.capture(cfg or {}):
+        return True
+    key, applied = (cfg or {}).get("vram_reserve_mib"), (cfg or {}).get("ui_reserve_applied")
+    return key is not None and str(key) != "" and (applied is None or str(key) != str(applied))
+
+
+def without_vulkan_low_reserve(cfg: dict, args: list, exe=None, *, on_vulkan: bool | None = None, announce: bool = True) -> list:
+    """`args` without the `--vram-reserve-mib 512` that setup wrote for a GGUF build (qwen4_family.GGUF_VRAM_RESERVE_MIB) when the engine is the AMD Vulkan one: the engine then keeps its own
+    VULKAN_AUTO_RESERVE_MIB.  Any other number, and a number the person set, stay; every other engine is unchanged.  `exe`: the program that starts (drafting.qwen4_on_vulkan)."""
+    from strata_control import qwen4_family
+    flag = "--vram-reserve-mib"
+    out = [str(a) for a in args]
+    if flag not in out[:-1] or out[out.index(flag) + 1].strip() != str(qwen4_family.GGUF_VRAM_RESERVE_MIB):
+        return args
+    if str((cfg or {}).get("backend") or "cuda").lower() not in ("hip", "vulkan") or _persons_vram_reserve(cfg):
+        return args
+    if on_vulkan is None:
+        from strata_control import drafting
+        on_vulkan = drafting.qwen4_on_vulkan(exe)
+    if not on_vulkan:
+        return args
+    at = out.index(flag)
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {VULKAN_RESERVE_NOTE.format(auto=VULKAN_AUTO_RESERVE_MIB, mib=out[at + 1])}", flush=True)
+    return out[:at] + out[at + 2:]
 
 
 # ---- a Windows PC and the GGUF build: video memory and RAM the system keeps (#8413) ----
