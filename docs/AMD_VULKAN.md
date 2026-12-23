@@ -186,6 +186,11 @@ prompts of 100 to 3,900 tokens, the next-token distribution differs from HIP's b
 same top token in 19 of 22. HIP against itself, with the prompt in 512-token pieces, differs by 0.32 (8 prompts). Only
 the Compact file was tested; Balanced and Ultra were not.
 
+The Qwen4 engine keeps 1,280 MiB of video memory free on every card (below that, the draft layer was pushed out of
+video memory on a 24 GB card that also drives a display, and decode got slower). Strata never asks it for less: the app
+passes a larger number when its own rule wants more (1,536 MiB on a 16 GB card that drives a display) and no number
+otherwise, and serve drops the 512 MiB that setup writes for the GGUF builds. A number you set yourself is kept as it is.
+
 ### NemoChonk-Nano-95B-A7B
 
 NemoChonk has an engine program of its own, `strata-nemochonk`, as on the other backends. Build it with the switch
