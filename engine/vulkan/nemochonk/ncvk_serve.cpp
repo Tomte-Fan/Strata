@@ -99,24 +99,45 @@ size_t lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
     return i;
 }
 
-// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
-int sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+// host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p).  A logit that is not finite counts as
+// -1e30 and a row whose weights sum to zero or to no number takes its top candidate (ncx_sample's rule).  The sort orders infinities and
+// never prefers a NaN found past its first NC entries (it compares false both ways), so the row itself is sorted unless a NaN is among
+// those entries or a candidate is not finite; only then a cleaned copy is sorted again.  A row of finite logits goes as before (a
+// separate pass over the row to find a NaN cost 0.07 ms a token on the CPU of this machine)
+int sample(const std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
-    std::vector<int> idx(lg.size());
-    for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
-    std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return lg[static_cast<size_t>(a)] > lg[static_cast<size_t>(b)]; });
     int n = NC;
     if (top_k > 0) n = std::min(n, top_k);
+    std::vector<int> idx(row.size());
+    auto top = [&](const std::vector<float>& l) {
+        for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
+        std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return l[static_cast<size_t>(a)] > l[static_cast<size_t>(b)]; });
+    };
+    bool bad = false;
+    for (int i = 0; i < NC; ++i) bad |= !std::isfinite(row[static_cast<size_t>(i)]);
+    if (!bad) {
+        top(row);
+        for (int i = 0; i < n; ++i) bad |= !std::isfinite(row[static_cast<size_t>(idx[static_cast<size_t>(i)])]);
+    }
+    std::vector<float> clean;
+    if (bad) {
+        clean = row;
+        for (float& v : clean) if (!std::isfinite(v)) v = -1e30f;
+        top(clean);
+    }
+    const std::vector<float>& lg = bad ? clean : row;
     std::vector<double> p(static_cast<size_t>(n));
     const double mx = lg[static_cast<size_t>(idx[0])];
     double sum = 0;
     for (int i = 0; i < n; ++i) { p[static_cast<size_t>(i)] = std::exp((lg[static_cast<size_t>(idx[static_cast<size_t>(i)])] - mx) / temp); sum += p[static_cast<size_t>(i)]; }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
     for (auto& v : p) v /= sum;
     int keep = n;
     if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[static_cast<size_t>(i)] < min_p * p[0]) { keep = i; break; } }
     if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (c >= top_p) { keep = i + 1; break; } } }
     double tot = 0;
     for (int i = 0; i < keep; ++i) tot += p[static_cast<size_t>(i)];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
     const double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
     double c = 0;
     for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (r <= c) return idx[static_cast<size_t>(i)]; }
