@@ -32,6 +32,7 @@ struct MtpState {
     int topk = 6, hot = 64, W = 8192, max_depth = 3, scratch_rows = 128, head_base = 32768;
     float dcut = 0.35f;
     bool exp_rot = false;          // (NCVK_MTP_EXP_ROT=1, a test) the hot experts' inputs rotated as the shard's expert flags say
+    bool any_rot = false;          // some loaded experts (not MXFP4: all experts loaded) have FWHT flags: their rows are rotated per expert
     // how many drafts go into the window (policy 1, the default; NCVK_MTP_POLICY=0: the dcut cut alone): the k of the chain that gives the
     // most tokens a millisecond, (1 + sum of the chances that drafts 0..j-1 are all accepted) / (the window's time for k + 1 rows); k = 0
     // is a plain step.  The chance of a draft comes from its probability through a table per tenth of probability (a start from the
@@ -102,6 +103,7 @@ struct MtpState {
     // scratch (scratch_rows rows for the catch-up batch, one row for a draft step)
     float *emb = nullptr, *pe = nullptr, *ph = nullptr, *u0e = nullptr, *u0 = nullptr, *xat = nullptr, *kb = nullptr, *vb = nullptr, *rot = nullptr;
     float *qb = nullptr, *ao = nullptr, *mix = nullptr, *u1 = nullptr, *xsc = nullptr, *xff = nullptr, *glog = nullptr, *zin = nullptr, *eo = nullptr, *zn = nullptr;
+    float* zinr = nullptr;         // the rotated zin (any_rot)
     float *routed = nullptr, *shh = nullptr, *sho = nullptr, *wts = nullptr, *hexp = nullptr;
     int32_t* idx = nullptr;
     MultiItem* items = nullptr;

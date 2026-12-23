@@ -103,10 +103,18 @@ void mtp_step(Engine& E, MtpState& m, int d, const float* h_in, float* h_out, in
     mtp_router(q, m.glog, m.router_bias, m.res_mask, m.idx, m.wts, 1, m.topk, 3.16f);
     lin(E, m, m.down, m.xsc, m.zin, 1);
     if (m.exp_rot) fwht128(q, m.zin, 768 / 128);
-    mtp_items(q, m.idx, m.dir, m.items, m.zin, m.hexp, m.eo, m.topk);
+    if (m.any_rot) {  // (all experts loaded) the experts with FWHT flags read rotated rows, the MXFP4 ones the raw rows
+        q.memcpy(m.zinr, m.zin, 768 * 4);
+        fwht128(q, m.zinr, 768 / 128);
+    }
+    mtp_items(q, m.idx, m.dir, m.items, m.zin, m.hexp, m.eo, m.topk, m.any_rot ? m.zinr : nullptr);
     gemv_multi(q, m.items, m.topk, 4096, 768);
     relu2(q, m.hexp, static_cast<size_t>(m.topk) * 4096);
     if (m.exp_rot) fwht128(q, m.hexp, static_cast<size_t>(m.topk) * (4096 / 128));
+    if (m.any_rot) {
+        q.memcpy(m.hexp + static_cast<size_t>(m.topk) * 4096, m.hexp, static_cast<size_t>(m.topk) * 4096 * 4);
+        fwht128(q, m.hexp + static_cast<size_t>(m.topk) * 4096, static_cast<size_t>(m.topk) * (4096 / 128));
+    }
     gemv_multi(q, m.items + m.topk, m.topk, 768, 4096);
     mtp_combine_rms(q, m.eo, m.wts, m.zn, 1, m.topk, kEps);
     lin(E, m, m.up, m.zn, m.routed, 1);
@@ -249,6 +257,15 @@ bool mtp_load(Engine& E, const std::string& path) {
     auto* mp = new MtpState;
     MtpState& m = *mp;
     auto envi = [](const char* n, int d) { const char* e = std::getenv(n); return e ? std::atoi(e) : d; };
+    {
+        // all 512 experts of the shard (top-10, as the trained block) on a card of 22 GiB or more, as ncx (default_mtp_hot_experts); else the 64
+        // hottest MXFP4 ones with a top-6 router over them.  NCVK_MTP_HOT sets the number (512: all)
+        gpu::DeviceProp dp{};
+        const size_t vram = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.totalGlobalMem : 0;
+        m.hot = envi("NCVK_MTP_HOT", vram >= (static_cast<size_t>(22) << 30) ? 512 : m.hot);
+        m.hot = std::max(10, std::min(512, m.hot));
+        if (m.hot >= 512) m.topk = 10;
+    }
     m.topk = std::max(1, std::min(10, envi("NCVK_MTP_TOPK", m.topk)));
     m.exp_rot = envi("NCVK_MTP_EXP_ROT", 0) != 0;
     m.policy = envi("NCVK_MTP_POLICY", m.policy);
@@ -324,32 +341,48 @@ bool mtp_load(Engine& E, const std::string& path) {
         std::iota(order.begin(), order.end(), 0);
         std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return pk.experts[static_cast<size_t>(a)].p_hit > pk.experts[static_cast<size_t>(b)].p_hit; });
         std::vector<int> keep;
+        const bool all = m.hot >= 512;
         for (int e : order) {
             const ncx::Expert& x = pk.experts[static_cast<size_t>(e)];
-            if (static_cast<int>(keep.size()) < m.hot && x.c1 == ncx::C_MXFP4 && x.c2 == ncx::C_MXFP4 && (!g_multi_lc || x.w2off % 8 == 0)) keep.push_back(e);
+            if (all || (static_cast<int>(keep.size()) < m.hot && x.c1 == ncx::C_MXFP4 && x.c2 == ncx::C_MXFP4 && (!g_multi_lc || x.w2off % 8 == 0)))
+                keep.push_back(e);
         }
         if (keep.size() < static_cast<size_t>(m.topk)) throw std::runtime_error("fewer MXFP4 experts than top-k");
+        // each expert's w2 at an offset of a multiple of 8 bytes in the arena (the lane-contiguous GEMV reads it so)
         size_t tot = 0;
-        std::vector<size_t> offs(keep.size());
-        for (size_t k = 0; k < keep.size(); ++k) { offs[k] = tot; tot += (pk.experts[static_cast<size_t>(keep[k])].bytes + 255u) & ~size_t(255); }
-        std::vector<ExpDev> dir(512, ExpDev{});
-        std::vector<uint8_t> mask(512, 0), hb(tot, 0);
+        std::vector<size_t> offs(keep.size()), w2o(keep.size());
         for (size_t k = 0; k < keep.size(); ++k) {
             const ncx::Expert& x = pk.experts[static_cast<size_t>(keep[k])];
-            if (!pk.pread_all(hb.data() + offs[k], x.off, x.bytes)) throw std::runtime_error("hot expert read failed");
+            offs[k] = tot;
+            w2o[k] = (static_cast<size_t>(x.w2off) + 7u) & ~size_t(7);
+            tot += (w2o[k] + (x.bytes - x.w2off) + 255u) & ~size_t(255);
+        }
+        std::vector<ExpDev> dir(512, ExpDev{});
+        std::vector<uint8_t> mask(512, 0), hb(tot, 0), one;
+        for (size_t k = 0; k < keep.size(); ++k) {
+            const ncx::Expert& x = pk.experts[static_cast<size_t>(keep[k])];
+            one.resize(x.bytes);
+            if (!pk.pread_all(one.data(), x.off, x.bytes)) throw std::runtime_error("hot expert read failed");
+            std::memcpy(hb.data() + offs[k], one.data(), x.w2off);
+            std::memcpy(hb.data() + offs[k] + w2o[k], one.data() + x.w2off, x.bytes - x.w2off);
         }
         m.exp_arena = E.dalloc_loan(tot, hb.data(), Engine::kLoanDraftStep);
         for (size_t k = 0; k < keep.size(); ++k) {
             const ncx::Expert& x = pk.experts[static_cast<size_t>(keep[k])];
             ExpDev& d = dir[static_cast<size_t>(keep[k])];
             d.ptr = addr(m.exp_arena + offs[k]);
-            d.w2_off = x.w2off;
+            d.w2_off = static_cast<uint32_t>(w2o[k]);
             d.w1_code = x.c1;
             d.w2_code = x.c2;
+            // FWHT flags as the trunk's experts (ncvk_engine.cpp): none on an MXFP4 matrix (as ncx's drafter)
+            d.rot1 = ((x.flags & 1) && x.c1 != ncx::C_MXFP4) ? 1 : 0;
+            d.rot2 = ((x.flags & 2) && x.c2 != ncx::C_MXFP4) ? 1 : 0;
+            if (d.rot1 || d.rot2) m.any_rot = true;
             d.vram = 1;
-            d.bytes = x.bytes;
+            d.bytes = static_cast<uint32_t>(w2o[k] + (x.bytes - x.w2off));
             mask[static_cast<size_t>(keep[k])] = 1;
         }
+        if (m.exp_rot) m.any_rot = false;
         m.n_hot = static_cast<int>(keep.size());
         m.dir = E.dalloc<ExpDev>(512);
         m.res_mask = E.dalloc<uint8_t>(512);
@@ -435,7 +468,8 @@ bool mtp_load(Engine& E, const std::string& path) {
     m.qb = E.dalloc<float>(4096); m.ao = E.dalloc<float>(4096); m.mix = E.dalloc<float>(D); m.u1 = E.dalloc<float>(D);
     m.xsc = E.dalloc<float>(D); m.xff = E.dalloc<float>(D); m.glog = E.dalloc<float>(512); m.zin = E.dalloc<float>(768);
     m.eo = E.dalloc<float>(10 * 768); m.zn = E.dalloc<float>(768); m.routed = E.dalloc<float>(D);
-    m.shh = E.dalloc<float>(4096); m.sho = E.dalloc<float>(D); m.wts = E.dalloc<float>(10); m.hexp = E.dalloc<float>(10 * 4096);
+    m.shh = E.dalloc<float>(4096); m.sho = E.dalloc<float>(D); m.wts = E.dalloc<float>(10); m.hexp = E.dalloc<float>(20 * 4096);
+    m.zinr = E.dalloc<float>(768);
     m.idx = E.dalloc<int32_t>(10); m.items = E.dalloc<MultiItem>(20);
     m.h_prev = E.dalloc<float>(D);
     m.outs = E.dalloc<float>(static_cast<size_t>(MtpState::kMaxDepth) * D);
@@ -450,9 +484,9 @@ bool mtp_load(Engine& E, const std::string& path) {
     E.q.wait();
     m.loaded = true;
     E.mtp = mp;
-    std::fprintf(stderr, "[ncvk] DMTP-5 drafter loaded: %d hot MXFP4 experts (top-%d), head %d + %d exact rows, INT8 window W=%d, depth %d, dcut %.2f, "
+    std::fprintf(stderr, "[ncvk] DMTP-5 drafter loaded: %d %s experts (top-%d), head %d + %d exact rows, INT8 window W=%d, depth %d, dcut %.2f, "
                          "%.1f MiB of VRAM, in %.1fs\n",
-                 m.n_hot, m.topk, m.head_base, MtpState::kCtx, m.W, m.max_depth, m.dcut, (E.tracked_bytes - tracked0) / 1048576.0, now_s() - t0);
+                 m.n_hot, m.hot >= 512 ? "(all)" : "hot MXFP4", m.topk, m.head_base, MtpState::kCtx, m.W, m.max_depth, m.dcut, (E.tracked_bytes - tracked0) / 1048576.0, now_s() - t0);
     if (m.gate_on)
         std::fprintf(stderr, "[ncvk] DMTP-5 gain gate: window times start from the %s table (T2 = %.2f plain steps), the gate starts %s\n", m.card,
                      m.cw0[2] / m.cw0[1], m.gain < 0 ? "closed" : "open");

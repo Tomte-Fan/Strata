@@ -152,8 +152,9 @@ struct MtpRes { int32_t tok; float prob, logit; int32_t row; };  // a draft: tok
 static_assert(sizeof(MtpRes) == 16);
 // top-K of the 512 experts the mask marks (null: all), weights renormalised x scale
 void mtp_router(Stream q, const float* logits, const float* bias, const uint8_t* mask, int32_t* idx, float* w, int N, int K, float scale);
-// the K expert products' items of token 0 (w1 then w2) from the drafter's expert directory
-void mtp_items(Stream q, const int32_t* idx, const ExpDev* dir, MultiItem* items, const float* zin, float* h, float* eo, int K);
+// the K expert products' items of token 0 (w1 then w2) from the drafter's expert directory; zin_rot (not null): the rotated zin, read by
+// the experts with rot1; those with rot2 read the rotated copy of their hidden row at h + (K + j) * 4096
+void mtp_items(Stream q, const int32_t* idx, const ExpDev* dir, MultiItem* items, const float* zin, float* h, float* eo, int K, const float* zin_rot = nullptr);
 // N rows of K / V into the INT8 window at rows (pos + t) & (W - 1)
 void mtp_ring_append(Stream q, const float* k, const float* v, int8_t* kc, int8_t* vc, float* ks, float* vs, int pos, int N, int W);
 // attention of N query rows (q_pos = pos + t) over the window, nsplit splits (<= 32) and their combine
