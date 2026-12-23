@@ -1,8 +1,9 @@
 #pragma once
 // ncvk_spec.hpp - speculative greedy decoding on the Vulkan NemoChonk engine: the drafters and the cycle around Engine::verify.
-// Two drafters, as the SYCL engine's mtp_spec_cycle (ncsy_mtp.cpp): LOOK, the 4/5-gram lookup (when the last 4 tokens appeared before in the
+// Two drafters, as the SYCL engine's mtp_spec_cycle (ncsy_mtp.cpp): LOOK, the lookup (when the answer's last tokens appeared before in the
 // prompt or the answer, the tokens that followed them there are the drafts; it pays where the answer copies text, an agent turn that
-// repeats a file), tried first; else the DMTP-5 drafter (ncvk_mtp.hpp, the .strata shard) when it is loaded.
+// repeats a file), tried first; else the DMTP-5 drafter (ncvk_mtp.hpp, the .strata shard) when it is loaded.  LOOK takes the longest earlier
+// match and as many of its tokens as the time model (LookModel) finds worth a window (NCVK_LOOK=1: the 4/5-gram lookup of the SYCL engine).
 #include "ncvk_engine.hpp"
 
 #include <cstdint>
@@ -10,15 +11,66 @@
 
 namespace ncvk {
 
+// LOOK's time and acceptance model (version 2): it lives as long as the program, so the requests of a server share what it learned.
+//   - the time of a plain step (cw[1], a moving average) and of a window of T rows: a line A + B (T - 1) fitted to the windows' times
+//     (decayed sums; two points of the card's start table cw0, scaled by the plain step, weigh as one window each).  A line, not a table
+//     a size: a window's time is mostly its expert misses, which grow with its rows, and one size's few noisy times made the model pick
+//     5-row windows in a long copied run where 8 rows paid more (RX 9070 XT, long2);
+//   - the chance that LOOK draft j is accepted when drafts 0..j-1 were, by the length of the match it came from (bins of match length) and j:
+//     decayed counts with a prior (a long run of copied text goes on: the later drafts of a window are accepted more often than the first).
+// A LOOK window takes the number of drafts k that gives the most tokens a millisecond, (1 + q0 + q0 q1 + .. + q0 .. q(k-1)) / cw[k + 1],
+// and only when that beats a plain step (1 / cw[1]) by `margin`.
+struct LookModel {
+    static constexpr int kBins = 5;
+    bool init = false;
+    double cw[Engine::kHistSlots + 1] = {}, cw0[Engine::kHistSlots + 1] = {};
+    int seen[Engine::kHistSlots + 1] = {};
+    double sw = 0, sx = 0, sxx = 0, sy = 0, sxy = 0;  // decayed sums of the windows' (T - 1, ms)
+    double acc[kBins][Engine::kHistSlots] = {}, dr[kBins][Engine::kHistSlots] = {};
+    double margin = 0.03;
+    mutable uint32_t n_choose = 0;
+    const char* card = "default";
+    void start(const char* dev_name);
+    double t_of(int T) const;
+    void note_window(int T, double ms);
+    static int bin(int L) { return L < 5 ? 0 : L < 8 ? 1 : L < 14 ? 2 : L < 32 ? 3 : 4; }
+    double q(int b, int j = 0) const;
+    void note(int b, int k, int n_acc);
+    // the best k of 1..avail for a draft of the bin b (0: a plain step pays more)
+    int choose(int b, int avail) const;
+};
+LookModel& look_model();
+
 struct Look {
     static constexpr uint32_t kMask = 65535;  // 64K hash slots
     bool on = true;
+    // version 1 (NCVK_LOOK=1): the 4/5-gram drafter of the SYCL engine
     std::vector<int32_t> htab;                 // hash of 4 tokens -> the last position p (the 4-gram ends at p and token p + 1 exists)
     std::vector<int32_t> toks;                 // the prompt and the answer so far
+    // version 2 (the default): the longest earlier match of the answer's tail.  Three tables (the tail's last 3, 5 and 8 tokens), each slot
+    // keeps the 4 latest positions p where such an n-gram ended (token p + 1 exists); the match of a candidate is how many tokens before p
+    // equal the tokens before the tail's end (up to 64); the longest wins (of matches of 24 tokens or more: the one with more tokens after
+    // it, up to the drafts wanted), the latest of equal ones.  The match of the last window
+    // (cur_end, moved by the tokens committed since) is a candidate too.  At least min_match tokens (NCVK_LOOK_MIN, 3).
+    static constexpr int kWays = 4, kTabs = 3, kMaxMatch = 64;
+    static constexpr int kGram[kTabs] = {3, 5, 8};
+    int version = 2, min_match = 3;
+    std::vector<int32_t> tab[kTabs];           // [(kMask + 1) * kWays] positions, -1 empty; the next way to write: the slot's head
+    std::vector<uint8_t> head[kTabs];
+    int cur_end = -1;
+    size_t cur_sz = 0;
+    int last_len = 0;                          // the match length of the last propose (version 2), for the model's bin
     void reset(const int32_t* prompt, int n);
     void append(const int32_t* t, int n);
-    // up to max_k drafts after y_cur (the last token of toks): up to 3 on a 4-gram match, up to 7 when the 5-gram matches too; stops before EOS
-    int propose(int32_t y_cur, int max_k, int32_t* out) const;
+    // up to max_k drafts after y_cur (the last token of toks), stops before EOS.  Version 1: up to 3 on a 4-gram match, up to 7 when the
+    // 5-gram matches too.  Version 2: the continuation of the longest match, as many as LookModel::choose pays for (all of them, up to
+    // max_k, when model is null)
+    int propose(int32_t y_cur, int max_k, int32_t* out, const LookModel* model = nullptr);
+    int propose1(int32_t y_cur, int max_k, int32_t* out) const;
+    int match(int& len, int want) const;       // version 2: the end p of the best match (-1: none), its length (want: drafts wanted)
+
+private:
+    void index2(size_t p);                     // version 2: the n-grams that end at p
 };
 
 struct SpecStats {
