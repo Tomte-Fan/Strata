@@ -11,6 +11,7 @@ import { build } from 'esbuild';
 import {
   NEMOCHONK_MODELS, NEMOCHONK_GSQRCO_MODELS, NEMOCHONK_ALL_MODELS, NEMOCHONK_GSQRCO_FILES, NEMOCHONK_GSQRCO_SIZES, NEMOCHONK_GSQRCO_RELEASED,
   isNemochonkGsqrcoPath, nemochonkIsPack, nemochonkPictureArgs, nemochonkVisionSync, isNemochonkInstance,
+  NEMOCHONK_VULKAN_GSQ_WORDS, nemochonkEngineBackend, nemochonkVulkanGsqRefusal,
 } from '../server/nemochonk.mjs';
 
 const root = join(import.meta.dirname, '..');
@@ -105,4 +106,24 @@ test('no staging URLs exist in App NemoChonk modules', () => {
     readFileSync(join(root, 'src', 'lib', 'nemochonk-pictures.ts'), 'utf8')
   ).toLowerCase();
   assert.ok(!combined.includes('huggingface.co/'), 'hardcoded HF repo URL must not appear in App modules');
+});
+
+test('the AMD Vulkan engine reads only the .strata packs: a Load of a GSQ-RCO GGUF build there is refused in words, every other engine and build is unchanged', () => {
+  assert.equal(NEMOCHONK_VULKAN_GSQ_WORDS, /^VULKAN_GSQ_WORDS = "([^"]+)"$/m.exec(python)[1], 'the words mirror nemochonk_family.VULKAN_GSQ_WORDS');
+  const status = backend => ({ backend: 'hip', shapes: [{ shape: 'q4_lite', component: 'strata-q4-lite', backend: 'hip' }, { shape: 'nemochonk', component: 'strata-nemochonk', usable: true, backend }] });
+  assert.equal(nemochonkEngineBackend(status('vulkan')), 'vulkan');
+  assert.equal(nemochonkEngineBackend(status('hip')), 'hip');
+  assert.equal(nemochonkEngineBackend({ shapes: [{ component: 'strata-q4-lite', backend: 'vulkan' }] }), null, 'another shape says nothing about NemoChonk\'s engine');
+  assert.equal(nemochonkEngineBackend(null), null);
+  const gsq = { arch: 'nemochonk', exe: 'component:strata-nemochonk', backend: 'hip', args: ['--model', `/m/${NEMOCHONK_GSQRCO_FILES['GSQ-RCO-IQ3_S']}`, '--ctx', '65536'] };
+  const pack = { ...gsq, args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Compact.strata', '--ctx', '65536'] };
+  const legacy = { ...gsq, args: ['--model', '/m/NemoChonk-Nano-95B-A7B-Preview-Q4_K_M.gguf', '--ctx', '65536'] };
+  const no = nemochonkVulkanGsqRefusal(gsq, 'vulkan');
+  assert.ok(no && no.includes(NEMOCHONK_VULKAN_GSQ_WORDS), no);
+  for (const backend of ['hip', 'cuda', 'sycl', 'metal', null, undefined]) assert.equal(nemochonkVulkanGsqRefusal(gsq, backend), null, String(backend));
+  assert.equal(nemochonkVulkanGsqRefusal(pack, 'vulkan'), null, 'a .strata pack loads on the Vulkan engine');
+  assert.equal(nemochonkVulkanGsqRefusal(legacy, 'vulkan'), null, 'not a GSQ-RCO build: not this rule');
+  assert.equal(nemochonkVulkanGsqRefusal({ arch: 'nemochonk' }, 'vulkan'), null);
+  const control = readFileSync(join(root, 'server', 'native-control.mjs'), 'utf8');
+  assert.match(control, /if\(isNemochonk\(cfg\)\)\{const no=nemochonkVulkanGsqRefusal\(cfg,nemochonkEngineBackend\(snapshot\.engine\)\);if\(no\)throw new Error\(no\);\}/, 'the Load refuses before the engine starts');
 });
