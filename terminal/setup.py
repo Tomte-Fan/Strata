@@ -8736,8 +8736,9 @@ def own_path_config(cfg: dict) -> bool:
 
 
 def nemochonk_mtp_of_config(cfg: dict) -> str | None:
-    """The --mtp word a NemoChonk run config was written with: "on" with the DMTP5 key, else "off".  On the AMD Vulkan engine no drafter is the engine's limit, not the person's
-    word: without the key and without the app's Off ("mtp": false) it is None (nothing said), so a refresh does not save the engine's limit as the person's Off."""
+    """The --mtp word a NemoChonk run config was written with: "on" with the DMTP5 key, else "off".  On the AMD Vulkan engine no drafter is the engine's default on most cards
+    (nemochonk_family.vulkan_default_dmtp5) or an engine from before it drafted, not the person's word: without the key and without the app's Off ("mtp": false) it is None
+    (nothing said), so a refresh does not save that as the person's Off."""
     if cfg.get(nemochonk_family.DMTP5_CONFIG_KEY):
         return "on"
     if cfg.get("mtp") is not False and str(cfg.get("backend") or "").strip().lower() == "hip" and nemochonk_family.vulkan_engine():
@@ -17191,12 +17192,12 @@ def nemochonk_ram_available_gib(ram_gib: float) -> float | None:
     return min(float(free), float(ram_gib)) if ram_gib else float(free)
 
 
-def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None, no_drafting=False) -> dict:
+def nemochonk_plan(a, build, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path=None, vision_path=None, backend="cuda", card=None, ram_available_gib=None, vulkan=False) -> dict:
     """The plan of a NemoChonk start (strata_control/nemochonk_fit.py launch_plan): placement words and numbers, and the engine arguments the engine parses.  The model path is added by the caller.
-    `no_drafting`: the engine cannot draft (the AMD Vulkan engine): planned with DMTP-5 off, whatever the person's --mtp says."""
+    `vulkan`: the AMD Vulkan engine, planned with its own drafting rule (nemochonk_fit.dmtp5_wanted_vulkan: the person's --mtp, else on only where it was measured faster)."""
     return nemochonk_fit.launch_plan(build, cards, ram_gib, backend=backend, ctx=ctx, kv=nemochonk_kv(a), tier=getattr(a, "tier", None) or "auto", unified=unified, mac=mac, vision=vision,
-                                     vision_device_choice=getattr(a, "vision_mode", None) or getattr(a, "vision", None), dmtp5="off" if no_drafting else getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
-                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib)
+                                     vision_device_choice=getattr(a, "vision_mode", None) or getattr(a, "vision", None), dmtp5=getattr(a, "mtp", None), dmtp5_path=dmtp5_path, vision_path=vision_path, vram_budget_gib=getattr(a, "vram_budget_gib", None) or None,
+                                     cpu_threads=getattr(a, "cpu_coexec", None) or None, card=card if isinstance(card, dict) else None, ram_available_gib=ram_available_gib, vulkan=vulkan)
 
 
 def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
@@ -17223,11 +17224,9 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         if vision and getattr(a, "vision", None) not in (None, "auto"):
             warn(f"{nemochonk_family.VULKAN_NO_PICTURES_WORDS}: the model answers text only")
         vision = False
-        if nemochonk_fit.dmtp5_word(getattr(a, "mtp", None)) == "on":
-            warn(f"{nemochonk_family.VULKAN_NO_DRAFTING_WORDS}: the model answers without it")
-        # nor DMTP-5 (0.2.36 drafts by default on RDNA4): no DMTP5 file, no flag.  This is the engine's limit, not the person's Off: a.mtp stays as said, so no "mtp": false is
-        # written (nemochonk_off_cleaner) and a later setup with the HIP engine drafts by default again.
-    vulkan_plan = {"backend": "hip", "dmtp5": "off"} if vulkan else {}       # the AMD Vulkan engine's build choice: AMD's rules (no CUDA-only elastic KV), no drafter
+        # It drafts with DMTP-5 by its own rule (nemochonk_family.VULKAN_DRAFTING_WORDS): `--mtp on` on any card, nothing said only on the RX 7900 XTX (measured faster there); a.mtp stays
+        # as said, so no "mtp": false is written for a card where it is only off by default (nemochonk_off_cleaner).
+    vulkan_plan = {"backend": "hip", "vulkan": True} if vulkan else {}       # the AMD Vulkan engine's build choice: AMD's rules (no CUDA-only elastic KV), its own drafting rule
     folder = nemochonk_folder(a)
     _gsq_short = {
         "iq3_s": "GSQ-RCO-IQ3_S",
@@ -17279,7 +17278,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     if local is not None and not pack:
         say(f"  Your own file: {local} (used as it is; Strata's memory plan below is for the official builds)")
     plan = nemochonk_plan(a, model if pack else rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail, **vulkan_plan), cards, ram_gib, unified, mac, ctx, vision, backend=backend, card=gpu, ram_available_gib=ram_avail,
-                          no_drafting=vulkan)
+                          vulkan=vulkan)
     say()
     say("  memory plan: " + plan["words"])
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
@@ -17289,6 +17288,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         say("    " + nemochonk_family.VULKAN_NO_PICTURES_WORDS)
     if backend == "metal":
         say("    " + (nemochonk_family.METAL_DRAFTING_WORDS if plan.get("dmtp5_planned") else nemochonk_family.METAL_NO_DRAFTING_WORDS))
+    elif vulkan:
+        say("    " + (nemochonk_family.VULKAN_DRAFTING_WORDS if plan.get("dmtp5_planned") else nemochonk_family.VULKAN_DRAFTING_OFF_WORDS))
     for w in plan["warnings"]:
         warn(w)
     if not plan["fits"]:
@@ -17369,7 +17370,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     dmtp5_path = nemochonk_fetch_optional(a, nemochonk_family.DMTP5_FILE, side(nemochonk_family.DMTP5_FILE), shard_own(nemochonk_family.DMTP5_FILE), "drafting (DMTP5)") if (plan["dmtp5_planned"] and pack and may_fetch(nemochonk_family.DMTP5_FILE)) else None
     ok("drafting (DMTP5): " + (f"on ({dmtp5_path.name})" if dmtp5_path is not None else "off"))
     if pack:
-        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail, no_drafting=vulkan)
+        plan = nemochonk_plan(a, model, cards, ram_gib, unified, mac, ctx, vision, dmtp5_path, vis_path, backend=backend, card=gpu, ram_available_gib=ram_avail, vulkan=vulkan)
     else:                                              # a community GGUF or the original folder: PR #10138's own plan (its MTP / projector companions are found beside the file)
         built = nemochonk_family.build_run_config(path, "component:strata-nemochonk", cards, ram_gib, ctx=ctx, mtp=getattr(a, "mtp", None) != "off" and not vulkan)
         plan = {**plan, "args": built["args"][2:], "mode": built["mode"], "note": built["note"], "mtp": built["mtp"]}

@@ -1959,8 +1959,9 @@ class Runner:
         its own path (DEFAULT_DMTP5_METAL, derive_config's metal branch); not knowing the card is off."""
         from strata_control import nemochonk_family, nemochonk_fit
         try:
-            if self.nemochonk_on_mac() or self.nemochonk_on_vulkan():        # the AMD Vulkan engine has no DMTP-5 (nemochonk_family.VULKAN_NO_DRAFTING_WORDS)
+            if self.nemochonk_on_mac():
                 return False
+            vulkan = self.nemochonk_on_vulkan()                             # the AMD Vulkan engine: on by default only where it was measured faster (nemochonk_family.vulkan_default_dmtp5)
             backend, gpus, unified, ram = self._nemochonk_here(base)
             if backend == "metal":
                 return False
@@ -1968,8 +1969,8 @@ class Runner:
             build = nemochonk_family.build_of_file(bargs[bargs.index("--model") + 1]) if "--model" in bargs[:-1] else None
             build = build or (str(self.s.model) if str(self.s.model) in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
             gpus = [{**g, "vram_gb": g.get("vram_gb") or (float(g.get("vram_total_mib") or 0) / 1024.0)} for g in gpus]
-            return nemochonk_fit.default_drafting(build, gpus, ram, backend=backend, unified=unified, vision=self.s.vision not in ("off", "no"),
-                                                  ctx=int(self.s.context or nemochonk_family.DEFAULT_CONTEXT))
+            return nemochonk_fit.default_drafting(build, gpus, ram, backend=backend, unified=unified, vision=self.s.vision not in ("off", "no") and not vulkan,
+                                                  ctx=int(self.s.context or nemochonk_family.DEFAULT_CONTEXT), vulkan=vulkan)
         except Exception:                                                   # noqa: BLE001 - not knowing the card: the plain start
             return False
 
@@ -1980,7 +1981,7 @@ class Runner:
             if self.nemochonk_on_mac():
                 return True
             if self.nemochonk_on_vulkan():
-                return False
+                return True                                                 # the AMD Vulkan engine drafts on every card it runs on (nemochonk_family.VULKAN_DRAFTING_WORDS)
             backend, gpus, unified, _ram = self._nemochonk_here(base)
             lead = max(gpus, key=lambda g: float(g.get("vram_gb") or 0.0), default=None)
             return nemochonk_fit.drafts_here(backend, lead, unified)
@@ -1988,7 +1989,7 @@ class Runner:
             return True
 
     def nemochonk_on_vulkan(self) -> bool:
-        """The NemoChonk engine in use here is the AMD Vulkan engine (nemochonk_family.vulkan_engine): no pictures."""
+        """The NemoChonk engine in use here is the AMD Vulkan engine (nemochonk_family.vulkan_engine): no pictures; its own drafting default."""
         try:
             from strata_control import nemochonk_family
             return nemochonk_family.vulkan_engine()
@@ -1996,9 +1997,8 @@ class Runner:
             return False
 
     def nemochonk_no_drafting_words(self) -> str:
-        """Why nothing drafts on `--mtp on`: the AMD Vulkan engine has no DMTP-5 (the card itself may draft with the HIP engine), any other engine says the card does not."""
-        words = nemochonk_family_words()
-        return f"Drafting: off - {words.VULKAN_NO_DRAFTING_WORDS}" if self.nemochonk_on_vulkan() else words.DRAFT_NOT_ON_THIS_CARD_WORDS
+        """Why nothing drafts on `--mtp on`: the card's engine does not draft with DMTP-5 (the AMD Vulkan engine drafts on every card, so it never says this)."""
+        return nemochonk_family_words().DRAFT_NOT_ON_THIS_CARD_WORDS
 
     def nemochonk_vision_device(self) -> str:
         """"cpu" or "gpu" for the picture reader of this computer (strata_control/nemochonk_fit.vision_device)."""
@@ -4657,8 +4657,10 @@ class Runner:
                 return "Drafting: DMTP5 (on; downloads a 1 GiB file)" if self.nemochonk_drafts_here(None) else self.nemochonk_no_drafting_words()
             if mtp_choice != "off" and self.nemochonk_dmtp5_default(None):
                 return "Drafting: DMTP5 (on by default on this card; downloads a 1 GiB file; --mtp off turns it off)"
+            if mtp_choice != "off" and self.nemochonk_on_vulkan():
+                return f"Drafting: off - {nemochonk_family_words().VULKAN_DRAFTING_OFF_WORDS}"     # the AMD Vulkan engine drafts by default only on the RX 7900 XTX; `--mtp on` anywhere
             if mtp_choice != "off" and not self.nemochonk_drafts_here(None):
-                return self.nemochonk_no_drafting_words() if self.nemochonk_on_vulkan() else "Drafting: off (this card does not draft with DMTP-5)"
+                return "Drafting: off (this card does not draft with DMTP-5)"
             return "Drafting: off (--mtp on turns it on)"
         if S.is_hy4_gguf_local(self.s):
             if self.s.dfly_model:

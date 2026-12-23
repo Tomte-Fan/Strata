@@ -613,10 +613,10 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
         mac = str(vendor or "").lower() == "apple"
         is_unified = bool(unified or mac or _cards_unified(cards, vendor))
         plan_backend = {"amd": "hip", "intel": "sycl"}.get(str(vendor or "").lower(), "cuda")          # the drafting default is per backend and card (nemochonk_family.default_dmtp5); a Mac keeps its own rule below
-        vulkan = plan_backend == "hip" and not mac and nemochonk_family.vulkan_engine()                # the AMD Vulkan engine has no DMTP-5: its plan holds no drafter
+        vulkan = plan_backend == "hip" and not mac and nemochonk_family.vulkan_engine()                # the AMD Vulkan engine: its own drafting rule (nemochonk_fit.dmtp5_wanted_vulkan)
         p = nemochonk_fit.plan(build, gcards, float(ram_gb or 0.0), ctx=int(s.context or nemochonk_family.DEFAULT_CONTEXT), unified=is_unified, mac=mac,
                                vision=s.vision not in ("off", "no") and not vulkan, vision_device_choice=s.vision if s.vision in ("cpu", "gpu") else None,     # nor a picture reader
-                               dmtp5="off" if vulkan else nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend)
+                               dmtp5=nemochonk_mtp_choice(s), kv=s.kv or nemochonk_family.DEFAULT_KV, tier=s.tier or "auto", backend=plan_backend, vulkan=vulkan)
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
@@ -626,7 +626,7 @@ def check_nemochonk(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float |
     elif backend == "hip" and s.vision in ("on", "gpu", "cpu", "yes") and vulkan:   # the AMD Vulkan engine: no pictures yet (said, never an error)
         out.append(Notice("warn", f"NemoChonk-Nano-95B-A7B: {nemochonk_family.VULKAN_NO_PICTURES_WORDS[0].upper() + nemochonk_family.VULKAN_NO_PICTURES_WORDS[1:]}.",
                           "It answers text only on this engine; `strata components use newest` returns to the released engine."))
-    # ... and no DMTP-5 drafting: `--mtp on` is said once by the Runner (the plan's Drafting line, the start's line: nemochonk_no_drafting_words), as on a card that does not draft
+    # (drafting on the Vulkan engine is said by the Runner: the plan's Drafting line)
     if not nemochonk_family.backend_shipped(backend):         # THE switch (nemochonk_family.SHIPPED_BACKENDS)
         out.append(Notice("warn", nemochonk_family.not_shipped_words(backend), "It will not start on this computer in this release."))
     if not p["fits"]:
