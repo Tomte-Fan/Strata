@@ -247,6 +247,39 @@ class ServerStart(unittest.TestCase):
             self.assertFalse(qwen4_kind.vulkan_auto_dflash2({**base, "mtp": False}, vk))                 # the app's Draft layer switch is off
             self.assertFalse(qwen4_kind.vulkan_auto_dflash2({**base, "model_name": "qwen3.8-flash-next-iq3_s", "arch": "qwen3next"}, vk))
 
+    def start_lines(self, spec: str, backend: str = "vulkan") -> tuple[list, str]:
+        """The engine arguments and the server's lines of one Qwen4 start whose config args say `--spec spec` (setup wrote the draft layer's 2), with DFlash2's file here."""
+        import contextlib
+        import io
+        from serve import qwen4_kind, server
+        with tempfile.TemporaryDirectory() as td:
+            exe = engine_folder(Path(td) / "e", backend)
+            (Path(td) / "rt").write_bytes(b"m")
+            cfg = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "backend": "hip", "drafting": "off",
+                   "args": ["--native", "/m/Compact.gguf", "--prefill", "4096", "--spec", spec, "--max-context", "32768"],
+                   "qwen4_mtp": str(Path(td) / "rt"), "qwen4_mtp_mode": "auto", "qwen4_mtp_spec": 2}
+            out = io.StringIO()
+            with mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx1100"])), mock.patch.object(drafting, "qwen4_pack_ready", return_value=True), \
+                    mock.patch.object(drafting, "decide", side_effect=lambda *a, **k: drafting.Decision("dflash2", "dflash2")), \
+                    mock.patch.object(drafting, "qwen4_pack_path", return_value=Path("/m/df2")), mock.patch.object(drafting, "data_dir_of", return_value=Path("/m")), \
+                    mock.patch.object(qwen4_kind, "probe", return_value={"arch": "qwen4exp_q4_lite", "images": "1"}), contextlib.redirect_stdout(out):
+                args = server.engine_args(cfg, str(exe), announce=True)
+        return args, out.getvalue()
+
+    def test_the_spec_setup_wrote_is_replaced_without_an_override_note(self):
+        """#10626's note is for a hand edit.  On the Vulkan engine Auto replaces the draft layer's --spec 2 (setup's) by DFlash2's window at every start: no note then,
+        and a hand-written --spec is named as overridden by Auto's DFlash2, not by "drafting=off" (the config's placeholder word)."""
+        args, lines = self.start_lines("2")
+        self.assertIn("--draft", args)
+        self.assertEqual(args[args.index("--spec") + 1], "8")
+        self.assertNotIn("overridden", lines)
+        args, lines = self.start_lines("5")
+        self.assertIn("config args has --spec 5, overridden to --spec 8 by drafting=auto (DFlash2 on the AMD Vulkan engine)", lines)
+        self.assertNotIn("drafting=off", lines)
+        args, lines = self.start_lines("2", backend="hip")                                         # the HIP engine: Auto is the MTP, nothing replaced
+        self.assertNotIn("--draft", args)
+        self.assertNotIn("overridden", lines)
+
 
 class SetupFetch(unittest.TestCase):
     """A fresh download of a Qwen4 GGUF build fetches the DFlash2 drafter only where Auto uses it (the Vulkan engine); a start never does (#7918)."""
