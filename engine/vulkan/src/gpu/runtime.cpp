@@ -40,6 +40,7 @@
 #include <thread>
 #include <unordered_map>
 #include <dlfcn.h>
+#include <unistd.h>   // gettid
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
