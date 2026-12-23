@@ -253,10 +253,14 @@ bool mtp_load(Engine& E, const std::string& path) {
     m.exp_rot = envi("NCVK_MTP_EXP_ROT", 0) != 0;
     m.policy = envi("NCVK_MTP_POLICY", m.policy);
     m.gate_on = envi("NCVK_MTP_GATE", m.policy == 1 ? 1 : 0);
+    // lossy windows (Opts::lossy) cost less a row, so the gate may close from 1.25 plain steps for a 2-row window: RX 9070 XT lossy windows
+    // (T2 1.34 plain steps) drafted at 1.4 and lost to plain decode (server, greedy chat 61.6 against plain 63.5 tok/s, 2026-12-22); the
+    // RX 7900 XTX (1.17) stays open as before
+    if (E.o.lossy) m.gate_ratio = 1.25;
     if (const char* e = std::getenv("NCVK_MTP_GATE_RATIO")) m.gate_ratio = std::atof(e);
     {
         gpu::DeviceProp dp{};
-        mtp_card_table(m, gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "");
+        mtp_card_table(m, gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "", E.o.lossy);
         const int gs = envi("NCVK_MTP_GATE_START", -1);
         const bool closed = gs >= 0 ? gs != 0 : m.cw0[2] / m.cw0[1] > m.gate_ratio;
         m.gain = closed ? -1.0 : 0.0;
@@ -601,14 +605,27 @@ const CardTable kCards[] = {
     // RX 7900 XTX (RADV NAVI31), 2026-12-22: bench-window nc-prompts8 p0 (T = 2, 4, 8: 12.2 / 16.5 / 30.0), plain step 9.9
     {{"NAVI31", "7900", nullptr}, "RX 7900 XTX", {0, 9.9, 12.2, 14.4, 16.5, 20.0, 23.5, 26.8, 30.0}},
 };
+// the same with LOSSY windows (Opts::lossy: the trunk products in int8, cheaper), bench-window look4, 20 windows a size, 2026-12-22
+const CardTable kCardsLossy[] = {
+    {{"GFX1201", "9070", nullptr}, "RX 9070 XT", {0, 14.9, 20.2, 25.9, 30.7, 35.2, 40.5, 46.6, 51.4}},
+    {{"NAVI31", "7900", nullptr}, "RX 7900 XTX", {0, 9.9, 11.6, 12.8, 14.0, 15.3, 16.6, 17.9, 19.1}},
+    {{"NAVI21", "6900", nullptr}, "RX 6900 XT", {0, 16.7, 22.3, 25.9, 32.9, 36.6, 40.5, 44.6, 48.4}},
+};
 }  // namespace
 
-void mtp_card_table(MtpState& m, const char* dev_name) {
+void mtp_card_table(MtpState& m, const char* dev_name, bool lossy) {
     const CardTable* t = &kCards[0];
     m.card = "default";
     for (const CardTable& c : kCards)
         for (const char* k : c.match)
             if (k && dev_name && std::strstr(dev_name, k)) { t = &c; m.card = c.name; }
+    if (lossy) {
+        t = &kCardsLossy[0];
+        m.card = "default (lossy)";
+        for (const CardTable& c : kCardsLossy)
+            for (const char* k : c.match)
+                if (k && dev_name && std::strstr(dev_name, k)) { t = &c; m.card = c.name; }
+    }
     std::memcpy(m.cw0, t->cw, sizeof m.cw0);
 }
 

@@ -121,6 +121,10 @@ struct Opts {
     std::string dmtp5;            // the DMTP-5 drafter's shard (ncvk_mtp.cpp; turns spec on); loaded before the expert pool is sized
     int mtp_depth = 0;            // drafts a cycle at most (0: the drafter's default, 3)
     float dcut = -1.f;            // a chained draft only after one with at least this probability (< 0: the drafter's default, 0.35)
+    // LOSSY verify windows (--dmtp5-lossy or NCVK_WIN_LOSSY=1; off by default): a window's S8R trunk products take its rows in one pass
+    // with int8 activations (gemv_rows_q8) instead of each row in the decode step's order, so a window costs less but its rows are not
+    // the plain decode's bits: the drafted answer is no longer the plain answer.  Plain decode steps do not change.
+    bool lossy = false;
 };
 
 struct Prof {
@@ -222,6 +226,7 @@ public:
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
         if (vexact && M >= 2 && M <= kHistSlots) {  // a verify window: every row as the decode step computes it
+            if (vlossy && gemv_rows_q8(q, code, W, N, K, X, Y, M, lq_x, lq_s)) return;  // (a lossy window: its rows in one pass, int8 activations)
             if (gemv_rows(q, code, W, N, K, X, Y, M)) return;
             for (int m = 0; m < M; ++m) gemv(q, code, W, N, K, X + static_cast<size_t>(m) * K, Y + static_cast<size_t>(m) * N, 1);
             return;
@@ -290,6 +295,9 @@ public:
     // a partial accept copies the state after the last accepted token back in one launch (rollback); the DSA caches only need `past`.
     static constexpr int kHistSlots = 8;
     bool vexact = false;
+    bool vlossy = false;                                // (Opts::lossy) the window in progress is a lossy one (Engine::mm)
+    uint8_t* lq_x = nullptr;                            // (Opts::lossy) a window product's int8 activation rows [kHistSlots][K max]
+    float* lq_s = nullptr;                              // and their scales, one a run of 16
     bool record_hist = false;
     bool win_rows_moe = false;                          // the last window's MoE took the rows path (it fills the expert cache's history)
     // the window's experts grouped by expert (nc_moe_vdedup.comp, nc_multi2t.comp; NCVK_WIN_NODEDUP=1: one item a token and expert)

@@ -451,6 +451,7 @@ int spec_main(int argc, char** argv) {
         auto nx = [&]() -> std::string { if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", a.c_str()); std::exit(2); } return argv[++i]; };
         if (a == "--model" || a == "--pack") o.pack = nx();
         else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--dmtp5-lossy") o.lossy = true;
         else if (a == "--no-mtp") so.mtp = false;
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));

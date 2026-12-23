@@ -85,6 +85,7 @@ void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
 
 void Engine::load(const Opts& op) {
     o = op;
+    if (const char* e = std::getenv("NCVK_WIN_LOSSY")) o.lossy = std::atoi(e) != 0;  // (lossy verify windows: Opts::lossy)
     CH = o.chunk;
     if (!mf.open(o.pack)) throw std::runtime_error("cannot open pack " + o.pack);
     if (std::memcmp(mf.p, "STRATA\0\1", 8) != 0) throw std::runtime_error("not a .strata pack");
@@ -521,6 +522,19 @@ void Engine::alloc_spec() {
     dpart_r = dalloc<float>(static_cast<size_t>(kHistSlots) * 32 * 16 * 256);
     vones = dalloc<uint8_t>(128);
     q.memset(vones, 1, 128);
+    if (o.lossy) {  // (a lossy window's int8 activation rows: the widest S8R tensor of the trunk)
+        int kmax = 0;
+        for (const auto& kv : tens) if (kv.second.code == C_S8R && kv.second.dev) kmax = std::max(kmax, kv.second.cols);
+        if (rows_q8_ok() && kmax > 0) {
+            lq_x = dalloc<uint8_t>(static_cast<size_t>(kHistSlots) * kmax);
+            lq_s = dalloc<float>(static_cast<size_t>(kHistSlots) * kmax / 16);
+            std::fprintf(stderr, "[ncvk] verify windows: LOSSY (--dmtp5-lossy / NCVK_WIN_LOSSY=1): the trunk products take a window's rows in one pass with "
+                                 "int8 activations; a drafted answer is NOT the plain decode's\n");
+        } else {
+            o.lossy = false;
+            std::fprintf(stderr, "[ncvk] verify windows: lossy windows need int8 dot4 on the card; the windows stay exact\n");
+        }
+    }
     am_h = halloc<int32_t>(16);
     if (!am_h) throw std::runtime_error("pinned allocation failed");
     q.wait();
@@ -980,9 +994,11 @@ void Engine::verify(const int32_t* vt, int T) {
     win_rows_moe = false;
     if (T > 1 && win_dedup) lend_begin(T);
     vexact = true;
+    vlossy = o.lossy;
     record_hist = true;
     prefill_chunk(vt, T, true, T);
     vexact = false;
+    vlossy = false;
     record_hist = false;
     argmax_rows(q, logits, V, am_d, T);
     q.memcpy(am_h, am_d, static_cast<size_t>(T) * 4);

@@ -65,6 +65,11 @@ uint64_t addr(const void* p);
 void gemv(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M);
 // the M = 2..8 rows of a verify window, each row bit-identical to the one-row decode product (nc_gemv1m.comp); false: not taken
 bool gemv_rows(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M);
+// (a LOSSY verify window, NCVK_WIN_LOSSY=1 / --dmtp5-lossy) the M = 2..8 rows of an S8R product in one pass with int8 activations
+// (nc_q8x.comp into xq / xs, then nc_gemv1q.comp, dot4): not the decode product's bits.  xq: M * K bytes, xs: M * K / 16 floats.  false: not
+// taken (another codec or shape, or a card without int8 dot4)
+bool gemv_rows_q8(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M, uint8_t* xq, float* xs);
+bool rows_q8_ok();   // the card has int8 dot4 (v_dot4_i32_i8) for gemv_rows_q8
 // one row, x rotated by the FWHT-128 inside the product (X is not changed); false: not taken (the caller rotates X and calls gemv)
 // relu2_first: x = relu2(x) before the rotation (X is not changed either)
 bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool relu2_first = false);
