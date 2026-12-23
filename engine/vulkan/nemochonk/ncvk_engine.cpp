@@ -269,8 +269,19 @@ void Engine::load(const Opts& op) {
     if (!ents.empty() && budget > 0.1) {
         std::vector<int> order(ents.size());
         std::iota(order.begin(), order.end(), 0);
-        // residency prior: Section 2 strp_prior_f32 [28][512] at the start of the section (Section 3 aux0/aux1 are the w1/w2 byte lengths)
-        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
+        // residency prior: Section 2 strp_prior_f32 [28][512] at the start of the section (Section 3 aux0/aux1 are the w1/w2 byte lengths).
+        // The pool's slabs differ in size (1.6 to 3.2 MiB): seeding by prior per byte fits more of the likely experts in the same VRAM
+        // (RX 9070 XT: 3705 slots against 3394, decode hit rate 84.6% against 78.8% on the greedy chat)
+        if (const char* e = std::getenv("NCVK_SEED")) seed_mode = std::atoi(e) != 0 ? 1 : 0;
+        if (seed_mode == 0) {
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
+        } else {
+            std::vector<double> dens(ents.size());
+            for (size_t g = 0; g < ents.size(); ++g) dens[g] = static_cast<double>(prior[g]) / static_cast<double>(std::max<uint32_t>(1u, ents[g].body_bytes));
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return dens[a] > dens[b]; });
+        }
+        seed_rank.assign(ents.size(), -1);
+        for (size_t r = 0; r < order.size(); ++r) seed_rank[static_cast<size_t>(order[r])] = static_cast<int>(r);
         const size_t chunk_sz = 1u << 30;
         uint8_t* cur_chunk = nullptr;
         size_t used = 0, cap = 0;
@@ -1061,8 +1072,13 @@ void Engine::fold_counters() {
 // of the next step's kernels.  The directory (pinned host memory, read by nc_moe_prep) is rewritten while the device is idle.
 void Engine::init_cache() {
     exp_slot.assign(ents.size(), -1);
-    for (size_t g = 0; g < ents.size(); ++g) {
-        if (!exp_dev[g]) continue;
+    // (seeding by prior per byte) the slots in the seeding order, the last seeded first: of the slots no step used yet, the cache evicts the coldest
+    // seeds first (the slot index breaks the ties of the LRU sets); else the experts' order (layer 0 first)
+    std::vector<int> gs;
+    for (size_t g = 0; g < ents.size(); ++g) if (exp_dev[g]) gs.push_back(static_cast<int>(g));
+    if (seed_mode != 0 && seed_rank.size() == ents.size())
+        std::stable_sort(gs.begin(), gs.end(), [&](int a, int b) { return seed_rank[static_cast<size_t>(a)] > seed_rank[static_cast<size_t>(b)]; });
+    for (int g : gs) {
         const int s = static_cast<int>(slots.size());
         slots.push_back(Slot{exp_dev[g], ents[g].body_bytes, static_cast<int>(g), 0});
         exp_slot[g] = s;

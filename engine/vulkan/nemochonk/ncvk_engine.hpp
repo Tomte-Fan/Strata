@@ -208,6 +208,10 @@ public:
     std::unordered_map<std::string, Tensor> tens;
     std::vector<ExpertEntry> ents;  // [28*512]
     std::vector<float> prior;       // residency prior per expert (STRP prior, Section 2)
+    // the VRAM pool's first experts: by prior per byte (1, the default: more slots of the small slabs, more expected hits a GiB) or by
+    // prior (NCVK_SEED=0, the order before 2026-12-23).  seed_rank[g]: the expert's place in that order (-1: none)
+    int seed_mode = 1;
+    std::vector<int> seed_rank;
     std::string manifest_text;      // Section 0 JSON (manifest path only)
     const uint8_t* sec4 = nullptr;
     uint8_t* e8p = nullptr;
