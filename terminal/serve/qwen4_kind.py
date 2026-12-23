@@ -156,6 +156,18 @@ def vulkan_auto_dflash2(cfg: dict, exe=None) -> bool:
         return False
 
 
+def written_spec(cfg: dict) -> str | None:
+    """The --spec value setup wrote into this run config: the one in "args_written" (#6203), else the draft layer's window ("qwen4_mtp_spec"); None when neither says.  Never raises."""
+    try:
+        written = [str(a) for a in ((cfg or {}).get("args_written") or [])]
+        if "--spec" in written[:-1]:
+            return written[written.index("--spec") + 1]
+        spec = (cfg or {}).get("qwen4_mtp_spec")
+        return str(int(spec)) if spec is not None else None
+    except Exception:                                                   # noqa: BLE001
+        return None
+
+
 def mmproj_gone(cfg: dict) -> bool:
     """The run config's picture file (the "vision" section's mmproj) is named but not on the disk."""
     section = (cfg or {}).get("vision")

@@ -4743,7 +4743,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
         raw_cfg_args = [str(a) for a in (cfg.get("args") or [])]
         cfg_spec = raw_cfg_args[raw_cfg_args.index("--spec") + 1] if "--spec" in raw_cfg_args[:-1] else None
         inner = qwen4_kind.split_config(cfg)
-        if qwen4_kind.vulkan_auto_dflash2(cfg, exe):
+        vk_auto = qwen4_kind.vulkan_auto_dflash2(cfg, exe)
+        if vk_auto:
             inner["drafting"] = "auto"               # the AMD Vulkan engine: the draft layer's Auto (setup writes "off" as the drafting word's placeholder) is DFlash2 there (drafting.qwen4_vulkan_auto)
         args = qwen4_kind.extra_args(cfg, engine_args(inner, exe, announce=announce), exe, announce=announce)
         if "--mtp" in args and "--spec-min-p" in args:
@@ -4753,9 +4754,11 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             if choices:
                 args = user_args.merge(args, choices[-1])
         final_spec = args[args.index("--spec") + 1] if "--spec" in args[:-1] else None
+        if vk_auto and "--draft" in args and cfg_spec == qwen4_kind.written_spec(cfg):
+            cfg_spec = None                          # the AMD Vulkan engine's Auto: the --spec setup wrote is the MTP's window, replaced by DFlash2's at every start (not a hand edit: no note)
         if announce and cfg_spec is not None and final_spec is not None and cfg_spec != final_spec:
             # #10626: make derived --spec precedence visible in server.log so hand-edits to args aren't silently dropped.
-            src = (f"drafting={cfg.get('drafting')}" if "--draft" in args
+            src = ("drafting=auto (DFlash2 on the AMD Vulkan engine)" if vk_auto and "--draft" in args else f"drafting={cfg.get('drafting')}" if "--draft" in args
                    else (f"qwen4_mtp_spec={cfg.get('qwen4_mtp_spec')}" if cfg.get("qwen4_mtp_spec") is not None else "drafting"))
             print(f"[strata] note: config args has --spec {cfg_spec}, overridden to --spec {final_spec} by {src} "
                   "(set --spec in user_args or via `strata launch --set spec=...` to pin it)", flush=True)
