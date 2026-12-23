@@ -563,8 +563,8 @@ void mtp_router(Stream q, const float* logits, const float* bias, const uint8_t*
     PcMtp pc{addr(logits), addr(bias), mask ? addr(mask) : 0, addr(idx), addr(w), 0, 0, 0, N, K, 0, 0, 0, 0, 0, scale, 0.f};
     mtp_launch(q, pc, static_cast<uint32_t>(N));
 }
-void mtp_items(Stream q, const int32_t* idx, const ExpDev* dir, MultiItem* items, const float* zin, float* h, float* eo, int K) {
-    PcMtp pc{addr(idx), addr(dir), addr(items), addr(zin), addr(h), addr(eo), 0, 1, 1, K, 0, 0, 0, 0, 0, 0.f, 0.f};
+void mtp_items(Stream q, const int32_t* idx, const ExpDev* dir, MultiItem* items, const float* zin, float* h, float* eo, int K, const float* zin_rot) {
+    PcMtp pc{addr(idx), addr(dir), addr(items), addr(zin), addr(h), addr(eo), zin_rot ? addr(zin_rot) : 0, 1, 1, K, 0, 0, 0, 0, 0, 0.f, 0.f};
     mtp_launch(q, pc, 1);
 }
 void mtp_ring_append(Stream q, const float* k, const float* v, int8_t* kc, int8_t* vc, float* ks, float* vs, int pos, int N, int W) {

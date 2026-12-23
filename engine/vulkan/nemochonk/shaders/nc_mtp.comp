@@ -5,7 +5,8 @@
 //   mode 0 router: logits a [N][512] -> sigmoid; top-K (K <= 10) of sigmoid + bias b over the experts the mask c marks (null: all), lower
 //          index wins ties; idx d [N][K], w e [N][K] = sigmoid / max(sum, 1e-20) * scale.  One workgroup a token (its first subgroup works).
 //   mode 1 expert items: K expert products for token 0 from idx a and the directory b (ExpDev, ncvk_kernels.hpp): items c [2K]
-//          (w1: zin d -> h e + j*4096; w2: h e + j*4096 -> eo f + j*768).
+//          (w1: zin d -> h e + j*4096; w2: h e + j*4096 -> eo f + j*768).  g (not null): the rotated zin; an expert with rot1 reads it,
+//          one with rot2 reads its rotated hidden row e + (K + j)*4096 (the caller rotates a copy of the K rows there).
 //   mode 2 INT8 window append: k a, v b [N][256] -> rows (pos + t) & (W - 1) of kc c, vc d (int8, symmetric, amax / 127), scales ks e, vs f.
 //   mode 3 attention, one split: q a [N][16][256] over the window rows [max(q_pos + 1 - W, pos_lo), q_pos], q_pos = pos + t, split
 //          gl_WorkGroupID.x of nsplit; kc b, vc c, ks d, vs e; partial out f [N][nsplit][16][256] (unnormalised), (m, l) g [N][nsplit][16][2].
@@ -101,10 +102,12 @@ void main() {
         const uint64_t W = U64(de).v[0];
         const uint w2 = U32(de + 8u).v[0];
         const uint c1 = uint(U8(de + 12u).v[0]), c2 = uint(U8(de + 13u).v[0]);
+        const bool r1 = p.g != 0ul && U8(de + 14u).v[0] != uint8_t(0), r2 = p.g != 0ul && U8(de + 15u).v[0] != uint8_t(0);
         const uint64_t h = p.e + uint64_t(tid) * 4096u * 4u;
+        const uint64_t hr = r2 ? p.e + uint64_t(p.K + tid) * 4096u * 4u : h;
         const uint64_t i1 = p.c + uint64_t(tid) * 32u, i2 = p.c + uint64_t(p.K + tid) * 32u;
-        U64(i1).v[0] = W; U64(i1).v[1] = p.d; U64(i1).v[2] = h; I32(i1 + 24u).v[0] = int(c1); I32(i1 + 24u).v[1] = 0;
-        U64(i2).v[0] = W + uint64_t(w2); U64(i2).v[1] = h; U64(i2).v[2] = p.f + uint64_t(tid) * 768u * 4u; I32(i2 + 24u).v[0] = int(c2); I32(i2 + 24u).v[1] = 0;
+        U64(i1).v[0] = W; U64(i1).v[1] = r1 ? p.g : p.d; U64(i1).v[2] = h; I32(i1 + 24u).v[0] = int(c1); I32(i1 + 24u).v[1] = 0;
+        U64(i2).v[0] = W + uint64_t(w2); U64(i2).v[1] = hr; U64(i2).v[2] = p.f + uint64_t(tid) * 768u * 4u; I32(i2 + 24u).v[0] = int(c2); I32(i2 + 24u).v[1] = 0;
         return;
     }
     if (p.mode == 2) {
