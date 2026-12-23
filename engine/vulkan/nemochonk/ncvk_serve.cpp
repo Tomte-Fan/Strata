@@ -25,6 +25,10 @@ struct Ckpt {
     bool has_mtp = false;
     int mtp_mpos = 0, mtp_mpos_lo = 0;
     std::vector<uint8_t> mtp;   // h_prev [D] f32, kc [W][256] i8, vc [W][256] i8, ks [W] f32, vs [W] f32
+    // (the end of a plain decode) the logits row after the last token it covers: a request whose prompt is exactly toks resumes here with
+    // no prompt row to run.  A stopped answer's checkpoint covers every token it emitted but the last; its continuation (the prompt, the
+    // answer) found no checkpoint shorter than itself but the end of the prompt and ran the answer again as a prompt
+    std::vector<float> logits;
 };
 
 constexpr size_t kSsm = 24 * 64 * 128, kPrev = 3 * 16896;
@@ -177,12 +181,14 @@ int run_serve(Engine& e, const ServeOpts& so) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
         }
     };
-    // save_mtp: the drafter's window follows the trunk (a drafting request): the checkpoint keeps it
-    auto add_ckpt = [&](bool save_mtp) {
+    // save_mtp: the drafter's window follows the trunk (a drafting request): the checkpoint keeps it.  save_logits: the logits row 0 is
+    // the one after the state's last token (the end of a plain decode loop): the checkpoint keeps it
+    auto add_ckpt = [&](bool save_mtp, bool save_logits = false) {
         if (!so.prefix_cache || e.past < 16) return;
         for (auto& c : cks) {
             if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
                 if (save_mtp && !c.has_mtp) { ckpt_save_mtp(e, c); e.q.wait(); }
+                if (save_logits && c.logits.empty()) { c.logits.resize(static_cast<size_t>(V)); e.q.memcpy(c.logits.data(), e.logits, static_cast<size_t>(V) * 4).wait(); }
                 c.used = ++clock;
                 return;
             }
@@ -194,6 +200,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
         }
         Ckpt c;
         c.toks.assign(live.begin(), live.begin() + e.past);
+        if (save_logits) { c.logits.resize(static_cast<size_t>(V)); e.q.memcpy(c.logits.data(), e.logits, static_cast<size_t>(V) * 4); }
         ckpt_save(e, c, save_mtp);
         c.used = ++clock;
         cks.push_back(std::move(c));
@@ -261,21 +268,22 @@ int run_serve(Engine& e, const ServeOpts& so) {
             std::mt19937_64 rng(seed);
             const long h0 = e.n_hit, m0 = e.n_miss;
 
+            // this request drafts (greedy on a drafting server); with the DMTP-5 drafter: its window follows the prompt
+            const bool spec_req = serve_spec && temp <= 0.f;
+            const bool mtp_req = spec_req && serve_mtp;
             // ---- choose the checkpoint to resume from ----
+            // (one that covers the whole prompt only with its logits row, and not for a DMTP-5 request: its drafter needs the prompt's last row)
             int reused = 0;
             const Ckpt* best = nullptr;
             if (so.prefix_cache) {
                 for (auto& c : cks) {
                     const size_t pc = c.toks.size();
-                    if (pc >= ids.size()) continue;
+                    if (pc > ids.size() || (pc == ids.size() && (c.logits.empty() || mtp_req))) continue;
                     if (lcp(c.toks, ids, pc) < pc) continue;
                     if (!best || pc > best->toks.size()) best = &c;
                 }
             }
             const double t0 = now_s();
-            // this request drafts (greedy on a drafting server); with the DMTP-5 drafter: its window follows the prompt
-            const bool spec_req = serve_spec && temp <= 0.f;
-            const bool mtp_req = spec_req && serve_mtp;
             const bool mtp_resume = mtp_req && best && best->has_mtp;
             if (serve_spec) {  // (the GDP history and the drafter's weights: theirs, or lent to the expert cache: Engine::lg)
                 if (spec_req) {
@@ -296,6 +304,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 live.resize(static_cast<size_t>(reused));  // KV beyond the resume point is about to be overwritten
                 prune();
                 e.kv_lend_from(reused);  // (the KV bands past it: lent to the expert cache until the request grows into them)
+                if (reused == static_cast<int>(ids.size())) e.q.memcpy(e.logits, best->logits.data(), static_cast<size_t>(V) * 4).wait();
                 std::printf("RESUME %d\n", reused);
             } else {
                 e.reset();
@@ -430,7 +439,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 }
             }
             const double tg_ms = (now_s() - tg0) * 1000.0;
-            add_ckpt(mtp_req && mtp_live);  // end of generation (covers the prompt and every token fed back)
+            add_ckpt(mtp_req && mtp_live, !spec_req);  // end of generation (covers the prompt and every token fed back)
             if (e.cache_check_wanted()) e.cache_check("request end");
             e.fold_counters();
             // <mtp_acc> <mtp_drafted>: the DMTP-5 drafter's drafts (as the CUDA engine's DONE); the lookup's are on stderr
