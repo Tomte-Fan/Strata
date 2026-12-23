@@ -123,8 +123,8 @@ struct MtpState {
     uint64_t n_flush = 0;
 };
 
-// the start table of the window times for the card of this name (MtpState::cw0, card)
-void mtp_card_table(MtpState& m, const char* dev_name);
+// the start table of the window times for the card of this name (MtpState::cw0, card); lossy: the lossy windows' (Opts::lossy)
+void mtp_card_table(MtpState& m, const char* dev_name, bool lossy = false);
 // the drafter's draft-step weights (Engine::kLoanDraftStep) in VRAM (on: taken back from the expert cache, waits for the device) or lent
 void mtp_drafter_vram(Engine& E, bool on);
 // load the shard (Opts::dmtp5); called by Engine::load before the expert pool is sized.  false: drafting off (said on stderr)

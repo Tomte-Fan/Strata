@@ -126,6 +126,34 @@ bool gemv_rows(Stream q, int code, const uint8_t* W, int N, int K, const float* 
     return true;
 }
 
+bool rows_q8_ok() {
+    static const bool ok = vk::device_has_hw_dot4();
+    return ok;
+}
+
+bool gemv_rows_q8(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M, uint8_t* xq, float* xs) {
+    if (code != C_S8R || M < 2 || M > 8 || K % 512 != 0 || !xq || !xs || !rows_q8_ok()) return false;
+    // rows of W a subgroup: 1 on the RX 7900 XTX, else 2 from 4 rows (NCVK_G1Q_R=1|2|4 for every M).  RX 7900 XTX, bench-window look4,
+    // ms a window R = 1 / 2, 2026-12-22: T2 11.60 / 11.95, T4 13.96 / 14.26, T8 19.14 / 19.80
+    static const int gr_env = [] { const char* e = std::getenv("NCVK_G1Q_R"); const int v = e ? std::atoi(e) : 0; return v == 1 || v == 2 || v == 4 ? v : 0; }();
+    static const bool navi31 = [] {
+        strata::gpu::DeviceProp dp{};
+        const char* nm = strata::gpu::get_device_properties(&dp, 0) == strata::gpu::kSuccess ? dp.name : "";
+        return std::strstr(nm, "NAVI31") != nullptr || std::strstr(nm, "7900") != nullptr;
+    }();
+    const int gr = gr_env ? gr_env : (navi31 || M < 4) ? 1 : 2;
+    PIPE(pq, "nc_q8x");
+    const uint32_t ng = static_cast<uint32_t>(static_cast<size_t>(M) * K / 16);
+    struct { uint64_t X, Q, S; uint32_t ngroups, pad; } pcq{addr(X), addr(xq), addr(xs), ng, 0};
+    launch(q, pq, pcq, cdiv(ng, 64));
+    static vk::Pipeline pp[3][9] = {};
+    vk::Pipeline& p = pp[gr == 1 ? 0 : gr == 2 ? 1 : 2][M];
+    if (!p) p = pipe(("nc_g1q_m" + std::to_string(M) + "_r" + std::to_string(gr)).c_str());
+    struct { uint64_t W, Q, S, Y; int32_t N, K; } pc{addr(W), addr(xq), addr(xs), addr(Y), N, K};
+    launch(q, p, pc, cdiv(static_cast<size_t>(N), 4 * gr));
+    return true;
+}
+
 bool gemv_fwht(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, bool relu2_first) {
     static const bool off = std::getenv("NCVK_NO_FUSED_FWHT") != nullptr;
     static const bool off_relu = std::getenv("NCVK_NO_FUSED_RELU") != nullptr;

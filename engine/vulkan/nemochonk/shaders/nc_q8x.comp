@@ -1,0 +1,31 @@
+// nc_q8x.comp - (a LOSSY verify window, NCVK_WIN_LOSSY=1 / --dmtp5-lossy) the activation rows of a trunk product in int8 for
+// nc_gemv1q.comp: each run of 16 values of X (rows of K, K % 16 == 0) becomes 16 int8 q = round(x / s), s = max |x| / 127 of the run
+// (s = 0: all zero), 4 a word, and its scale s.  Not the decode step's arithmetic: a window's rows then differ from its plain steps.
+//   Q[g] (16 bytes) and S[g] for the run g = X[16 g .. 16 g + 16)
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uint64_t X, Q, S;
+    uint ngroups, pad;
+} p;
+
+uint pack4(vec4 v, float inv) {
+    const ivec4 q = clamp(ivec4(round(v * inv)), ivec4(-127), ivec4(127));
+    return uint(q.x & 255) | (uint(q.y & 255) << 8) | (uint(q.z & 255) << 16) | (uint(q.w & 255) << 24);
+}
+
+void main() {
+    const uint g = gl_GlobalInvocationID.x;
+    if (g >= p.ngroups) return;
+    vec4 v[4];
+    float amax = 0.0;
+    [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+        v[j] = F32x4(p.X).v[g * 4u + j];
+        const vec4 a = abs(v[j]);
+        amax = max(amax, max(max(a.x, a.y), max(a.z, a.w)));
+    }
+    const float inv = amax > 0.0 ? 127.0 / amax : 0.0;
+    U32x4(p.Q).v[g] = uvec4(pack4(v[0], inv), pack4(v[1], inv), pack4(v[2], inv), pack4(v[3], inv));
+    F32(p.S).v[g] = amax * (1.0 / 127.0);
+}
