@@ -264,6 +264,9 @@ METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the
 #: The AMD Vulkan engine (engine/vulkan/nemochonk, `strata-nemochonk` added with `strata components add-build ... --backend vulkan`): the same --serve line protocol and flags as the HIP
 #: engine; it reads NO pictures yet (INFO images=0: serve answers a picture with a 400).  On it, a start plans no Vision shard.
 VULKAN_NO_PICTURES_WORDS = "pictures are not on the AMD Vulkan engine yet"
+#: ... and it reads only the .strata packs (v3.1: Ultra, Compact), not the GSQ-RCO GGUF builds (GSQRCO_BUILDS).  On it those builds are never offered (offered_builds, nemochonk_fit.recommend), and
+#: a person who names one gets this line (vulkan_gsq_refusal): setup, `strata launch`, the server's start and the app's Load say it instead of starting an engine that cannot read the file.
+VULKAN_GSQ_WORDS = "the AMD Vulkan engine reads the .strata builds (Ultra, Compact); the GSQ-RCO GGUF builds need the HIP engine"
 #: ... and it drafts with DMTP-5 since engine/vulkan/nemochonk round 2 (vk0237/nc2, 2026-12-22): `--dmtp5 FILE`, the same DMTP5 shard as the HIP engine, turns on LOOK + DMTP-5 drafting for greedy
 #: requests (sampled requests decode plain).  Its verify windows give the plain decode's bits, so a drafted answer is the plain answer: the same tokens as plain decode on the RX 7900 XTX and the
 #: RX 6900 XT (12-22, dev md5, ident T=2..8 and server runs) and on the RX 9070 XT (round 1).  The HIP engine's drafting is not bit-identical; this one is.  The engine loads the drafter before it
@@ -1028,9 +1031,35 @@ def gsqrco_shown(env: dict | None = None, cfg: dict | None = None, folder: str |
     return bool(folder and local_gsqrco_files(folder))
 
 
-def offered_builds(env: dict | None = None, cfg: dict | None = None, folder: str | os.PathLike | None = None, shipped: Path | None = None) -> tuple[str, ...]:
-    """The builds offered right now: Ultra + Compact, plus GSQ-2.75 / GSQ-3.0 / GSQ-3.25 when `gsqrco_shown` is true."""
-    return ALL_BUILDS if gsqrco_shown(env, cfg, folder, shipped) else BUILDS
+def offered_builds(env: dict | None = None, cfg: dict | None = None, folder: str | os.PathLike | None = None, shipped: Path | None = None, *, vulkan: bool | None = None,
+                   components=None) -> tuple[str, ...]:
+    """The builds offered right now: Ultra + Compact, plus GSQ-2.75 / GSQ-3.0 / GSQ-3.25 when `gsqrco_shown` is true and the NemoChonk engine is not the AMD Vulkan one (`vulkan`; None: asked
+    of the engine installed here, vulkan_engine(components)), which reads only the .strata builds (VULKAN_GSQ_WORDS)."""
+    if not gsqrco_shown(env, cfg, folder, shipped):
+        return BUILDS
+    return BUILDS if (vulkan_engine(components) if vulkan is None else vulkan) else ALL_BUILDS
+
+
+def vulkan_engine_exe(exe) -> bool:
+    """Is `exe` (a run config's engine: a path, or a component reference such as component:strata-nemochonk, resolved as the server's start resolves it) the AMD Vulkan engine?  Its folder
+    says its family (drafting.engine_family_of); the run config says "hip" for it too.  False when it cannot be told; never raises."""
+    if not exe:
+        return False
+    try:
+        from strata_control import drafting
+        text = drafting.engine_file(exe)
+        return text is not None and drafting.engine_family_of(text) == "vulkan"
+    except Exception:                                        # noqa: BLE001 - not knowing the engine keeps the HIP rules
+        return False
+
+
+def vulkan_gsq_refusal(build_or_path, *, vulkan: bool | None = None, components=None) -> str | None:
+    """VULKAN_GSQ_WORDS when `build_or_path` names a GSQ-RCO GGUF build ("GSQ-RCO-IQ3_S", or its file) and the NemoChonk engine is the AMD Vulkan one (`vulkan`; None: vulkan_engine(components));
+    None for every other build or file, and on every other engine."""
+    text = str(build_or_path or "")
+    if not (is_gsqrco_build(text) or is_gsqrco_path(text)):
+        return None
+    return VULKAN_GSQ_WORDS if (vulkan_engine(components) if vulkan is None else vulkan) else None
 
 
 def chips_released(shipped: Path | None = None) -> bool:
@@ -1269,6 +1298,8 @@ def build_run_config(
     the DMTP5 and Vision shards that sit beside the pack), for a community GGUF or the original safetensors folder PR #10138's plan_nemochonk as it was."""
     from strata_control import nemochonk_fit
     p = Path(model_path)
+    if is_gsqrco_path(p) and vulkan_engine_exe(exe_path):
+        raise ValueError(f"{TITLE}: {VULKAN_GSQ_WORDS}")         # the AMD Vulkan engine reads the .strata packs only: a plain refusal, not an engine that stops at the file
     if is_ncx_model_path(p):
         build = build_of_file(p) or ("GSQ-RCO-IQ3_XXS" if is_gsqrco_path(p) else DEFAULT_BUILD)
         dm = companion_of(p, DMTP5_FILE) if mtp else None

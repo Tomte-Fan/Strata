@@ -638,5 +638,119 @@ class NoticesDrafting(unittest.TestCase):
                 self.assertEqual(seen, [(mtp, False)])
 
 
+class GsqBuilds(unittest.TestCase):
+    """The GSQ-RCO GGUF builds (0.2.40, nemochonk_family.GSQRCO_BUILDS) on the AMD Vulkan engine: it reads only the .strata packs (Ultra, Compact), so they are never offered there, and a person
+    who names one gets one plain line (VULKAN_GSQ_WORDS) from setup, `strata launch`, the server's start and the app, not an engine that stops at the file.  Other engines: unchanged."""
+
+    GSQ = "/m/" + F.GSQRCO_MODEL_FILES["GSQ-RCO-IQ3_S"]
+    RX7900XTX = {"index": 0, "name": "AMD Radeon RX 7900 XTX", "arch": "gfx1100", "vram_gb": 24.0}
+
+    def test_the_words(self):
+        self.assertEqual(F.VULKAN_GSQ_WORDS, "the AMD Vulkan engine reads the .strata builds (Ultra, Compact); the GSQ-RCO GGUF builds need the HIP engine")
+        app = ROOT.parent / "app" / "host" / "server" / "nemochonk.mjs"
+        if app.is_file():
+            self.assertIn(f"export const NEMOCHONK_VULKAN_GSQ_WORDS = '{F.VULKAN_GSQ_WORDS}';", app.read_text(encoding="utf-8"))
+
+    def test_not_offered_on_the_vulkan_engine(self):
+        show = {F.GSQRCO_SHOW_ENV: "1"}
+        self.assertEqual(F.offered_builds(env=show, vulkan=True), F.BUILDS)
+        self.assertEqual(F.offered_builds(env=show, vulkan=False), F.ALL_BUILDS)
+        self.assertEqual(F.offered_builds(env={}, vulkan=False), F.ALL_BUILDS if F.gsqrco_released() else F.BUILDS)     # (shown by default since 0.2.42)
+        self.assertEqual(F.offered_builds(env={}, vulkan=True), F.BUILDS)
+        for vulkan, want in ((True, F.BUILDS), (False, F.ALL_BUILDS)):
+            with self.subTest(vulkan=vulkan), mock.patch.object(F, "vulkan_engine", return_value=vulkan):
+                self.assertEqual(F.offered_builds(env=show), want)                       # the engine installed here decides when nothing is said
+
+    def test_the_refusal(self):
+        for named in (*F.GSQRCO_BUILDS, self.GSQ):
+            self.assertEqual(F.vulkan_gsq_refusal(named, vulkan=True), F.VULKAN_GSQ_WORDS, named)
+            self.assertIsNone(F.vulkan_gsq_refusal(named, vulkan=False), named)
+        for named in ("Ultra", "Compact", "/m/" + F.MODEL_FILES["Compact"], "/m/NemoChonk-Nano-95B-A7B-UD-Q4_K_XL.gguf", None, ""):
+            self.assertIsNone(F.vulkan_gsq_refusal(named, vulkan=True), named)
+
+    def test_never_recommended_on_the_vulkan_engine(self):
+        from strata_control import nemochonk_fit as N
+        self.assertIn(N.recommend([24.0], 32.0, include_gsqrco=True), F.GSQRCO_BUILDS)                # the HIP / CUDA rule: a GSQ-RCO build
+        got = N.recommend([24.0], 32.0, include_gsqrco=True, backend="hip", vulkan=True, card=self.RX7900XTX)
+        self.assertIn(got, F.BUILDS)
+        self.assertEqual(got, N.recommend([24.0], 32.0, backend="hip", vulkan=True, card=self.RX7900XTX))
+
+    def test_build_run_config_refuses_on_the_vulkan_engine(self):
+        with tempfile.TemporaryDirectory() as td:
+            vk, hip = Path(td) / "vk", Path(td) / "hip"
+            for folder, backend in ((vk, "vulkan"), (hip, "hip")):
+                folder.mkdir()
+                (folder / F.EXE).write_bytes(b"x")
+                (folder / "engine-component.json").write_text(json.dumps({"backend": backend}), encoding="utf-8")
+            with self.assertRaises(ValueError) as cm:
+                F.build_run_config(self.GSQ, vk / F.EXE, [self.RX7900XTX], 64.0)
+            self.assertIn(F.VULKAN_GSQ_WORDS, str(cm.exception))
+            cfg = F.build_run_config(self.GSQ, hip / F.EXE, [self.RX7900XTX], 64.0)                   # the HIP engine: as before
+            self.assertEqual(cfg["args"][:2], ["--model", str(Path(self.GSQ))])
+            cfg = F.build_run_config("/m/" + F.MODEL_FILES["Compact"], vk / F.EXE, [self.RX7900XTX], 64.0)     # a pack on the Vulkan engine: as before
+            self.assertEqual(cfg["args"][1], str(Path("/m/" + F.MODEL_FILES["Compact"])))
+
+    def setup_words(self, vulkan: bool, **kw) -> str:
+        """What setup says when it stops (install_nemochonk with the Install harness)."""
+        import contextlib
+        import io
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}), contextlib.redirect_stdout(out):
+            home_dir = Path(td)
+            Install.prepare(Install(), home_dir, vision_file=False)
+            if kw.get("gguf_dir") == "GSQ":
+                own = home_dir / "own"
+                own.mkdir()
+                with open(own / F.GSQRCO_MODEL_FILES["GSQ-RCO-IQ3_S"], "wb") as f:
+                    sparse_sized(f, F.GSQRCO_FILES[F.GSQRCO_MODEL_FILES["GSQ-RCO-IQ3_S"]][0])
+                kw["gguf_dir"] = str(own / F.GSQRCO_MODEL_FILES["GSQ-RCO-IQ3_S"])
+            a = ns(models_dir=str(home_dir / "models"), context=65536, vision="no", mtp="off", **kw)
+            with mock.patch.object(strata_setup, "say", side_effect=lambda *x, **k: print(*x)), self.assertRaises(SystemExit):
+                Install.run_install(Install(), a, home_dir, vulkan)
+        return out.getvalue()
+
+    def test_setup_refuses_a_named_build_in_words(self):
+        self.assertIn(F.VULKAN_GSQ_WORDS, self.setup_words(True, model="GSQ-RCO-IQ3_S"))           # (the HIP engine installs it since 0.2.42: test_the_refusal)
+
+    def test_setup_refuses_a_file_of_the_persons_own_in_words(self):
+        self.assertIn(F.VULKAN_GSQ_WORDS, self.setup_words(True, gguf_dir="GSQ"))                     # (the HIP engine runs it since 0.2.42: test_the_refusal)
+
+    def test_strata_launch_refuses_in_words(self):
+        gpus = [{"vendor": "amd", "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "usable": True}]
+        for vulkan in (True, False):
+            for kw in ({"model": "GSQ-RCO-IQ3_S"}, {"model_path": self.GSQ}):
+                with self.subTest(vulkan=vulkan, **kw), mock.patch.object(F, "vulkan_engine", return_value=vulkan):
+                    notes = S.check_nemochonk(S.LaunchSettings(family="nemochonk", **kw), vram_gb=24.0, ram_gb=64.0, vendor="amd", cards=gpus)
+                    errors = [n for n in notes if n.level == "error"]
+                    self.assertEqual(len(errors), 1 if vulkan else 0)
+                    if vulkan:
+                        self.assertIn(F.VULKAN_GSQ_WORDS, errors[0].text)
+                        self.assertIn("GSQ-RCO-IQ3_S", errors[0].text)
+        with mock.patch.object(F, "vulkan_engine", return_value=True):
+            notes = S.check_nemochonk(S.LaunchSettings(family="nemochonk", model="Compact"), vram_gb=24.0, ram_gb=64.0, vendor="amd", cards=gpus)
+            self.assertEqual([n for n in notes if n.level == "error"], [])                             # a pack on the Vulkan engine: as before
+            notes = S.check_nemochonk(S.LaunchSettings(family="nemochonk", model="GSQ-RCO-IQ3_S"), vram_gb=24.0, ram_gb=64.0, vendor="nvidia", cards=[])
+            self.assertEqual([n for n in notes if n.level == "error"], [])                             # an NVIDIA PC never runs the AMD Vulkan engine
+
+    def test_the_server_start_refuses_in_words(self):
+        from serve import nemochonk_kind as K
+        with tempfile.TemporaryDirectory() as td:
+            exes = {}
+            for backend in ("vulkan", "hip"):
+                folder = Path(td) / backend
+                folder.mkdir()
+                (folder / F.EXE).write_bytes(b"x")
+                (folder / "engine-component.json").write_text(json.dumps({"backend": backend}), encoding="utf-8")
+                exes[backend] = str(folder / F.EXE)
+            cfg = {"arch": "nemochonk", "backend": "hip", "args": ["--model", self.GSQ, "--ctx", "65536"]}
+            with self.assertRaises(SystemExit) as cm:
+                K.engine_args(dict(cfg), exes["vulkan"], announce=False)
+            self.assertIn(F.VULKAN_GSQ_WORDS, str(cm.exception))
+            with mock.patch.object(K, "memory_args", side_effect=lambda a, *x, **k: a):
+                self.assertEqual(K.engine_args(dict(cfg), exes["hip"], announce=False)[:2], ["--model", self.GSQ])     # the HIP engine: the start as before
+                pack = {**cfg, "args": ["--model", "/m/" + F.MODEL_FILES["Compact"], "--ctx", "65536"]}
+                self.assertEqual(K.engine_args(dict(pack), exes["vulkan"], announce=False)[:2], ["--model", "/m/" + F.MODEL_FILES["Compact"]])
+
+
 if __name__ == "__main__":
     unittest.main()

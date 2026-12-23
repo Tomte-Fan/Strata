@@ -17251,6 +17251,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         elif p.is_dir():
             cand = nemochonk_family.local_model_in(p, build=req_build or a.model)
             local = cand
+        if vulkan and local is not None and nemochonk_family.vulkan_gsq_refusal(local, vulkan=True):
+            fail(nemochonk_family.vulkan_gsq_refusal(local, vulkan=True), "install Compact or Ultra (.strata) instead, or choose the HIP engine: strata components use newest")
         if local is not None and local.suffix.lower() == ".gguf" and not nemochonk_family.is_gsqrco_path(local):
             fail(nemochonk_family.gguf_unsupported_words(local), "install GSQ-RCO-IQ3_S..IQ2_XXS (.gguf) or Compact / Ultra (.strata) instead")
         if local is not None and local.suffix.lower() == ".strata":
@@ -17260,6 +17262,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     model = (nemochonk_family.build_of_file(local) if local is not None else None) or (resolved_req if resolved_req in nemochonk_family.ALL_BUILDS else None) or (
         nemochonk_family.community_size(local) if local is not None else None) or rec_fn([c["vram_gb"] for c in cards], ram_gib, unified=unified, mac=mac, vision=vision, ram_available_gib=ram_avail,
                                                                                 **vulkan_plan)
+    if vulkan and nemochonk_family.vulkan_gsq_refusal(a.model, vulkan=True):           # a GSQ-RCO build named on the AMD Vulkan engine: said plainly
+        fail(nemochonk_family.vulkan_gsq_refusal(a.model, vulkan=True), "choose: " + ", ".join(nemochonk_family.BUILDS) + ", or the HIP engine: strata components use newest")
     if a.model and resolved_req not in nemochonk_family.ALL_BUILDS and a.model not in nemochonk_family.COMMUNITY_SIZES:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(nemochonk_family.ALL_BUILDS))
     if own and local is None:
