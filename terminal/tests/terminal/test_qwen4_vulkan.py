@@ -390,5 +390,73 @@ class VramReserve(unittest.TestCase):
                     self.assertEqual(C.on_vulkan_main_engine(S.LaunchSettings(family="qwen", model="q2_0"), comp), want)
 
 
+class SetupReserveAtStart(unittest.TestCase):
+    """The `--vram-reserve-mib 512` setup writes for a GGUF build (qwen4_family.GGUF_RUN_ARGS) is left out at the server's start on the AMD Vulkan engine, so the engine keeps its own
+    1280 MiB (generate.cpp kVkAutoReserveMib).  The person's own number, any other number and every other engine are unchanged."""
+
+    ARGS = ["--native", "/m/trunk40.gguf", "--expert-cache", "auto", "--prefill", "4096", "--vram-reserve-mib", "512", "--spec", "2"]
+    CFG = {"model_name": GGUF, "arch": "qwen4exp_q4_lite", "backend": "hip", "args": ARGS}
+
+    def run_rule(self, cfg=None, args=None, *, on_vulkan=True):
+        import contextlib
+        import io
+        from serve import qwen4_kind
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            got = qwen4_kind.without_vulkan_low_reserve(cfg or self.CFG, list(args or self.ARGS), on_vulkan=on_vulkan)
+        return got, out.getvalue()
+
+    def test_setups_512_is_left_out_on_the_vulkan_engine(self):
+        got, said = self.run_rule()
+        self.assertNotIn("--vram-reserve-mib", got)
+        self.assertEqual(got, ["--native", "/m/trunk40.gguf", "--expert-cache", "auto", "--prefill", "4096", "--spec", "2"])
+        self.assertIn("AMD Vulkan engine keeps 1280 MiB", said)
+
+    def test_unchanged_elsewhere(self):
+        self.assertEqual(self.run_rule(on_vulkan=False), (self.ARGS, ""))                                    # the HIP engine: as before
+        for be in ("cuda", "sycl", "metal"):
+            self.assertEqual(self.run_rule({**self.CFG, "backend": be})[0], self.ARGS, be)
+        other = [("1536" if a == "512" else a) for a in self.ARGS]                                         # the app's 1536 on a 16 GB display card
+        self.assertEqual(self.run_rule(args=other)[0], other)
+        self.assertEqual(self.run_rule({**self.CFG, "user_args": ["--vram-reserve-mib", "512"]})[0], self.ARGS)       # the person's own 512
+        self.assertEqual(self.run_rule({**self.CFG, "vram_reserve_mib": 512})[0], self.ARGS)                           # the app's "GPU memory for other apps"
+        self.assertEqual(self.run_rule({**self.CFG, "vram_reserve_mib": 512, "ui_reserve_applied": 512})[0], ["--native", "/m/trunk40.gguf", "--expert-cache", "auto", "--prefill", "4096", "--spec", "2"])
+        self.assertEqual(self.run_rule(args=self.ARGS[:6])[0], self.ARGS[:6])                                # no reserve at all
+
+    def test_the_engine_program_decides(self):
+        from serve import qwen4_kind
+        with tempfile.TemporaryDirectory() as td:
+            vk = engine_folder(Path(td) / "vk", "vulkan")
+            hip = engine_folder(Path(td) / "hip", "hip")
+            self.assertNotIn("--vram-reserve-mib", qwen4_kind.without_vulkan_low_reserve(self.CFG, list(self.ARGS), str(vk), announce=False))
+            self.assertEqual(qwen4_kind.without_vulkan_low_reserve(self.CFG, list(self.ARGS), str(hip), announce=False), self.ARGS)
+
+    def test_the_whole_start(self):
+        """server.engine_args (the start the app and `strata launch` make): the Vulkan engine's start has no reserve, the HIP engine's keeps setup's 512."""
+        import contextlib
+        import io
+        from serve import qwen4_kind, server
+        cfg = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": GGUF, "backend": "hip", "drafting": "off",
+               "args": list(self.ARGS) + ["--max-context", "32768"]}
+        with tempfile.TemporaryDirectory() as td:
+            for backend, want in (("vulkan", None), ("hip", "512")):
+                exe = engine_folder(Path(td) / backend, backend)
+                with self.subTest(backend=backend), mock.patch.object(drafting, "hardware_for", return_value=("hip", ["gfx1201"])), \
+                        mock.patch.object(qwen4_kind, "probe", return_value={"arch": "qwen4exp_q4_lite", "images": "1"}), contextlib.redirect_stdout(io.StringIO()):
+                    args = server.engine_args(dict(cfg), str(exe), announce=True)
+                got = args[args.index("--vram-reserve-mib") + 1] if "--vram-reserve-mib" in args[:-1] else None
+                self.assertEqual(got, want)
+
+    def test_the_number_is_the_engines(self):
+        from serve import qwen4_kind
+        src = (Path(__file__).resolve().parents[3] / "engine" / "src" / "program" / "generate.cpp")
+        if not src.is_file():
+            self.skipTest("no engine source here")
+        self.assertIn(f"constexpr int kVkAutoReserveMib = {qwen4_kind.VULKAN_AUTO_RESERVE_MIB};", src.read_text(encoding="utf-8", errors="replace"))
+        app = Path(__file__).resolve().parents[3] / "app" / "host" / "server" / "qwen4.mjs"
+        if app.is_file():
+            self.assertIn(f"export const QWEN4_VULKAN_AUTO_RESERVE_MIB = {qwen4_kind.VULKAN_AUTO_RESERVE_MIB};", app.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
