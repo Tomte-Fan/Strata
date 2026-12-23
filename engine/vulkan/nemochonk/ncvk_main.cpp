@@ -213,6 +213,7 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--prof") o.prof = true;
         else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--dmtp5-lossy") o.lossy = true;
         else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
@@ -282,6 +283,7 @@ int main(int argc, char** argv) {
         else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
         else if (a == "--bench-pcie") bench_pcie_on = true;
         else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--dmtp5-lossy") o.lossy = true;
         else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
         else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
         else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
