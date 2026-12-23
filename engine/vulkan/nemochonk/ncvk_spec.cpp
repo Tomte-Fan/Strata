@@ -6,6 +6,9 @@
 #include "ncvk_mtp.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace ncvk {
 
@@ -22,21 +25,199 @@ static inline uint32_t look_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
     return (h ^ (h >> 16)) & Look::kMask;
 }
 
+// ---- LOOK version 2 -------------------------------------------------------------------------------------------------------------------
+
+namespace {
+// a card's start times (ms) of a window of T rows (T = 1: a plain step), lossless windows (bench-window and spec runs, 2026-12-22/23);
+// T values not measured are interpolated
+struct LookCard { const char* match[3]; const char* name; double cw[Engine::kHistSlots + 1]; };
+const LookCard kLookCards[] = {
+    {{"GFX1201", "9070", nullptr}, "RX 9070 XT", {0, 14.8, 19.9, 25.5, 31.1, 36.6, 42.0, 47.5, 53.0}},
+    {{"NAVI31", "7900", nullptr}, "RX 7900 XTX", {0, 9.9, 11.7, 13.3, 15.0, 16.6, 18.2, 19.8, 21.3}},
+    {{"NAVI21", "6900", nullptr}, "RX 6900 XT", {0, 16.7, 22.4, 28.2, 34.0, 38.5, 43.0, 47.6, 52.1}},
+};
+// the prior chance of a LOOK draft by the match's bin (LookModel::bin: 3-4, 5-7, 8-13, 14-31, 32+ tokens), weight kPriorN drafts
+constexpr double kLookPrior[LookModel::kBins] = {0.40, 0.65, 0.85, 0.93, 0.96};
+constexpr double kPriorN = 4.0;
+
+inline uint32_t look_hash_n(const int32_t* p, int n) {
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < n; ++i) h = (h ^ static_cast<uint32_t>(p[i])) * 16777619u + static_cast<uint32_t>(i) * 2654435761u;
+    return (h ^ (h >> 15) ^ (h >> 27)) & Look::kMask;
+}
+}  // namespace
+
+LookModel& look_model() {
+    static LookModel m;
+    return m;
+}
+
+void LookModel::start(const char* dev_name) {
+    init = true;
+    const LookCard* t = &kLookCards[0];
+    for (const LookCard& c : kLookCards)
+        for (const char* k : c.match)
+            if (k && dev_name && std::strstr(dev_name, k)) { t = &c; card = c.name; }
+    std::memcpy(cw0, t->cw, sizeof cw0);
+    if (const char* e = std::getenv("NCVK_LOOK_MARGIN")) margin = std::atof(e);
+    std::fprintf(stderr, "[ncvk] LOOK: window times start from the %s table (T2 = %.2f plain steps)\n", card, cw0[2] / cw0[1]);
+}
+
+double LookModel::t_of(int T) const {
+    T = std::max(1, std::min(Engine::kHistSlots, T));
+    const double scale = cw[1] > 0 ? cw[1] / cw0[1] : 1.0;
+    const double plain = cw[1] > 0 ? cw[1] : cw0[1];
+    if (T == 1) return plain;
+    // the fitted line, with the start table's T = 2 and T = 8 (scaled) as one window each
+    const double x2 = 1.0, y2 = cw0[2] * scale, x8 = Engine::kHistSlots - 1.0, y8 = cw0[Engine::kHistSlots] * scale;
+    const double w = sw + 2.0, x = sx + x2 + x8, xx = sxx + x2 * x2 + x8 * x8, y = sy + y2 + y8, xy = sxy + x2 * y2 + x8 * y8;
+    const double den = w * xx - x * x;
+    const double B = den > 1e-9 ? (w * xy - x * y) / den : (y8 - y2) / (x8 - x2);
+    const double A = (y - B * x) / w;
+    return std::max(plain, A + std::max(0.0, B) * (T - 1));
+}
+
+void LookModel::note_window(int T, double ms) {
+    if (T < 1 || T > Engine::kHistSlots || !(ms > 0)) return;
+    if (seen[T] < (T == 1 ? 2 : 1)) { ++seen[T]; return; }  // the first windows of a size run cold (pipelines, caches): not a measurement
+    if (T == 1) {
+        if (cw[1] <= 0) cw[1] = cw0[1];                       // (the average starts from the start table)
+        cw[1] = 0.85 * cw[1] + 0.15 * ms;
+        return;
+    }
+    const double d = 0.97, x = T - 1.0;
+    sw = d * sw + 1.0; sx = d * sx + x; sxx = d * sxx + x * x; sy = d * sy + ms; sxy = d * sxy + x * ms;
+}
+
+double LookModel::q(int b, int j) const {
+    b = std::max(0, std::min(kBins - 1, b));
+    j = std::max(0, std::min(Engine::kHistSlots - 1, j));
+    // (the prior of a later draft: its run of matched tokens is one longer)
+    const double pr = j == 0 ? kLookPrior[b] : std::min(0.97, kLookPrior[b] + 0.15);
+    return (acc[b][j] + pr * kPriorN) / (dr[b][j] + kPriorN);
+}
+
+void LookModel::note(int b, int k, int n_acc) {
+    b = std::max(0, std::min(kBins - 1, b));
+    // draft j was checked when drafts 0..j-1 were accepted (j <= n_acc), accepted when j < n_acc; old counts fade
+    for (int j = 0; j < k && j < Engine::kHistSlots; ++j) {
+        acc[b][j] *= 0.98;
+        dr[b][j] *= 0.98;
+        if (j > n_acc) continue;
+        dr[b][j] += 1.0;
+        if (j < n_acc) acc[b][j] += 1.0;
+    }
+}
+
+int LookModel::choose(int b, int avail) const {
+    // every 16th choice takes all the drafts there are: the later drafts' chances stay measured
+    if ((++n_choose & 15u) == 0) return std::min(avail, Engine::kHistSlots - 1);
+    const double plain = (1.0 + margin) / t_of(1);
+    int best = 0;
+    double best_v = plain, e = 1.0, run = 1.0;
+    for (int k = 1; k <= avail && k + 1 <= Engine::kHistSlots; ++k) {
+        run *= q(b, k - 1);
+        e += run;
+        const double v = e / t_of(k + 1);
+        if (v > best_v) { best_v = v; best = k; }
+    }
+    return best;
+}
+
+void Look::index2(size_t p) {
+    for (int t = 0; t < kTabs; ++t) {
+        const int n = kGram[t];
+        if (p + 1 < static_cast<size_t>(n)) break;
+        const uint32_t s = look_hash_n(toks.data() + p + 1 - n, n);
+        tab[t][s * kWays + head[t][s]] = static_cast<int32_t>(p);
+        head[t][s] = static_cast<uint8_t>((head[t][s] + 1) & (kWays - 1));
+    }
+}
+
 void Look::reset(const int32_t* prompt, int n) {
-    htab.assign(kMask + 1, -1);
+    static const int ver = [] { const char* e = std::getenv("NCVK_LOOK"); return e ? std::atoi(e) : 2; }();
+    static const int mm = [] { const char* e = std::getenv("NCVK_LOOK_MIN"); return e ? std::max(2, std::atoi(e)) : 3; }();
+    version = ver == 1 ? 1 : 2;
+    min_match = mm;
     toks.assign(prompt, prompt + std::max(0, n));
-    for (int i = 3; i + 1 < n; ++i) htab[look_hash4(prompt[i - 3], prompt[i - 2], prompt[i - 1], prompt[i])] = i;
+    cur_end = -1;
+    cur_sz = 0;
+    last_len = 0;
+    if (version == 1) {
+        htab.assign(kMask + 1, -1);
+        for (int i = 3; i + 1 < n; ++i) htab[look_hash4(prompt[i - 3], prompt[i - 2], prompt[i - 1], prompt[i])] = i;
+        return;
+    }
+    for (int t = 0; t < kTabs; ++t) {
+        tab[t].assign(static_cast<size_t>(kMask + 1) * kWays, -1);
+        head[t].assign(kMask + 1, 0);
+    }
+    for (int i = 0; i + 1 < n; ++i) index2(static_cast<size_t>(i));
 }
 
 void Look::append(const int32_t* t, int n) {
     for (int i = 0; i < n; ++i) {
         const size_t sz = toks.size();
-        if (sz >= 4) htab[look_hash4(toks[sz - 4], toks[sz - 3], toks[sz - 2], toks[sz - 1])] = static_cast<int32_t>(sz - 1);
+        if (version == 1) {
+            if (sz >= 4) htab[look_hash4(toks[sz - 4], toks[sz - 3], toks[sz - 2], toks[sz - 1])] = static_cast<int32_t>(sz - 1);
+        } else if (sz >= 1) {
+            index2(sz - 1);
+        }
         toks.push_back(t[i]);
     }
 }
 
-int Look::propose(int32_t y_cur, int max_k, int32_t* out) const {
+int Look::match(int& len, int want) const {
+    len = 0;
+    const int sz = static_cast<int>(toks.size());
+    if (sz < min_match + 1) return -1;
+    const int32_t* T = toks.data();
+    // the longest match wins; past kSure tokens every match is sure, and the one with more tokens after it (up to `want`) wins: the latest
+    // repeat of a long run is often the answer itself, a few tokens back, with too few tokens after it for a full window
+    constexpr int kSure = 24;
+    int best = -1, best_len = 0, best_av = 0;
+    auto check = [&](int p) {
+        if (p < 0 || p + 1 >= sz || p == best) return;
+        int L = 0;
+        while (L < kMaxMatch && p - L >= 0 && T[p - L] == T[sz - 1 - L]) ++L;
+        if (L < min_match) return;
+        const int av = std::min(want, sz - 1 - p), Ls = std::min(L, kSure), Lb = std::min(best_len, kSure);
+        if (Ls > Lb || (Ls == Lb && (av > best_av || (av == best_av && (L > best_len || (L == best_len && p > best)))))) {
+            best_len = L; best = p; best_av = av;
+        }
+    };
+    if (cur_end >= 0) check(cur_end + static_cast<int>(toks.size() - cur_sz));
+    for (int t = kTabs - 1; t >= 0; --t) {
+        const int n = kGram[t];
+        if (sz < n) continue;
+        const uint32_t s = look_hash_n(T + sz - n, n);
+        for (int w = 0; w < kWays; ++w) check(tab[t][s * kWays + w]);
+    }
+    len = best_len;
+    return best;
+}
+
+int Look::propose(int32_t y_cur, int max_k, int32_t* out, const LookModel* model) {
+    last_len = 0;
+    if (version == 1) return propose1(y_cur, max_k, out);
+    if (!on || max_k <= 0) return 0;
+    const size_t sz = toks.size();
+    if (sz < 4 || toks[sz - 1] != y_cur) return 0;
+    int L = 0;
+    const int p = match(L, max_k);
+    if (p < 0) { cur_end = -1; return 0; }
+    cur_end = p;
+    cur_sz = sz;
+    last_len = L;
+    int avail = 0;
+    const int lim = std::min<int>(max_k, static_cast<int>(sz - 1 - static_cast<size_t>(p)));
+    while (avail < lim && toks[static_cast<size_t>(p + 1 + avail)] != 2) ++avail;  // stop before EOS
+    const int k = model ? model->choose(LookModel::bin(L), avail) : avail;
+    for (int i = 0; i < k; ++i) out[i] = toks[static_cast<size_t>(p + 1 + i)];
+    return k;
+}
+
+int Look::propose1(int32_t y_cur, int max_k, int32_t* out) const {
     if (!on || max_k <= 0) return 0;
     const size_t sz = toks.size();
     if (sz < 5 || toks[sz - 1] != y_cur) return 0;
@@ -62,6 +243,11 @@ void SpecRun::begin(const int32_t* prompt, int n, int32_t y0, bool mtp) {
     const Tensor& lmw = E.T("output.weight");
     hfin_raw1 = !lmw.fwht || gemv_fwht_shape(lmw.code, lmw.cols, false);
     y = y0;
+    LookModel& lm = look_model();
+    if (!lm.init) {
+        gpu::DeviceProp dp{};
+        lm.start(gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "");
+    }
     if (FILE* f = spec_log()) std::fprintf(f, "R %d %d\n", n, m ? 1 : 0);
     lk.reset(prompt, n);
     lk.append(&y, 1);
@@ -75,12 +261,17 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     const double td0 = now_s();
     const int max_win = std::min(std::min(std::min(so.max_window, max_rows), Engine::kHistSlots) - 1, budget - 1);
     const int eff_d = m ? std::max(1, std::min(m->max_depth, max_win)) : 0;
-    int k = max_win > 0 ? lk.propose(y, max_win, chain) : 0;
+    LookModel& lm = look_model();
+    int k = max_win > 0 ? lk.propose(y, max_win, chain, &lm) : 0;
+    const int look_len = lk.last_len;
     bool used_look = false, used_mtp = false, forced_plain = false;
     int m_depth_last = 0;
     bool gated_now = false;
     const bool exploring = m && m->gate_closed();  // (a DMTP-5 cycle now is an exploring one)
-    if (k >= std::max(1, so.look_min) && (!m || k >= 2 || eff_d == 1)) {
+    // with the DMTP-5 drafter (its gate open), a LOOK draft goes first only from a strong match (8 tokens, or 6 and 3 drafts): a short match
+    // in free text drafts worse than DMTP-5 (RX 7900 XTX, the stopped chats: 111-113 tok/s with 4-gram LOOK, 107 with every 3-token match)
+    const bool look_strong = lk.version != 2 || look_len >= 8 || (look_len >= 6 && k >= 3);
+    if (k >= std::max(1, so.look_min) && (!m || ((k >= 2 || eff_d == 1) && (look_strong || m->gate_closed())))) {
         used_look = true;
     } else if (m && max_win > 0 && m->gate_on && m->since_plain >= 64) {
         k = 0;  // a plain step after 64 cycles without one: plain_ms stays measured (else slow cold first steps could hold the gate open)
@@ -137,6 +328,7 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
         const double dt = now_s() - tv0;
         // (a forced plain step is the only fresh plain time while the gate is open: it weighs more)
         if (m) m->note_window(1, 1e3 * dt, forced_plain ? 0.5 : 0.1);
+        lm.note_window(1, 1e3 * dt);
         if (used_mtp) {  // (E.mtp: m is null here when the step above had no unrotated row)
             ++st.mtp_plain;
             E.mtp->gain = 0.9 * E.mtp->gain - 0.1 * 1e3 * (tv0 - td0);  // the draft time, nothing saved
@@ -166,6 +358,8 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     st.t_verify += tp - tv0;
     st.win_ms[T] += 1e3 * (tp - tv0);
     if (m) m->note_window(T, 1e3 * (tp - tv0));
+    lm.note_window(T, 1e3 * (tp - tv0));
+    if (used_look && lk.version == 2) lm.note(LookModel::bin(look_len), k, n_acc);
     if (used_mtp) {
         const double g = (n_acc + 1) * m->plain_ms() - 1e3 * (tp - td0);
         m->gain = 0.9 * m->gain + 0.1 * g;
@@ -186,6 +380,7 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     }
     if (FILE* f = spec_log()) {
         std::fprintf(f, "%c %d %d %.3f %.3f", used_look ? 'L' : 'M', k, n_acc, 1e3 * (now_s() - td0), 1e3 * (tv0 - td0));
+        if (used_look) std::fprintf(f, " len %d q %.3f %.3f", look_len, lm.q(LookModel::bin(look_len), 0), lm.q(LookModel::bin(look_len), k - 1));
         if (used_mtp) for (int d = 0; d < m_depth_last; ++d) std::fprintf(f, " %.3f", m->res_h[d].prob);
         std::fprintf(f, "\n");
     }
