@@ -564,6 +564,7 @@ void Engine::alloc_spec() {
 void Engine::reset() {
     past = 0;
     pp_fresh = true;
+    hist_ready = false;  // the last request's misses: a new prompt's chunks overwrite the scratch ring they sit in
     for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
     for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
     q.wait();
@@ -880,6 +881,9 @@ static void trace_state(Engine& E, int lid, int Tn, const char* what) {
 
 void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
     if (n > 1 && !vexact) loan_take(kLoanPrompt);  // a prompt chunk: its rows back from the cache
+    // a prompt chunk reuses the scratch slots (the server runs its middle chunks through here, not forward()): the last step's misses are
+    // gone from the ring, and a 1-token last chunk (forward -> step_begin -> promote_step) must not admit them
+    if (n > 1 && !vexact) hist_ready = false;
     pp_admit_now = pp_admit > 0 && pp_fresh && want_logits && n > 1 && !vexact && ed_h && uniform_flags;
     if (pp_admit_now) ++tick_no;  // (the admitted slots: not victims of this prompt's later layers)
     if (!vexact) kv_need(past + n);
