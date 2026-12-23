@@ -46,6 +46,10 @@ void moe_combine16_first_form(const uint16_t* Dm16, const int32_t* slot, const f
 void moe_combine_first_form(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
                             float* bo, int64_t T, void* stream, const float* row_sd = nullptr);
 
+// the prompt GEMMs' modules with the loads overlapping the matrix steps (pf_gemm_cmg, pf_hcd_cmg, pf_upmix_cmg): on unless
+// STRATA_VK_GEMM_CMG=0, on RX 7000 / 9000 (prefill_gemm.cpp)
+bool vk_cm_g_on();
+
 // the split-k partials' scratch of a stream (prefill_gemm.cpp): its address, and its size in *bytes
 void* vk_split_scratch(void* stream, size_t* bytes);
 

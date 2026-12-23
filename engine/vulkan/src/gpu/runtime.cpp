@@ -282,6 +282,9 @@
 #include "qsa_prompt_attn_rf16_spv.h"
 #include "pf_gemm_cm_spv.h"
 #include "pf_gemm_cm256_spv.h"
+#include "pf_gemm_cmg_spv.h"
+#include "pf_hcd_cmg_spv.h"
+#include "pf_upmix_cmg_spv.h"
 #include "pf_upmix_cm_spv.h"
 #include "pf_upmix_d2_spv.h"
 #include "pf_hcd_cm_spv.h"
@@ -965,6 +968,9 @@ constexpr ShaderEntry kShaders[] = {
     {"qsa_prompt_attn_rf16", "qsa_prompt_attn_rf", qsa_prompt_attn_rf16_spv, sizeof(qsa_prompt_attn_rf16_spv), false, 32, 128, kNeedCmF16},   // -DBL=16
     {"pf_gemm_cm", "pf_gemm_cm", pf_gemm_cm_spv, sizeof(pf_gemm_cm_spv), false, 32, 256, kNeedCmF16},
     {"pf_gemm_cm256", "pf_gemm_cm256", pf_gemm_cm256_spv, sizeof(pf_gemm_cm256_spv), false, 32, 256, kNeedCmF16},
+    {"pf_gemm_cmg", "pf_gemm_cmg", pf_gemm_cmg_spv, sizeof(pf_gemm_cmg_spv), false, 32, 256, kNeedCmF16},
+    {"pf_hcd_cmg", "pf_hcd_cmg", pf_hcd_cmg_spv, sizeof(pf_hcd_cmg_spv), false, 32, 256, kNeedCmF16},
+    {"pf_upmix_cmg", "pf_upmix_cmg", pf_upmix_cmg_spv, sizeof(pf_upmix_cmg_spv), false, 32, 256, kNeedCmF16},
     // the hyper-connection read's up projection + gr_mix_r (gr_upmix): pf_gemm_cm's subgroup layout, and pf_gemm_big_d2's
     {"pf_upmix_cm", "pf_upmix_cm", pf_upmix_cm_spv, sizeof(pf_upmix_cm_spv), false, 32, 256, kNeedCmF16},
     {"pf_upmix_d2", "pf_upmix_d2", pf_upmix_d2_spv, sizeof(pf_upmix_d2_spv), false, 32, 256},

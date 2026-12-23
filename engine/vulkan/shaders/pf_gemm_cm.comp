@@ -36,6 +36,22 @@
 // skips the products of its column blocks past N (the last tile holds only the inject's block).  The down columns are
 // pf_gemm_cm's chain, the same bits as pf_gemm_cm without split k; split k writes all N columns' partials to the
 // scratch (ldy N) and pf_hcd_red adds them in slice order into lo and inj.
+//
+// CM_G (pf_gemm_cmg; with HCD pf_hcd_cmg: -DCM_G=2): the same products, the same bits, loaded so the loads overlap the
+// matrix steps.  The RADV ISA of the kernel above waited for every step's global loads in the step that issued them:
+// fetch's branches (one per bound) and the BF16 turn on the loaded value end a basic block or use the value, and ACO
+// then waits.  Here:
+//   - no branch and no use of a loaded value before it is staged: a token row past T or a weight row past N reads the
+//     last row instead of zeros (a row of A feeds only its own token's outputs and a row of W only its own column's,
+//     which are never stored, so every stored output takes exactly the products it took before); K is a multiple of 32
+//     (the host's rule) so no step reads past K, and the look-ahead past the last step reads a clamped address and is
+//     never staged; the BF16 turn happens as the values are staged, where the step waits for them anyway;
+//   - one register set, loaded right after the step's second barrier (issued beside the stores, ACO gave the loads new
+//     registers and copied them back at the loop's end, which waits there);
+//   - the workgroups walk the tiles in groups of 8 token tiles, each group sweeping every column tile, so a weight tile
+//     is read by 8 workgroups that run together and the group's token rows stay in the caches.
+// vk-gemm's VK_GEMM_BENCH at 16,051 tokens (2026-12-22, 2 rounds): RX 7900 XTX 68-71 -> 83-91 TFLOP/s, RX 9070 XT 92-94 ->
+// 102-107; VK_GEMM_HASH and vk-pgr: the same bits as pf_gemm_cm / pf_hcd_cm.
 #version 450
 #extension GL_KHR_cooperative_matrix : require
 #extension GL_KHR_memory_scope_semantics : require
@@ -46,6 +62,10 @@
 #extension GL_EXT_control_flow_attributes : require
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#if defined(CM_G) && CM_G == 2
+#define HCD 1
+#endif
 
 #ifdef HCD
 layout(push_constant) uniform Pc {   // prefill_hcd.cpp PcHcd, 80 bytes
@@ -85,6 +105,13 @@ const uint BUF = ROWS * RS;            // uvec4 a buffer
 const uint WN = BN / 4u;               // columns a subgroup
 const uint FM = 4u, FN = WN / 16u;     // 16 x 16 blocks a subgroup: 4 along the tokens, FN along the columns
 const uint NL = ROWS * 4u / 256u;      // uvec4 loads an invocation a step
+#ifdef CM_G
+const uint GM = 8u;                    // token tiles a group
+uint tile_m, tile_n;                   // this workgroup's token tile and column tile
+#else
+#define tile_m gl_WorkGroupID.y
+#define tile_n gl_WorkGroupID.x
+#endif
 
 shared uvec4 sh[BUF];
 
@@ -98,15 +125,37 @@ shared uvec4 sh[BUF];
 uint bf2h(uint w) { return packHalf2x16(vec2(uintBitsToFloat(w << 16u), uintBitsToFloat(w & 0xFFFF0000u))); }
 uvec4 as_f16(uvec4 v) { return pc.mode == 0 ? uvec4(bf2h(v.x), bf2h(v.y), bf2h(v.z), bf2h(v.w)) : v; }
 
+#ifdef CM_G
+// CM_G's loads: no branch, the value as it is in memory (staged through as_f16)
+uvec4 fx(uint r, uint c, uint k0, uint ldx) {   // X row r
+    const uint k = min(k0 + c * 8u, uint(pc.K) - 8u);
+    const uint t = min(tile_m * BM + r, uint(pc.T) - 1u);
+    return V4(pc.x + uint64_t((t * ldx + k) * 2u)).v;
+}
+uvec4 fw(uint r, uint c, uint k0) {   // W row r
+    const uint k = min(k0 + c * 8u, uint(pc.K) - 8u);
+    const uint n = min(tile_n * BN + r, uint(pc.N) - 1u);
+#ifdef HCD
+    const uint64_t a = n < uint(pc.nd) ? pc.w + uint64_t((n * uint(pc.K) + k) * 2u)
+                                       : pc.wi + uint64_t(((n - uint(pc.nd)) * uint(pc.K) + k) * 2u);
+    return V4(a).v;
+#else
+    return V4(pc.w + uint64_t((n * uint(pc.K) + k) * 2u)).v;
+#endif
+}
+const uint NLX = BM * 4u / 256u;       // an invocation's loads of X rows: the first NLX of its NL
+#define FETCH_G(l, idx, k0) ((l) < NLX ? fx((idx) >> 2u, (idx) & 3u, (k0), ldx) : fw(((idx) >> 2u) - BM, (idx) & 3u, (k0)))
+#endif
+
 uvec4 fetch(uint r, uint c, uint k0, uint ldx) {
     const uint k = k0 + c * 8u;
     if (k >= uint(pc.K)) return uvec4(0u);
     if (r < BM) {
-        const uint t = gl_WorkGroupID.y * BM + r;
+        const uint t = tile_m * BM + r;
         if (t >= uint(pc.T)) return uvec4(0u);
         return as_f16(V4(pc.x + uint64_t((t * ldx + k) * 2u)).v);
     }
-    const uint n = gl_WorkGroupID.x * BN + (r - BM);
+    const uint n = tile_n * BN + (r - BM);
     if (n >= uint(pc.N)) return uvec4(0u);
 #ifdef HCD
     if (n >= uint(pc.nd)) return as_f16(V4(pc.wi + uint64_t(((n - uint(pc.nd)) * uint(pc.K) + k) * 2u)).v);
@@ -120,6 +169,16 @@ void main() {
     const uint K = uint(pc.K);
     const uint sg = gl_SubgroupID;
     const uint wm = sg >> 2u, wn = sg & 3u;   // 2 x 4 subgroups
+#ifdef CM_G
+    {   // the dispatch's (x, y) as a linear index, walked in groups of GM token tiles
+        const uint nn = gl_NumWorkGroups.x, nm = gl_NumWorkGroups.y;
+        const uint b = gl_WorkGroupID.y * nn + gl_WorkGroupID.x;
+        const uint first = (b / (GM * nn)) * GM, gs = min(GM, nm - first);
+        const uint rem = b % (GM * nn);
+        tile_m = first + rem % gs;
+        tile_n = rem / gs;
+    }
+#endif
 
     ACC acc[FM][FN];
     for (uint i = 0u; i < FM; ++i)
@@ -134,6 +193,18 @@ void main() {
     // One buffer (BM + BN rows, 20 KB at BN 128) instead of two lets 9 subgroups a SIMD in instead of 4: the Qwen4
     // prompt's products (T 3,999) 30 -> 56-60 TFLOP/s on an RX 9070 XT, 36-42 -> 46-59 on an RX 7900 XTX (vk-gemm's
     // VK_GEMM_BENCH); the k order and so the bits are unchanged.
+#ifdef CM_G
+    uvec4 ra[NL];
+    [[unroll]] for (uint l = 0u; l < NL; ++l) ra[l] = FETCH_G(l, tid + l * 256u, kb);
+    for (uint s = 0u; s < ns; ++s) {
+        if (s > 0u) barrier();   // every subgroup is done with step s - 1
+        [[unroll]] for (uint l = 0u; l < NL; ++l) {
+            const uint idx = tid + l * 256u;
+            sh[(idx >> 2u) * RS + (idx & 3u)] = as_f16(ra[l]);
+        }
+        barrier();
+        [[unroll]] for (uint l = 0u; l < NL; ++l) ra[l] = FETCH_G(l, tid + l * 256u, kb + (s + 1u) * BK);
+#else
     uvec4 ra[NL], rb[NL];
     [[unroll]] for (uint l = 0u; l < NL; ++l) {
         const uint idx = tid + l * 256u;
@@ -156,6 +227,7 @@ void main() {
             }
         }
         barrier();
+#endif
         [[unroll]] for (uint kk = 0u; kk < BK / 8u; kk += 2u) {
             MATA a[FM];
             MATB b[FN];
@@ -165,7 +237,7 @@ void main() {
                 coopMatLoad(b[j], sh, (BM + wn * WN + j * 16u) * RS + kk, RS, gl_CooperativeMatrixLayoutColumnMajor);
 #ifdef HCD
             [[unroll]] for (uint j = 0u; j < FN; ++j) {
-                if (gl_WorkGroupID.x * BN + wn * WN + j * 16u >= uint(pc.N)) continue;   // a block past N: nothing to add
+                if (tile_n * BN + wn * WN + j * 16u >= uint(pc.N)) continue;   // a block past N: nothing to add
                 [[unroll]] for (uint i = 0u; i < FM; ++i) acc[i][j] = coopMatMulAdd(a[i], b[j], acc[i][j]);
             }
 #else
@@ -191,9 +263,9 @@ void main() {
 #endif
     for (uint i = 0u; i < FM; ++i)
         for (uint j = 0u; j < FN; ++j) {
-            const uint t0 = gl_WorkGroupID.y * BM + wm * 64u + i * 16u;
+            const uint t0 = tile_m * BM + wm * 64u + i * 16u;
 #ifdef HCD
-            const uint nb = gl_WorkGroupID.x * BN + wn * WN + j * 16u;   // the block's column in [Wd; Wi]
+            const uint nb = tile_n * BN + wn * WN + j * 16u;   // the block's column in [Wd; Wi]
             if (t0 >= T || nb >= uint(pc.N)) continue;
             const bool to_inj = !hsplit && nb >= ND;
             const uint N = hsplit ? uint(pc.N) : (to_inj ? NI : ND);
@@ -201,7 +273,7 @@ void main() {
             const uint n0 = to_inj ? nb - ND : nb;
             const uint64_t ybase = (to_inj ? pc.inj : pc.y) + uint64_t(gl_WorkGroupID.z) * uint64_t(T) * uint64_t(ldy) * 4ul;
 #else
-            const uint n0 = gl_WorkGroupID.x * BN + wn * WN + j * 16u;
+            const uint n0 = tile_n * BN + wn * WN + j * 16u;
             if (t0 >= T || n0 >= N) continue;
 #endif
             if (t0 + 16u <= T && n0 + 16u <= N) {
