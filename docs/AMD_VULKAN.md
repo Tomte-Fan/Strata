@@ -199,7 +199,8 @@ strata components add-build engine/vulkan/build-nc/nemochonk --backend vulkan
 
 `add-build` keeps it as the engine for NemoChonk-Nano-95B-A7B only. `strata launch --family nemochonk` then runs the
 model on it. It reads Strata's `.strata` files (Compact and Ultra) and speaks the same server protocol as the HIP
-engine. It reads no pictures yet, so `strata launch` turns pictures off on it and downloads no picture reader. It has no
+engine. It does not read the GSQ-RCO GGUF builds: Strata does not offer them with this engine, and says so when one is
+named (they need the HIP engine). It reads no pictures yet, so `strata launch` turns pictures off on it and downloads no picture reader. It has no
 DMTP-5 drafting (off by default in Strata 0.2.35 on every computer but a Mac). It keeps 0.6 GiB of the card's memory
 free beside its expert cache (`--reserve-gib X` changes that). It reads a prompt 2,048 tokens at a time, or 1,024 on a
 card with less than 14 GiB free once the model's fixed part is loaded, such as the 16 GB RX 6900 XT and RX 9070 XT: the
@@ -410,7 +411,7 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
   Other models were not tested.
 - Qwen4-35B-A3B: of Strata's own files only Compact was tested (Balanced and Ultra were not); there are no card tests
   for its kernels yet.
-- NemoChonk-Nano-95B-A7B: no pictures and no DMTP-5 drafting yet.
+- NemoChonk-Nano-95B-A7B: no pictures and no DMTP-5 drafting yet, and no GSQ-RCO GGUF builds (Compact and Ultra only).
 - KV formats: FP16 and int8 everywhere; q4_0 and the mixed K8V4 run the older attention kernels in the prompt.
 - RX 6900 XT prompts are 7% slower than with the HIP engine (no matrix cores; the plain kernels and the CPU-sorted
   path).
