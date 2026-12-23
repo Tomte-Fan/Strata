@@ -91,6 +91,28 @@ uvec4 fetch(uint r, uint c, uint k0) {
     return as_f16(V4(pc.w + uint64_t((n * K + k) * 2u)).v);
 }
 
+#ifdef UPM_BF
+// UPM_BF (pf_upmix_cmg): pf_gemm_cm.comp's CM_G loads (that file says why) - no branch before a load (a token row past T
+// reads the last row: its outputs are never stored), the BF16 -> FP16 turn when the values are staged, one register set
+// loaded after the step's second barrier; K a multiple of 32 (the host's rule).  Each accumulator takes the same products
+// in the same order, so the bits are pf_upmix_cm's (vk-pgr).
+uvec4 fx_raw(uint r, uint c, uint k0) {   // X row r
+    const uint K = uint(pc.K);
+    const uint k = min(k0 + c * 8u, K - 8u);
+    const uint t = min(gl_WorkGroupID.y * BM + r, uint(pc.T) - 1u);
+    return V4(pc.x + uint64_t((t * K + k) * 2u)).v;
+}
+uvec4 fw_raw(uint q, uint c, uint k0) {   // W row q (stream-major: c * 32 + dd)
+    const uint K = uint(pc.K);
+    const uint k = min(k0 + c * 8u, K - 8u);
+    const uint s = q / BD, dd = q % BD;
+    const uint n = s * uint(pc.N) + gl_WorkGroupID.x * BD + dd;
+    return V4(pc.w + uint64_t((n * K + k) * 2u)).v;
+}
+const uint NLX = BM * 4u / 256u;   // an invocation's loads of X rows (the first NLX of NL)
+#define FETCH_RAW(l, idx, k0) ((l) < NLX ? fx_raw((idx) >> 2u, (idx) & 3u, (k0)) : fw_raw(((idx) >> 2u) - BM, (idx) & 3u, (k0)))
+#endif
+
 void main() {
     const uint tid = gl_LocalInvocationIndex;
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
@@ -101,6 +123,24 @@ void main() {
         [[unroll]] for (uint c = 0u; c < 4u; ++c) acc[i][c] = ACC(0.0);
 
     const uint ns = (uint(pc.K) + BK - 1u) / BK;
+#ifdef UPM_BF
+    uvec4 ra[NL];
+    [[unroll]] for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        ra[l] = FETCH_RAW(l, idx, 0u);
+    }
+    for (uint s = 0u; s < ns; ++s) {
+        if (s > 0u) barrier();
+        [[unroll]] for (uint l = 0u; l < NL; ++l) {
+            const uint idx = tid + l * 256u;
+            sh[(idx >> 2u) * RS + (idx & 3u)] = as_f16(ra[l]);
+        }
+        barrier();
+        [[unroll]] for (uint l = 0u; l < NL; ++l) {
+            const uint idx = tid + l * 256u;
+            ra[l] = FETCH_RAW(l, idx, (s + 1u) * BK);
+        }
+#else
     uvec4 ra[NL], rb[NL];
     [[unroll]] for (uint l = 0u; l < NL; ++l) {
         const uint idx = tid + l * 256u;
@@ -123,6 +163,7 @@ void main() {
             }
         }
         barrier();
+#endif
         [[unroll]] for (uint kk = 0u; kk < BK / 8u; kk += 2u) {
             MATA a[2];
             MATB b[4];

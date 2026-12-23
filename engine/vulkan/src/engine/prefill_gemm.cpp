@@ -22,6 +22,7 @@
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
+#include "strata/prefill/vulkan_forms.hpp"
 
 #include <climits>
 #include <cmath>
@@ -100,6 +101,7 @@ static_assert(sizeof(PcGemm) == 56, "pf_gemm.comp's push block");
 struct CmGemm {
     Pipeline pipe = nullptr;
     uint32_t bn = 0;
+    Pipeline pipe_g = nullptr;   // pf_gemm_cmg (vk_cm_g_on), for a product of one k slice with K a multiple of 32
 };
 const CmGemm& cm_gemm() {
     static const CmGemm g = [] {
@@ -117,6 +119,15 @@ const CmGemm& cm_gemm() {
             break;
         }
         r.bn = wide ? 256u : 128u;
+        if (r.pipe != nullptr && vk_cm_g_on()) {
+            for (int i = 0; i < shader_count(); ++i) {
+                if (std::strcmp(shader_info(i).name, "pf_gemm_cmg") != 0) continue;
+                std::string err;
+                r.pipe_g = pipeline_module(i, err);
+                if (r.pipe_g == nullptr) std::fprintf(stderr, "vulkan prefill gemm: %s (pf_gemm_cm stays)\n", err.c_str());
+                break;
+            }
+        }
         return r;
     }();
     return g;
@@ -273,11 +284,17 @@ void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int6
     // device without float16 matrices, runs pf_gemm exactly as before.
     const CmGemm& cm = (mode == 1 || (mode == 0 && cm_bf16)) && vec && !dot ? cm_gemm() : CmGemm{};
     Grid g;
+    Pipeline cm_pipe = cm.pipe;
     if (cm.pipe != nullptr) {
         g.x = uint32_t((uint64_t(N) + cm.bn - 1) / cm.bn);
         g.y = uint32_t((uint64_t(T) + 127) / 128);
         const uint64_t wgs = uint64_t(g.x) * g.y, nst = (uint64_t(K) + 31) / 32;
-        if (cm_split_on() && wgs < 64 && nst >= 64) {
+        const bool split = cm_split_on() && wgs < 64 && nst >= 64;
+        if (cm.pipe_g != nullptr && !split && K % 32 == 0) {   // pf_gemm_cmg: the same bits (see vk_cm_g_on)
+            cm_pipe = cm.pipe_g;
+            g.x = uint32_t((uint64_t(N) + 127) / 128);
+        }
+        if (split) {
             uint64_t S = std::min<uint64_t>({32, (128 + wgs - 1) / wgs, nst / 8});
             while (S > 1 && S * uint64_t(T) * uint64_t(N) * 4 > kSplitScratch) --S;
             if (S > 1) {
@@ -335,7 +352,7 @@ void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int6
         g.x = dot ? uint32_t((uint64_t(N) + 3) / 4) : uint32_t((uint64_t(N) + 63) / 64);
         g.y = dot ? uint32_t((uint64_t(T) + 7) / 8) : uint32_t((uint64_t(T) + 31) / 32);
     }
-    const Error e = dispatch((Stream) stream, cm.pipe != nullptr ? cm.pipe : module_pipe("pf_gemm"), &pc, sizeof pc,
+    const Error e = dispatch((Stream) stream, cm_pipe != nullptr ? cm_pipe : module_pipe("pf_gemm"), &pc, sizeof pc,
                              nullptr, 0, g, Grid{256, 1, 1});
     if (e != kSuccess) {
         std::fprintf(stderr, "prefill gemm: dispatch failed (%d)\n", int(e));
@@ -344,6 +361,24 @@ void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int6
 }
 
 }  // namespace
+
+// pf_gemm_cm.comp's CM_G modules (pf_gemm_cmg, pf_hcd_cmg) and pf_upmix_cm.comp's UPM_BF (pf_upmix_cmg): the same products
+// with the same bits as pf_gemm_cm / pf_hcd_cm / pf_upmix_cm, their loads overlapping the matrix steps (the shaders say
+// how).  For a product whose K is a multiple of 32, without split k.  STRATA_VK_GEMM_CMG=0 keeps the first kernels,
+// =1 takes the new ones on any card with float16 matrices; not set: RX 7000 and RX 9000 (gfx11 / gfx12), where they were
+// measured (2026-12-23, Flash-Next IQ3_S, logits of a 2,000- and a 16,058-token prompt the same bits either way):
+//   RX 7900 XTX, a 16K prompt through the server (strata_bench, A B B A): 3,222-3,228 tok/s off, 3,419-3,433 on;
+//   RX 9070 XT, the 16K prompt one-shot (A B B A): 4,839-4,885 ms off, 4,685-4,737 ms on.
+// RX 6000 has no float16 matrices: pf_gemm_cm never runs there.
+bool vk_cm_g_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_VK_GEMM_CMG");
+        if (e != nullptr && e[0] != '\0') return e[0] != '0';
+        const std::string_view gfx(strata::gpu::device_gfx(0));
+        return gfx.substr(0, 5) == "gfx11" || gfx.substr(0, 5) == "gfx12";
+    }();
+    return on;
+}
 
 // the split-k scratch of `stream` (kSplitScratch bytes, made once, never freed) for prefill_hcd.cpp's product
 void* vk_split_scratch(void* stream, size_t* bytes) {

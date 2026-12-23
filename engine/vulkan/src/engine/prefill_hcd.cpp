@@ -52,6 +52,7 @@ Pipeline pipe_named(const char* name) {
 
 struct Pipes {
     Pipeline gemm = nullptr, red = nullptr;
+    Pipeline gemm_g = nullptr;   // pf_hcd_cmg (vk_cm_g_on): the same bits, for K a multiple of 32
 };
 const Pipes& pipes() {
     static const Pipes p = [] {
@@ -61,6 +62,7 @@ const Pipes& pipes() {
         r.gemm = pipe_named("pf_hcd_cm");
         r.red = pipe_named("pf_gemm_red_hcd");
         if (r.gemm == nullptr || r.red == nullptr) r = Pipes{};
+        if (r.gemm != nullptr && vk_cm_g_on()) r.gemm_g = pipe_named("pf_hcd_cmg");
         return r;
     }();
     return p;
@@ -145,6 +147,7 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
     void* scr = S > 1 ? vk_split_scratch(stream, &scr_bytes) : nullptr;
     while (S > 1 && S * uint64_t(T) * uint64_t(N) * 4 > scr_bytes) --S;
     Error e;
+    const Pipeline gp = pp.gemm_g != nullptr && K % 32 == 0 ? pp.gemm_g : pp.gemm;
     if (S > 1) {
         uint64_t sa = 0;
         if (!addr_of(scr, &sa)) return false;
@@ -152,7 +155,7 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
         pc.ldy = int32_t(N);
         pc.flags = int32_t(S) << 8;
         g.z = uint32_t(S);
-        e = dispatch((Stream) stream, pp.gemm, &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
+        e = dispatch((Stream) stream, gp, &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
         if (e == kSuccess) {
             const PcRedHcd pr{int32_t(T), int32_t(N), int32_t(N), int32_t(S), 0.0f, int32_t(nd), sa, la, ja};
             Grid gr;
@@ -160,7 +163,7 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
             e = dispatch((Stream) stream, pp.red, &pr, sizeof pr, nullptr, 0, gr, Grid{256, 1, 1});
         }
     } else {
-        e = dispatch((Stream) stream, pp.gemm, &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
+        e = dispatch((Stream) stream, gp, &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
     }
     if (e != kSuccess) {
         std::fprintf(stderr, "strata_pf_hcdown_bf16: dispatch failed (%d)\n", int(e));
