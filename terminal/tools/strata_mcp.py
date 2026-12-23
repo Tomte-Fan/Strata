@@ -894,7 +894,7 @@ class Strata:
     @staticmethod
     def nemochonk_on_vulkan(usable) -> bool:
         """Does NemoChonk run here on the AMD Vulkan engine (an AMD card, and the engine `strata components add-build` added and chose: nemochonk_family.vulkan_engine)?  That engine
-        reads no pictures and has no DMTP-5 drafter: setup fetches neither file there and writes no key for them."""
+        reads no pictures (setup fetches no Vision file there) and drafts with DMTP-5 by its own rule (nemochonk_family.vulkan_default_dmtp5)."""
         vendor = str(next((g.get("vendor") for g in usable or [] if g.get("vendor")), "") or "").lower()
         if vendor != "amd":
             return False
@@ -923,15 +923,16 @@ class Strata:
         backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda")
         vendor0 = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
         metal = vendor0 == "apple" or mac
-        vulkan = backend == "hip" and not metal and self.nemochonk_on_vulkan(usable)        # the AMD Vulkan engine: AMD's rules, no pictures, no drafter (as setup plans it)
+        vulkan = backend == "hip" and not metal and self.nemochonk_on_vulkan(usable)        # the AMD Vulkan engine: AMD's rules, no pictures, its own drafting rule (as setup plans it)
         kw = dict(unified=unified, mac=mac, vision=False if (metal or vulkan) else vision, ram_available_gib=ram_available_gib)
-        amd = {"backend": "hip", "dmtp5": "off"} if vulkan else {}
+        lead = max((g for g in usable if isinstance(g, dict) and g.get("vram_gb")), key=lambda g: float(g["vram_gb"]), default=None)
+        amd = {"backend": "hip", "vulkan": True, "card": lead} if vulkan else {}    # (the lead card decides its drafting default: nemochonk_family.vulkan_default_dmtp5)
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, **({"backend": backend} | amd), **kw)
         rec = nemochonk_fit.recommend_gsqrco(cards, ram_gib, **kw) if (nemochonk_family.gsqrco_released() and not vulkan) else nemochonk_fit.recommend(cards, ram_gib, **kw, **amd)
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
                 "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision) and not metal and not vulkan,
                 "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": (nemochonk_family.METAL_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.METAL_NO_DRAFTING_WORDS) if metal else
-                nemochonk_family.VULKAN_NO_DRAFTING_WORDS if vulkan else None,
+                (nemochonk_family.VULKAN_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.VULKAN_DRAFTING_OFF_WORDS) if vulkan else None,
                 "dmtp5": p["dmtp5"], "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"]),
                 "shipped": nemochonk_family.engine_offered(backend, self.nemochonk_feed()), "backend_words": nemochonk_family.not_offered_words(backend, self.nemochonk_feed())}
 
@@ -3976,7 +3977,7 @@ class Tools:
                 md = {**md, "download_gb": 0.0}
             else:
                 have_files = nemochonk_family.local_files(target / "models" / nemochonk_family.FAMILY)
-                md = {**md, "download_gb": round(sum(nemochonk_family.size_of(n) / 1e9 for n in nemochonk_family.files_of(model, vision != "no", mtp == "on" and not nemochonk_vulkan) if n not in have_files), 1)}       # (the Vulkan engine: no DMTP5 file)
+                md = {**md, "download_gb": round(sum(nemochonk_family.size_of(n) / 1e9 for n in nemochonk_family.files_of(model, vision != "no", mtp == "on") if n not in have_files), 1)}
         elif md.get("ling32"):                                  # Ling-3.2-Air: the one file in <models>/ling-3.2-air; the disk need is what is not there yet
             from strata_control import ling32_family
             if gguf_dir:

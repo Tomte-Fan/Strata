@@ -247,11 +247,14 @@ class MockProtocolTest(unittest.TestCase):
 
 
 class VulkanEngine(unittest.TestCase):
-    """The AMD Vulkan engine (a folder whose engine-component.json says backend vulkan; the run config says "hip" for it too): no DMTP-5 and no pictures.  A start passes no --dmtp5,
-    holds no room for the drafter (0.35 GiB) or the GPU picture reader (1.9 GiB), and says no "would draft by default" line.  The same config on the HIP engine is unchanged."""
+    """The AMD Vulkan engine (a folder whose engine-component.json says backend vulkan; the run config says "hip" for it too): no pictures, and DMTP-5 drafting by its own rule
+    (nemochonk_family.vulkan_default_dmtp5).  A start keeps --dmtp5 on every card (also one the HIP engine does not draft on, an RX 6900 XT), holds no room for the drafter (the engine
+    loads it before it sizes its expert pool) or the GPU picture reader, and says the "would draft by default" line only on the RX 7900 XTX.  The same config on the HIP engine is unchanged."""
 
     PACK_ARGS = ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "--ctx", "131072"]
     R9700 = {"vendor": "amd", "name": "AMD Radeon AI PRO R9700"}
+    RX6900 = {"vendor": "amd", "name": "AMD Radeon RX 6900 XT"}
+    XTX = {"vendor": "amd", "name": "AMD Radeon RX 7900 XTX"}
 
     def engine(self, td: str, backend: str) -> str:
         import json
@@ -261,15 +264,14 @@ class VulkanEngine(unittest.TestCase):
         (folder / "engine-component.json").write_text(json.dumps({"backend": backend}), encoding="utf-8")
         return str(folder / "strata-nemochonk")
 
-    def run_args(self, cfg, exe):
+    def run_args(self, cfg, exe, card=None, gib=31.9):
         from unittest import mock
-        with mock.patch.object(K, "_lead_card", return_value=self.R9700), mock.patch.object(K, "_card_gib", return_value=31.9), mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
+        with mock.patch.object(K, "_lead_card", return_value=card or self.R9700), mock.patch.object(K, "_card_gib", return_value=gib), mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
                 mock.patch.object(K, "_amd_apu", return_value=False), mock.patch("builtins.print") as said:
             return K.engine_args(cfg, exe), said
 
-    def test_no_drafter_no_picture_room_and_no_note_on_the_vulkan_engine(self):
+    def test_the_vulkan_engine_drafts_with_no_drafter_or_picture_room(self):
         import tempfile
-        from unittest import mock
         from strata_control import nemochonk_family as F
         cfg = {"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "C:/m/D.strata", "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
         with tempfile.TemporaryDirectory() as td:
@@ -277,17 +279,33 @@ class VulkanEngine(unittest.TestCase):
             self.assertTrue(K.vulkan_engine(vk))
             self.assertFalse(K.vulkan_engine(hip))
             self.assertFalse(K.vulkan_engine(None))
-            got, said = self.run_args(cfg, vk)
-            self.assertNotIn("--dmtp5", got)
-            self.assertNotIn("--vram-gib", got)                                            # no drafter, no picture reader: all the card
-            said.assert_any_call(f"[strata] {F.VULKAN_NO_DRAFTING_WORDS}", flush=True)
+            for card, gib in ((self.R9700, 31.9), (self.RX6900, 16.0), (self.XTX, 24.0)):
+                with self.subTest(card=card["name"]):
+                    got, said = self.run_args(cfg, vk, card, gib)
+                    self.assertEqual(got[got.index("--dmtp5") + 1], "C:/m/D.strata")                # kept on every card, also where the HIP engine does not draft (the RX 6900 XT)
+                    self.assertNotIn("--vram-gib", got)                                            # no drafter room, no picture reader: all the card
+                    self.assertFalse([c for c in said.call_args_list if "draft" in str(c).lower()])
             got, _ = self.run_args(cfg, hip)
             self.assertIn("--dmtp5", got)
             self.assertEqual(got[got.index("--vram-gib") + 1], "29.65")                     # 31.9 - 0.35 - 1.9 on the HIP engine, as before
-            plain = {"args": list(self.PACK_ARGS), "backend": "hip"}
-            with mock.patch.object(K, "_lead_card", return_value=self.R9700), mock.patch.object(K, "_card_gib", return_value=31.9):
-                self.assertEqual(K.drafting_default_note(plain, list(self.PACK_ARGS), exe=vk), "")
-                self.assertEqual(K.drafting_default_note(plain, list(self.PACK_ARGS), exe=hip), F.DRAFT_NOT_DOWNLOADED_WORDS)
+            got, said = self.run_args(cfg, hip, self.RX6900, 16.0)
+            self.assertNotIn("--dmtp5", got)                                                # the HIP engine does not draft on an RX 6900 XT: as before
+            said.assert_any_call(f"[strata] {F.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
+
+    def test_the_would_draft_line_follows_the_vulkan_engines_default(self):
+        """A pack set up before the Vulkan engine drafted (no DMTP5 key): the RX 7900 XTX, where it drafts by default, says so; an RX 9070 / R9700 (not measured faster on this engine)
+        and an RX 6900 XT do not.  The HIP engine says it on the R9700, as before."""
+        import tempfile
+        from unittest import mock
+        from strata_control import nemochonk_family as F
+        plain = {"args": list(self.PACK_ARGS), "backend": "hip"}
+        with tempfile.TemporaryDirectory() as td:
+            vk, hip = self.engine(td, "vulkan"), self.engine(td, "hip")
+            for exe, card, gib, want in ((vk, self.XTX, 23.98, F.DRAFT_NOT_DOWNLOADED_WORDS), (vk, self.R9700, 31.9, ""), (vk, self.RX6900, 16.0, ""),
+                                         (hip, self.R9700, 31.9, F.DRAFT_NOT_DOWNLOADED_WORDS)):
+                with self.subTest(exe=Path(exe).parent.name, card=card["name"]), mock.patch.object(K, "_lead_card", return_value=card), mock.patch.object(K, "_card_gib", return_value=gib):
+                    self.assertEqual(K.drafting_default_note(plain, list(self.PACK_ARGS), exe=exe), want)
+            self.assertEqual(K.drafting_default_note({**plain, "mtp": False}, list(self.PACK_ARGS), exe=vk), "")        # the app's Off
 
 
 class DraftingDefaultNote(unittest.TestCase):
