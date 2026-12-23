@@ -221,8 +221,9 @@ struct PcResolve {
     uint64_t page_table, slot_block, slot_stamp, slot_ref, ctl, miss_block, miss_slot;
     uint64_t ids, steps;
     int32_t n_q, cap, page_size, n_slots;
+    int32_t n_blocks, pad;
 };
-static_assert(sizeof(PcResolve) == 88, "kv_stream.comp's resolve push block");
+static_assert(sizeof(PcResolve) == 96, "kv_stream.comp's resolve push block");
 struct PcCopy {
     uint64_t ctl, miss_block, miss_slot;
     uint64_t src[4], dst[4];
@@ -239,12 +240,12 @@ void resolve_one(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPo
          "a map array is null");
     // a sweep step looks at kRT consecutive slots: with fewer slots two threads could take the same one (the CUDA guard)
     need(m.n_slots >= kRT, what, "fewer slots than the resolve workgroup (1024): the clock sweep would take a slot twice");
-    need(m.n_slots <= 0x7fffffff && cap <= 0x7fffffff && n_q <= 0x7fffffff, what, "a count exceeds 32 bits");
+    need(m.n_slots <= 0x7fffffff && m.n_blocks <= 0x7fffffff && cap <= 0x7fffffff && n_q <= 0x7fffffff, what, "a count exceeds 32 bits");
     need((uint64_t(s.n_head_kv) * uint64_t(s.page_size) * uint64_t(s.head_dim / KV_Q8_GROUP) * 2) % 16 == 0, what,
          "a block's scale run must be a multiple of 16 bytes");
     PcResolve pr{addr(m.page_table, what), addr(m.slot_block, what), addr(m.slot_stamp, what), addr(m.slot_ref, what),
                  addr(m.ctl, what), addr(m.miss_block, what), addr(m.miss_slot, what), addr(ids, what), addr(steps, what),
-                 int32_t(n_q), int32_t(cap), int32_t(s.page_size), int32_t(m.n_slots)};
+                 int32_t(n_q), int32_t(cap), int32_t(s.page_size), int32_t(m.n_slots), int32_t(m.n_blocks), 0};
     launched(what, dispatch((Stream) stream, named_pipe("kv_stream_resolve"), &pr, sizeof pr, nullptr, 0, Grid{1, 1, 1},
                             Grid{kRT, 1, 1}));
     const Runs r = runs_of(slots, host, fmt, s, what);
