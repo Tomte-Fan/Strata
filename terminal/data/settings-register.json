@@ -64935,6 +64935,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 446,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eb3ca54623",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "b9147fb384",
+   "last_date": "2026-12-24",
+   "status": "research",
+   "owner": "",
+   "note": "Diagnosis, Vulkan build: writes the prompt's stage buffers for STRATA_PF_TRACE_LAYERS layers to this folder, to compare two backends with engine/vulkan/tools/cmp_pf_trace.py.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_TRACE_LAYERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 447,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "3",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eb3ca54623",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "eb3ca54623",
+   "last_date": "2026-12-24",
+   "status": "research",
+   "owner": "",
+   "note": "Diagnosis: how many layers STRATA_PF_TRACE writes (default 3).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_W16_CACHE_MIB",
    "backends": [
     "cuda-hip"
@@ -102089,6 +102155,144 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_VK_FILL_SDMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/expert_cache.cpp",
+     "line": 972,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_VULKAN.md:384"
+   ],
+   "first_commit": "eb3ca54623",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "eb3ca54623",
+   "last_date": "2026-12-24",
+   "status": "default",
+   "owner": "",
+   "note": "Vulkan engine: the expert cache refills on the copy engines (27 GB/s against 8.5-10 on the compute queue, RX 7900 XTX), on by default; =0 uses stream 0 (docs/AMD_VULKAN.md).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_INLINE_LAUNCH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 7017,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eb3ca54623",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "eb3ca54623",
+   "last_date": "2026-12-24",
+   "status": "default",
+   "owner": "",
+   "note": "Vulkan engine: a prerecorded window is submitted by the thread that runs it, on by default (a helper thread took 2.5 ms to get a core, RX 7900 XTX); =0 keeps the helper thread.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_PF_FLOOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 852,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_VULKAN.md:397"
+   ],
+   "first_commit": "e00b0319df",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "e00b0319df",
+   "last_date": "2026-12-24",
+   "status": "default",
+   "owner": "",
+   "note": "Vulkan engine, RX 7000/9000, Qwen4: the prompt's stream floor follows the card, on by default; =0 streams from 1,024 tokens (docs/AMD_VULKAN.md).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_VK_RS_COLD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 6377,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "3.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_VULKAN.md:416"
+   ],
+   "first_commit": "eb3ca54623",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "eb3ca54623",
+   "last_date": "2026-12-24",
+   "status": "default",
+   "owner": "",
+   "note": "Vulkan engine: the routed stream's rarely-used expert threshold, default 3 (docs/AMD_VULKAN.md).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VNNI_TIER",
    "backends": [
     "cpu"
@@ -102633,6 +102837,72 @@
    "status": "rollback",
    "owner": "sycl",
    "note": "On by default on Windows SYCL (#6162, docs/INTEL.md): routes large host-to-device DMA through a direct Level Zero immediate copy command list (zeCommandListAppendMemoryCopy) to bypass the urEnqueueUSMMemcpy host handle leak; STRATA_WIN_L0_DIRECT_COPY=0 falls back to sycl::queue::memcpy.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WIN_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 617,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eb3ca54623",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "b9147fb384",
+   "last_date": "2026-12-24",
+   "status": "research",
+   "owner": "",
+   "note": "Diagnosis, Vulkan build: writes each window's buffers for STRATA_WIN_TRACE_LAYERS layers to this folder, to compare two backends with engine/vulkan/tools/cmp_pf_trace.py.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WIN_TRACE_LAYERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 618,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "eb3ca54623",
+   "first_date": "2026-12-24",
+   "since": null,
+   "last_commit": "b9147fb384",
+   "last_date": "2026-12-24",
+   "status": "research",
+   "owner": "",
+   "note": "Diagnosis: how many layers STRATA_WIN_TRACE writes (default 1).",
    "retire_after": "",
    "retired_in": ""
   },
