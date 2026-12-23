@@ -437,12 +437,13 @@ void Engine::alloc_state() {
     }
     // the KV bands and the prompt rows are lent by default on the cards they were measured on (Engine::lg): the RX 9070 XT, the RX 6900 XT
     // (server phases, tok/s without -> with, 2026-12-22: greedy chat 57.4 -> 58.8, sampled 55.9 -> 57.4, conversation 55.1 -> 56.5, long
-    // prompt 55.2 -> 56.2; the same tokens)
+    // prompt 55.2 -> 56.2; the same tokens), the RX 7900 XTX (--dmtp5 server with the prompt-end admissions, 2026-12-23: conversation
+    // 193.1-193.6 -> 206.5-206.9, regenerate 162.7-164.1 -> 173.3-174.7, long prompt 148.8-150.9 -> 158.9-159.3)
     bool loan_card = false;
     {
         gpu::DeviceProp dp{};
         const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
-        for (const char* k : {"GFX1201", "9070", "NAVI21", "6900"}) if (std::strstr(nm, k)) loan_card = true;
+        for (const char* k : {"GFX1201", "9070", "NAVI21", "6900", "7900 XTX"}) if (std::strstr(nm, k)) loan_card = true;
     }
     {
         const char* e = std::getenv("NCVK_KV_LOAN");
