@@ -1262,6 +1262,8 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                     dev = s.vision if s.vision in ("cpu", "gpu") else cfg.get(_NF.VISION_DEVICE_KEY)
                     cargs_n += [_pf["vision"], str(vshard)] + ([_pf["vision_mode"], dev] if dev in ("cpu", "gpu") else [])
                     cfg[_NF.VISION_CONFIG_KEY] = str(vshard)
+            if look_default is not None and _nm_mtp in ("on", "off"):
+                cfg[_NF.VULKAN_DRAFTING_SAID_KEY] = _nm_mtp          # the AMD Vulkan engine: the person's word; a start keeps it on any card (serve/nemochonk_kind.vulkan_card_drafting)
             if look_default is not None:                 # the AMD Vulkan engine: LOOK drafting alone (the key; serve writes `--spec 1` from it) follows the card of this start, unless drafting
                 if (look_default and _nm_mtp != "off" and not (_nm_mtp is None and base.get("mtp") is False)     # is said off (or was, and nothing is said now) or the DMTP5 shard drafts
                         and not cfg.get(_NF.DMTP5_CONFIG_KEY) and _pf["dmtp5"] not in cargs_n):
