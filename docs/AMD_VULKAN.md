@@ -205,14 +205,70 @@ strata components add-build engine/vulkan/build-nc/nemochonk --backend vulkan
 `add-build` keeps it as the engine for NemoChonk-Nano-95B-A7B only. `strata launch --family nemochonk` then runs the
 model on it. It reads Strata's `.strata` files (Compact and Ultra) and speaks the same server protocol as the HIP
 engine. It does not read the GSQ-RCO GGUF builds: Strata does not offer them with this engine, and says so when one is
-named (they need the HIP engine). It reads no pictures yet, so `strata launch` turns pictures off on it and downloads no picture reader. It has no
-DMTP-5 drafting (off by default in Strata 0.2.35 on every computer but a Mac). It keeps 0.6 GiB of the card's memory
+named (they need the HIP engine). It reads no pictures yet, so `strata launch` turns pictures off on it and downloads no picture reader. It keeps 0.6 GiB of the card's memory
 free beside its expert cache (`--reserve-gib X` changes that). It reads a prompt 2,048 tokens at a time, or 1,024 on a
 card with less than 14 GiB free once the model's fixed part is loaded, such as the 16 GB RX 6900 XT and RX 9070 XT: the
 smaller buffers leave room for more experts on the card (`--chunk N` sets it).
 
-Measured on 2026-12-20 with the Compact file, one engine at a time, a 32K context, against the released HIP engine
-0.1.85 (the package for each card). There is no Linux HIP NemoChonk engine for the RX 9070 XT: its HIP column is the
+It drafts, and a drafted reply is the plain reply bit for bit: a verify window runs 2 to 8 drafted tokens through the
+model at once, each row with the plain step's arithmetic. There are two drafters. DMTP-5 (`--dmtp5 FILE`) reads the
+same DMTP5 file as the HIP engine; it uses all 512 of the file's experts on a card with 22 GiB or more, and the 64 most
+used on a smaller one. Lookup (`--spec 1`) drafts from earlier text of the conversation and needs no file. The server
+drafts greedy requests only. What `strata launch` starts when nothing is said:
+
+| Card | Drafting by default |
+|---|---|
+| RX 7900 XTX (gfx1100, 24 GB) | lookup, then DMTP-5 |
+| RX 9070 XT and RX 6900 XT (16 GB gfx1201 and gfx1030) | lookup only, so nothing is downloaded |
+| other cards | none |
+
+The 16 GB rule goes by the chip, so it also takes in the RX 9070 and the RX 6800, 6800 XT and 6950 XT, which were not
+measured. `--mtp on` adds DMTP-5 on any card (a 1 GiB download); `--mtp off` turns drafting off. `--dmtp5-lossy` (off
+by default) checks a window's rows in one pass with int8 activations, as the HIP engine's DMTP-5 does; its replies are
+then not the plain replies.
+
+Measured on 2026-12-23 with the Compact file and a 32K context, against the released HIP engine 0.1.91 (Strata 0.2.40,
+the package for each card), each engine with its default drafting: on the HIP engine DMTP-5 on the RX 7900 XTX and RX
+9070 XT, none on the RX 6900 XT. Same two computers as above (the first now on Mesa 26.3.2); on the RX 9070 XT the
+desktop held part of the card's memory. First upstream's benchmark: `strata launch` (Terminal 0.1.92 from this branch,
+which gives both engines `--ram-gib 30.48`) and `terminal/tools/strata_bench.py`, four starts in the order HIP, Vulkan,
+Vulkan, HIP, medians of the two starts of each engine:
+
+| Vulkan / HIP | RX 7900 XTX | RX 9070 XT | RX 6900 XT |
+|---|---|---|---|
+| chat decode, tok/s | 120.8 / 128.4 | 75.3 / 80.2 | 60.9 / 54.0 |
+| 4K prompt, tok/s | 2,356 / 1,806 | 1,946 / 1,481 | 1,017 / 735 |
+| 16K prompt, tok/s | 2,234 / 1,784 | 1,857 / 1,442 | 1,005 / 721 |
+| agent decode, tok/s | 278.2 / 310.1 | 151.8 / 177.5 | 126.2 / 51.8 |
+| agent first token, s | 2.0 / 1.3 | 2.9 / 1.6 | 4.7 / 2.8 |
+
+Here the Vulkan engine reads prompts faster on all three cards. On the RX 7900 XTX and the RX 9070 XT it decodes 6%
+(chat) to 10-15% (agent) slower than the HIP engine, and on every card an agent turn's first token comes later. Why has
+not been measured yet.
+
+Then the engine's own test client against the real server (`--ram-gib 40`, decode tok/s after the first token, medians
+of 2-3 runs): greedy chat, sampled chat (temperature 0.7), a 4-turn conversation, regenerate (greedy, then sampled),
+stop and resume (two cases), and an 8,599-token prompt:
+
+| Vulkan / HIP | RX 7900 XTX | RX 9070 XT | RX 6900 XT |
+|---|---|---|---|
+| greedy chat | 114.5 / 118.0 | 75.5 / 73.2 | 62.7 / 52.6 |
+| sampled chat | 96.2 / 83.1 | 75.2 / 63.9 | 60.6 / 52.7 |
+| conversation | 207.4 / 183.5-198.8 | 108.9 / 109.3 | 93.8 / 50.7 |
+| regenerate | 174.7 / 174.2 | 98.6 / 111.0 | 79.0 / 50.7 |
+| sampled regenerate | 93.1 / 79.5 | 71.2 / 59.6 | 57.6 / 50.4 |
+| stop and resume | 156.5 / 156.2, 113.0 / 114.1 | 81.7 / 78.6, 75.5 / 73.3 | 68.9 / 46.5, 61.8 / 52.9 |
+| long prompt | 159.2 / 132.1 | 89.3 / 84.6 | 75.4 / 49.4 |
+
+The two benchmarks send different prompts and give the engines different amounts of RAM; which of the two causes the
+difference was not measured. The RX 7900 XTX in these runs has one faulty bit in its video memory (a HIP-only memory
+test found it too), so its server runs count for speed only. The drafted replies were the plain replies bit for bit in
+the engine's own tests on all three cards.
+
+Without drafting:
+
+measured on 2026-12-20 with the Compact file, one engine at a time, a 32K context, against the released HIP engine
+0.1.85 (the package for each card). Strata 0.2.35 had no Linux HIP NemoChonk engine for the RX 9070 XT: its HIP column is the
 same engine built from main (1503ce9f3) for gfx1201, run with the system's ROCm.
 
 | Vulkan / HIP | RX 7900 XTX | RX 6900 XT | RX 9070 XT |
@@ -416,7 +472,9 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
   Other models were not tested.
 - Qwen4-35B-A3B: of Strata's own files only Compact was tested (Balanced and Ultra were not); there are no card tests
   for its kernels yet.
-- NemoChonk-Nano-95B-A7B: no pictures and no DMTP-5 drafting yet, and no GSQ-RCO GGUF builds (Compact and Ultra only).
+- NemoChonk-Nano-95B-A7B: no pictures yet, and no GSQ-RCO GGUF builds (Compact and Ultra only). Through `strata
+  launch` its decode is 6-15% slower than the HIP engine's on the RX 7900 XTX and RX 9070 XT, and an agent turn's first
+  token comes later on every card (table above).
 - KV formats: FP16 and int8 everywhere; q4_0 and the mixed K8V4 run the older attention kernels in the prompt.
 - RX 6900 XT prompts are 7% slower than with the HIP engine (no matrix cores; the plain kernels and the CPU-sorted
   path).
