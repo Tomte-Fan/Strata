@@ -316,6 +316,24 @@ LOOK_CONFIG_KEY = "nemochonk_look"
 VULKAN_LOOK_WORDS = ("lookup drafting is on by default on this card with the AMD Vulkan engine: no download, the answers stay the same "
                      "(--mtp on adds DMTP-5 and downloads a 1 GiB file; --mtp off turns drafting off)")
 VULKAN_DRAFTING_SAID_OFF_WORDS = "drafting is off (--mtp on turns it on)"
+#: The person's own drafting word for a pack on the AMD Vulkan engine: "on" or "off" (`--mtp on|off` to setup or `strata launch`); no key: nothing was said.  With nothing said, the drafting of
+#: a start follows the card it runs on (vulkan_start_drafting), not the card setup ran on: on a computer with an RX 7900 XTX and an RX 6900 XT, a pack set up on the XTX (DMTP-5) and started
+#: on the 6900 drafts with LOOK alone, and the other way round.  Written only on the AMD Vulkan engine; other engines never read it.
+VULKAN_DRAFTING_SAID_KEY = "nemochonk_drafting_said"
+
+
+def vulkan_start_drafting(card: dict | None, vram_gib: float | None = None, said: str | None = None) -> str | None:
+    """The drafting of one start on the AMD Vulkan engine: "dmtp5" (the DMTP5 shard, with LOOK), "look" (`--spec 1` alone) or "off".  The person's word wins (`said`: "on" -> "dmtp5",
+    "off" -> "off"); with nothing said the card of the start decides (vulkan_default_dmtp5, vulkan_default_look).  None when the card is not known: the run config stays as it is."""
+    if said == "on":
+        return "dmtp5"
+    if said == "off":
+        return "off"
+    if not isinstance(card, dict):
+        return None
+    if vulkan_default_dmtp5(card, vram_gib):
+        return "dmtp5"
+    return "look" if vulkan_default_look(card, vram_gib) else "off"
 
 
 def vulkan_default_look(card: dict | None, vram_gib: float | None = None) -> bool:

@@ -8482,10 +8482,13 @@ def ling32_off_cleaner(a):
 def nemochonk_off_cleaner(a, drafting_on: bool, look_on: bool = False):
     """Same for NemoChonk: a run that does not put the DMTP5 drafter in (Draft layer Off, `--mtp off`, a card that does not draft, the shard left out) drops the drafter key and any drafter
     flag carry_over brought back from the earlier config (live-qa-winmac 12-19: Off after On kept `nemochonk_dmtp5`, so the engine still started with the shard); `--mtp on` clears the app's Off.
-    `look_on`: this run turned LOOK drafting on (the AMD Vulkan engine, nemochonk_family.LOOK_CONFIG_KEY); a run that did not drops a key carry_over brought back."""
+    `look_on`: this run turned LOOK drafting on (the AMD Vulkan engine, nemochonk_family.LOOK_CONFIG_KEY); a run that did not drops a key carry_over brought back.  So does a run with no
+    `--mtp on|off` for the person's earlier word (nemochonk_family.VULKAN_DRAFTING_SAID_KEY)."""
     def clean(cfg: dict) -> None:
         if not look_on:
             cfg.pop(nemochonk_family.LOOK_CONFIG_KEY, None)
+        if str(getattr(a, "mtp", None) or "").lower() not in ("on", "off"):
+            cfg.pop(nemochonk_family.VULKAN_DRAFTING_SAID_KEY, None)      # nothing said on this run: a word carry_over brought back goes (the AMD Vulkan engine's key)
         if not drafting_on:
             cfg.pop(nemochonk_family.DMTP5_CONFIG_KEY, None)
             args = cfg.get("args")
@@ -17400,6 +17403,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
         cfg[nemochonk_family.DMTP5_CONFIG_KEY] = str(dmtp5_path)
     if look:
         cfg[nemochonk_family.LOOK_CONFIG_KEY] = True
+    if vulkan and str(getattr(a, "mtp", None) or "").lower() in ("on", "off"):
+        cfg[nemochonk_family.VULKAN_DRAFTING_SAID_KEY] = str(a.mtp).lower()     # the person's word: a start keeps it on any card (serve/nemochonk_kind.vulkan_card_drafting)
     if vis_path is not None:                                                  # where the picture encoder runs (owner rule: a card under 24 GB reads on the processor) and the RAM it takes
         cfg[nemochonk_family.VISION_DEVICE_KEY] = plan.get("vision_device") or "cpu"
         cfg[nemochonk_family.VISION_RAM_KEY] = plan.get("vision_ram_gib", 0.0)

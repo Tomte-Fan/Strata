@@ -226,6 +226,17 @@ class Install(unittest.TestCase):
                 if want == "plain":
                     self.assertIn(F.VULKAN_DRAFTING_OFF_WORDS, text)
 
+    def test_setup_run_again_with_nothing_said_forgets_the_earlier_word(self):
+        """setup on the Vulkan engine with `--mtp on`, then again with nothing said: the person's word does not come back with carry_over (the start's card decides again)."""
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+            home_dir = Path(td)
+            self.prepare(home_dir, vision_file=False, dmtp5_file=True)
+            for mtp, want in (("on", "on"), (None, None)):
+                a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="no", mtp=mtp)
+                self.assertEqual(self.run_install(a, home_dir, True, self.RX6900), 0)
+                cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+                self.assertEqual(cfg.get(F.VULKAN_DRAFTING_SAID_KEY), want)
+
     def test_the_vulkan_engine_drafts_by_its_own_rule(self):
         """The Vulkan engine drafts with the DMTP5 shard (--dmtp5 FILE and the key, as the HIP engine): with nothing said on the RX 7900 XTX (measured faster there), on `--mtp on` on any
         card, also an RX 6900 XT that the HIP engine does not draft on.  With nothing said on the RX 6900 XT nothing drafts and nothing is fetched (download fails this test).  `--mtp off` is
@@ -245,6 +256,7 @@ class Install(unittest.TestCase):
                     self.assertNotIn("--dmtp5", cfg["args"])
                     self.assertNotIn(F.DMTP5_CONFIG_KEY, cfg)
                 self.assertIs(cfg.get(F.LOOK_CONFIG_KEY), True if (mtp, gpu) == (None, self.RX6900) else None)       # LOOK alone on the RX 6900 XT with nothing said
+                self.assertEqual(cfg.get(F.VULKAN_DRAFTING_SAID_KEY), mtp)          # the person's word, kept for a start on another card; nothing said: none (the start's card decides)
                 if mtp == "off":
                     self.assertIs(cfg.get("mtp"), False)
                 else:
@@ -594,6 +606,7 @@ class LaunchDrafting(unittest.TestCase):
                 self.assertIs(cfg.get(F.LOOK_CONFIG_KEY), True if want else None)
                 self.assertNotIn("--spec", cfg["args"])
                 self.assertEqual("--dmtp5" in cfg["args"], mtp == "on")
+                self.assertEqual(cfg.get(F.VULKAN_DRAFTING_SAID_KEY), mtp if vulkan else None)       # the person's word on the Vulkan engine only
 
     def test_a_pack_set_up_before_the_engine_drafted_says_so_on_the_xtx(self):
         """A pack set up with the Vulkan engine before it drafted (no DMTP5 key) starts plain on the RX 7900 XTX and says the one "set up before drafting was on" line; an RX 6900 XT
