@@ -162,6 +162,27 @@ template <class T> inline cudaError_t cudaHostAlloc(T** p, size_t n, unsigned f)
 template <class T> inline cudaError_t cudaMallocHost(T** p, size_t n) { return strata::gpu::malloc_host(p, n); }
 inline cudaError_t cudaFreeHost(void* p) { return strata::gpu::free_host(p); }
 template <class T> inline cudaError_t cudaHostGetDevicePointer(T** d, void* h, unsigned f) { return strata::gpu::host_device_pointer(d, h, f); }
+// cudaPointerGetAttributes: dflash2.cpp's QSA row staging (0.2.41, #10809) asks which card a pointer is on, so a
+// verifier on another card is copied, not read across.  Here every device pointer is on the one card (device 0); a
+// pointer the runtime does not track gives an error, and the caller copies the row or takes its landmark fallback.
+enum cudaMemoryType { cudaMemoryTypeUnregistered = 0, cudaMemoryTypeHost = 1, cudaMemoryTypeDevice = 2, cudaMemoryTypeManaged = 3 };
+struct cudaPointerAttributes {
+    cudaMemoryType type = cudaMemoryTypeUnregistered;
+    int device = -1;
+    void* devicePointer = nullptr;
+    void* hostPointer = nullptr;
+};
+inline cudaError_t cudaPointerGetAttributes(cudaPointerAttributes* a, const void* p) {
+    int d = -1;
+    const cudaError_t e = strata::gpu::pointer_device(p, &d);
+    if (a && e == cudaSuccess) {
+        a->type = cudaMemoryTypeDevice;
+        a->device = d;
+        a->devicePointer = const_cast<void*>(p);
+        a->hostPointer = nullptr;
+    }
+    return e;
+}
 inline cudaError_t cudaHostRegister(void* p, size_t n, unsigned f) { return strata::gpu::host_register(p, n, f); }
 inline cudaError_t cudaHostUnregister(void* p) { return strata::gpu::host_unregister(p); }
 inline cudaError_t cudaMemset(void* p, int v, size_t n) { return strata::gpu::memset_device(p, v, n); }

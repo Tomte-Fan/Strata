@@ -4585,6 +4585,14 @@ Error free_host(void* p) {
     return kSuccess;
 }
 
+Error pointer_device(const void* p, int* dev) {
+    if (!dev) return impl::fail(kErrorInvalidValue);
+    if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
+    if (!impl::in_hole(p)) return impl::fail(kErrorInvalidValue);   // host memory, or not this runtime's
+    *dev = 0;                                                        // one card at a time (get_device answers 0 too)
+    return kSuccess;
+}
+
 Error host_device_pointer_raw(void** dev, void* host) {
     if (!dev || !host) return impl::fail(kErrorInvalidValue);
     if (!impl::g_ready) return impl::fail(kErrorUnsupported);

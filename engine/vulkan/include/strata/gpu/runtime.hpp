@@ -109,6 +109,10 @@ Error host_device_pointer_raw(void** dev, void* host);
 template <class T> inline Error host_device_pointer(T** dev, void* host, unsigned = 0) {
     return host_device_pointer_raw((void**) (void*) dev, host);
 }
+/// The card a device pointer is on (cudaPointerGetAttributes: dflash2.cpp's QSA row staging, 0.2.41 #10809).  One card
+/// at a time: a pointer inside the device address range is on device 0; any other pointer is not one this runtime
+/// tracks, and the answer is kErrorInvalidValue, as CUDA's for memory it does not know.
+Error pointer_device(const void* p, int* dev);
 Error host_register(void* p, size_t bytes, unsigned flags);
 Error host_unregister(void* p);
 Error memset_device(void* p, int value, size_t bytes);
