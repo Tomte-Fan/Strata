@@ -3,6 +3,7 @@
 
 #include "ncvk_mtp.hpp"
 #include "ncvk_spec.hpp"
+#include "../nc_sampling.hpp"   // nc_random_seed: a request with no seed= gets a fresh one, as the CUDA / HIP / Metal engines (upstream c2d9fb78b)
 
 #include <algorithm>
 #include <cctype>
@@ -248,7 +249,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int max_new = std::max(0, std::atoi(mn.c_str()));
             float temp = 0.f, top_p = 1.f, min_p = 0.005f;
             int top_k = 0;
-            uint64_t seed = 42;
+            uint64_t seed = 0;
+            bool has_seed = false;
             bool prefill_only = false, has_img = false;
             std::string tok, csv;
             while (iss >> tok) {
@@ -259,7 +261,11 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 else if (k == "top_p") top_p = static_cast<float>(std::atof(v.c_str()));
                 else if (k == "min_p") min_p = static_cast<float>(std::atof(v.c_str()));
                 else if (k == "top_k") top_k = std::atoi(v.c_str());
-                else if (k == "seed") seed = static_cast<uint64_t>(std::strtoull(v.c_str(), nullptr, 10));
+                else if (k == "seed" && !v.empty()) {
+                    char* endp = nullptr;
+                    const unsigned long long uv = std::strtoull(v.c_str(), &endp, 10);
+                    if (endp != v.c_str() && *endp == '\0') { seed = static_cast<uint64_t>(uv); has_seed = true; }
+                }
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
                 else if (k == "image") has_img = true;
                 // predict= (the client's predicted output, a draft source of the CUDA engine's verify loop) is not used: LOOK finds text the
@@ -286,7 +292,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
             }
             if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
             if (static_cast<int>(ids.size()) >= e.o.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
-            std::mt19937_64 rng(seed);
+            std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
             const long h0 = e.n_hit, m0 = e.n_miss;
 
             // this request drafts (greedy on a drafting server); with the DMTP-5 drafter: its window follows the prompt
