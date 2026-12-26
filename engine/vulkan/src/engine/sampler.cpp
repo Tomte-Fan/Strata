@@ -222,4 +222,8 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
     if (stream == nullptr) (void) strata::gpu::device_synchronize();
 }
 
+// The batch window's one-launch draw (--parallel) is not ported.  False means "nothing launched" (sampler.hpp): the
+// caller then draws each row with sample_tokens, as HIP does by default.
+bool sample_tokens_slots(const float*, int, const SamplerSlotRow*, int, int*, void*) { return false; }
+
 }  // namespace strata::kernels

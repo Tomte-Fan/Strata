@@ -761,6 +761,91 @@ void test_indexer_batch() {
     if (dsin) CHECK_OK(free_device(dsin));
 }
 
+// ---- native_qsa_indexer_append_groups (--parallel) ---------------------------------------------------------
+//
+// Three slots with 5, 1 and 3 rows of one shared input, compared bitwise with native_qsa_indexer_append per row.
+// Slot 2 brings its own positions (pos_ptr) and a tail to put back first (tail_src), as the batch commit does.
+void test_indexer_groups() {
+    constexpr int D = 128, kSlots = 3, T = 9, max_cells = 16, stride = 3;
+    const int ntok[kSlots] = {5, 1, 3}, pos0[kSlots] = {0, 0, 2};
+    const QsaShapes s = qsa_real_shapes();
+    const size_t bytes[4] = {3 * D * 4, D * 4, size_t(max_cells / 4 + 1) * D * 4, 4};
+    std::vector<float> raw;
+    for (int t = 0; t < T; ++t) {
+        const std::vector<float> row = payload(D, 240u + unsigned(t));
+        raw.insert(raw.end(), row.begin(), row.end());
+    }
+    const std::vector<float> gamma = payload(D, 41), snap = payload(3 * D, 250);
+    std::vector<int32_t> pos(size_t(T) * stride, -12345);
+    for (int i = 0, row = 0; i < kSlots; ++i)
+        for (int j = 0; j < ntok[i]; ++j, ++row) pos[size_t(row) * stride] = pos0[i] + j;
+    const int32_t own[3] = {2, 3, 4};
+    void* draw = dev_alloc(raw.size() * 4);
+    void* dgamma = dev_alloc(D * 4);
+    void* dsnap = dev_alloc(snap.size() * 4);
+    void* dpos = dev_alloc(pos.size() * 4);
+    void* down = dev_alloc(sizeof own);
+    CHECK(draw && dgamma && dsnap && dpos && down);
+    if (!(draw && dgamma && dsnap && dpos && down)) return;
+    CHECK(upload(draw, raw.data(), raw.size() * 4));
+    CHECK(upload(dgamma, gamma.data(), gamma.size() * 4));
+    CHECK(upload(dsnap, snap.data(), snap.size() * 4));
+    CHECK(upload(dpos, pos.data(), pos.size() * 4));
+    CHECK(upload(down, own, sizeof own));
+    rope_table_set(nullptr, nullptr, 0, RopeScaling{});   // the sections above freed the table they had set
+    void* buf[2][kSlots][4] = {};   // [per row, groups][slot][tail, dead, pooled, block_pos]
+    for (auto& set : buf)
+        for (int i = 0; i < kSlots; ++i)
+            for (int a = 0; a < 4; ++a) {
+                set[i][a] = dev_alloc(bytes[a]);
+                CHECK(set[i][a] != nullptr);
+                if (!set[i][a]) return;
+                CHECK_OK(memset_device(set[i][a], a == 3 ? 0xFF : 0, bytes[a]));
+            }
+    CHECK_OK(memcpy_sync(buf[0][2][0], dsnap, bytes[0], kDeviceToDevice));
+    Stream st = nullptr;
+    CHECK_OK(stream_create(&st, 0));
+    QsaIndexerAppendGroups groups{};
+    for (int i = 0, row = 0; i < kSlots; ++i) {
+        auto bufs = [&](int k) {
+            return QsaIndexerBuffers{static_cast<float*>(buf[k][i][0]), static_cast<float*>(buf[k][i][1]),
+                                     static_cast<float*>(buf[k][i][2]), static_cast<int32_t*>(buf[k][i][3])};
+        };
+        auto& g = groups.group[groups.ng++];
+        g.buffers = bufs(1);
+        g.max_cells = max_cells;
+        g.first = row;
+        g.ntok = ntok[i];
+        if (i == 2) {
+            g.pos_ptr = static_cast<const int32_t*>(down);
+            g.tail_src = static_cast<const float*>(dsnap);
+        }
+        for (int j = 0; j < ntok[i]; ++j, ++row)
+            native_qsa_indexer_append(static_cast<const float*>(draw) + size_t(row) * D,
+                                      static_cast<const int32_t*>(dpos) + size_t(row) * stride, 0,
+                                      static_cast<const float*>(dgamma), 1e-6f, bufs(0), s, max_cells, RopeScaling{}, st);
+    }
+    native_qsa_indexer_append_groups(static_cast<const float*>(draw), static_cast<const int32_t*>(dpos), stride,
+                                     static_cast<const float*>(dgamma), 1e-6f, groups, s, RopeScaling{}, st);
+    CHECK_OK(stream_synchronize(st));
+    bool same = true;
+    for (int i = 0; i < kSlots; ++i)
+        for (int a = 0; a < 4; ++a) {
+            std::vector<uint8_t> x(bytes[a]), y(bytes[a]);
+            CHECK(download(x.data(), buf[0][i][a], bytes[a]));
+            CHECK(download(y.data(), buf[1][i][a], bytes[a]));
+            same = same && std::memcmp(x.data(), y.data(), bytes[a]) == 0;
+        }
+    ++g_checks;
+    if (!same) ++g_fail;
+    std::printf("vk_qsa_test: indexer groups, 3 slots of 5 / 1 / 3 rows vs per-row: %s\n", same ? "bitwise" : "*** DIFFERS ***");
+    CHECK_OK(stream_destroy(st));
+    for (auto& set : buf)
+        for (auto& slot : set)
+            for (void* p : slot) CHECK_OK(free_device(p));
+    for (void* p : {draw, dgamma, dsnap, dpos, down}) CHECK_OK(free_device(p));
+}
+
 // ---- native_qsa_indexer_append_steps -----------------------------------------------------------------------
 //
 // The window's multi-cell form, `append_body` in ONE launch: cells are sequential (the tail carries from cell to
@@ -1584,6 +1669,7 @@ int main() {
     test_indexer();
     test_indexer_batch();
     test_indexer_steps();
+    test_indexer_groups();
     test_attention();
     test_attention_batch();
     test_prompt_attention(false, false);

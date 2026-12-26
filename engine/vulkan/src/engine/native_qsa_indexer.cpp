@@ -234,6 +234,34 @@ void native_qsa_indexer_append_steps_layers(const float* raw0, int64_t raw_strid
     }
 }
 
+// The batch window's append (--parallel): one slot's indexer buffers and a run of rows per group, optionally with the
+// slot's own positions (pos_ptr) and a tail to put back first (tail_src).  CUDA walks the groups inside one launch;
+// here each run is its own multi-cell dispatch over that slot's buffers, which do not overlap another slot's.
+void native_qsa_indexer_append_groups(const float* raw, const int32_t* pos, int pos_stride, const float* gamma,
+                                      float epsilon, const QsaIndexerAppendGroups& groups, const QsaShapes& s,
+                                      const RopeScaling& scaling, void* stream) {
+    if (groups.ng < 1) return;
+    if (stream == nullptr || groups.ng > QsaIndexerAppendGroups::kMax)
+        throw std::invalid_argument("native QSA indexer (groups): no stream, or more groups than kMax");
+    for (int i = 0; i < groups.ng; ++i) {
+        const auto& g = groups.group[i];
+        const int32_t* gpos = g.pos_ptr != nullptr ? g.pos_ptr
+                                                   : (pos != nullptr ? pos + size_t(g.first) * size_t(pos_stride) : nullptr);
+        const int gstride = g.pos_ptr != nullptr ? 1 : pos_stride;
+        if (g.first < 0 || g.ntok < 1 || gpos == nullptr || (g.ntok > 1 && gstride <= 0))
+            throw std::invalid_argument("native QSA indexer (groups): bad row range or missing positions");
+        if (g.buffers.page_table != nullptr)
+            throw std::invalid_argument("native QSA indexer (groups): the paged index pool (STRATA_SHARED_IDX_POOL) "
+                                        "is not on the Vulkan engine");
+        if (g.tail_src != nullptr &&
+            memcpy_async(g.buffers.tail, g.tail_src, size_t(3) * 128u * sizeof(float), strata::gpu::kCopyDefault,
+                         (Stream) stream) != kSuccess)
+            throw std::runtime_error("native QSA indexer (groups): the tail restore copy failed");
+        native_qsa_indexer_append_steps(raw + size_t(g.first) * 128u, gpos, gstride, g.ntok, 0, gamma, epsilon,
+                                        g.buffers, s, g.max_cells, scaling, stream);
+    }
+}
+
 // native_qsa_indexer.cu:341 - the prompt's batch append: cell 0 (when the batch starts the sequence), the blocks
 // this batch completes, then the raw tail.  The CUDA's three launches, its own order.
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,

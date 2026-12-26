@@ -1436,6 +1436,138 @@ void run_append_steps(const char* name, const QsaShapes& s, int step_pad, int cu
         if (p) CHECK_OK(free_device(p));
 }
 
+// ---- the batch window's append (kv_append_q8_groups, --parallel) -----------------------------------------
+//
+// Three slots with 1, 3 and 2 rows of one shared input, compared bitwise with one kv_append_q8_step per row, direct and
+// as a replayed graph.  Slots 1 and 2 have a host copy, and slot 1's second page is not resident: its cells there must
+// reach the host copy only.  Both strides are padded, so a wrong row offset reads another slot's values.
+void run_append_groups(const QsaShapes& s) {
+    constexpr int kSlots = 3, kArr = 4;
+    const int ntok[kSlots] = {1, 3, 2}, pos0[kSlots] = {5, 2, 0};
+    const int T = 6, pages = 2, ps = int(s.page_size), width = int(s.n_head_kv * s.head_dim);
+    const int step_stride = kStepCount + 2, cur_stride = width + 13;
+    const size_t pool_n = size_t(pages) * size_t(ps) * size_t(width), sc_n = pool_n / KV_Q8_GROUP * 2;
+    const size_t bytes[kArr] = {pool_n, pool_n, sc_n, sc_n};
+    std::vector<float> K(size_t(T) * size_t(cur_stride)), V(K.size());
+    fill_cur(K, 91, 1.0f);
+    fill_cur(V, 92, 1.0f);
+    std::vector<int32_t> steps(size_t(T) * size_t(step_stride), 0);
+    for (int i = 0, row = 0; i < kSlots; ++i)
+        for (int j = 0; j < ntok[i]; ++j, ++row) qsa_step_fill(&steps[size_t(row) * size_t(step_stride)], pos0[i] + j, s);
+    void* dk = dev_alloc(K.size() * 4);
+    void* dv = dev_alloc(V.size() * 4);
+    void* dst = dev_alloc(steps.size() * 4);
+    CHECK(dk && dv && dst);
+    if (!(dk && dv && dst)) return;
+    CHECK(upload(dk, K.data(), K.size() * 4));
+    CHECK(upload(dv, V.data(), V.size() * 4));
+    CHECK(upload(dst, steps.data(), steps.size() * 4));
+    struct Slot {
+        void* dev[kArr] = {};
+        void* host[kArr] = {};
+        void* table = nullptr;
+    } ref[kSlots], got[kSlots];
+    bool have = true;
+    for (Slot* set : {ref, got})
+        for (int i = 0; i < kSlots; ++i) {
+            const int32_t table[2] = {1, i == 1 ? -1 : 0};
+            set[i].table = dev_alloc(sizeof table);
+            have = have && set[i].table && upload(set[i].table, table, sizeof table);
+            for (int a = 0; a < kArr; ++a) {
+                set[i].dev[a] = dev_alloc(bytes[a]);
+                have = have && set[i].dev[a] && host_alloc_raw(&set[i].host[a], bytes[a], 0) == kSuccess;
+            }
+        }
+    CHECK(have);
+    if (!have) return;
+    auto poison = [&](Slot* set) {
+        for (int i = 0; i < kSlots; ++i)
+            for (int a = 0; a < kArr; ++a) {
+                CHECK_OK(memset_device(set[i].dev[a], kCanary, bytes[a]));
+                std::memset(set[i].host[a], kCanary, bytes[a]);
+            }
+    };
+    auto pools = [&](const Slot& x, int i) {
+        KvHostPools h;
+        if (i > 0) {
+            h.k_q = static_cast<int8_t*>(x.host[0]);
+            h.v_q = static_cast<int8_t*>(x.host[1]);
+            h.k_scale = static_cast<uint16_t*>(x.host[2]);
+            h.v_scale = static_cast<uint16_t*>(x.host[3]);
+        }
+        return h;
+    };
+    const float* fk = static_cast<const float*>(dk);
+    const float* fv = static_cast<const float*>(dv);
+    const int32_t* fs = static_cast<const int32_t*>(dst);
+    Stream st = nullptr;
+    CHECK_OK(stream_create(&st, 0));
+    poison(ref);
+    KvAppendQ8Groups groups{};
+    for (int i = 0, row = 0; i < kSlots; ++i) {
+        const KvHostPools h = pools(ref[i], i);
+        auto& g = groups.group[groups.ng++];
+        g.k_q = static_cast<int8_t*>(got[i].dev[0]);
+        g.v_q = static_cast<int8_t*>(got[i].dev[1]);
+        g.k_scale = static_cast<uint16_t*>(got[i].dev[2]);
+        g.v_scale = static_cast<uint16_t*>(got[i].dev[3]);
+        g.page_table = static_cast<const int32_t*>(got[i].table);
+        g.host = pools(got[i], i);
+        g.first = row;
+        g.ntok = ntok[i];
+        for (int j = 0; j < ntok[i]; ++j, ++row)
+            kv_append_q8_step(static_cast<int8_t*>(ref[i].dev[0]), static_cast<int8_t*>(ref[i].dev[1]),
+                              static_cast<uint16_t*>(ref[i].dev[2]), static_cast<uint16_t*>(ref[i].dev[3]),
+                              static_cast<const int32_t*>(ref[i].table), fs + size_t(row) * size_t(step_stride),
+                              fk + size_t(row) * size_t(cur_stride), fv + size_t(row) * size_t(cur_stride), s, st,
+                              i > 0 ? &h : nullptr);
+    }
+    CHECK_OK(stream_synchronize(st));
+    auto compare = [&](const char* how) {
+        for (int i = 0; i < kSlots; ++i)
+            for (int a = 0; a < kArr; ++a) {
+                std::vector<uint8_t> r(bytes[a]), d(bytes[a]);
+                CHECK(download(r.data(), ref[i].dev[a], bytes[a]));
+                CHECK(download(d.data(), got[i].dev[a], bytes[a]));
+                CHECK(!is_canary(r.data(), r.size()));   // the case wrote something
+                char what[96];
+                std::snprintf(what, sizeof what, "groups (%s) slot %d array %d", how, i, a);
+                same_bytes(what, d.data(), r.data(), bytes[a]);
+                std::snprintf(what, sizeof what, "groups (%s) slot %d host array %d", how, i, a);
+                same_bytes(what, static_cast<const uint8_t*>(got[i].host[a]), static_cast<const uint8_t*>(ref[i].host[a]),
+                           bytes[a]);
+            }
+    };
+    poison(got);
+    kv_append_q8_groups(groups, fs, step_stride, fk, fv, cur_stride, T, s, st);
+    CHECK_OK(stream_synchronize(st));
+    compare("direct");
+    CHECK_OK(begin_capture(st));
+    kv_append_q8_groups(groups, fs, step_stride, fk, fv, cur_stride, T, s, st);
+    Graph g = nullptr;
+    CHECK_OK(end_capture(st, &g));
+    GraphExec x = nullptr;
+    CHECK_OK(graph_instantiate(&x, g));
+    CHECK_OK(graph_upload(x, nullptr));
+    poison(got);
+    CHECK_OK(graph_launch(x, st));
+    CHECK_OK(stream_synchronize(st));
+    compare("graph");
+    std::printf("vk_kv_test: batch groups, 3 slots of 1 / 3 / 2 rows compared with single appends\n");
+    CHECK_OK(graph_exec_destroy(x));
+    CHECK_OK(graph_destroy(g));
+    CHECK_OK(stream_destroy(st));
+    for (void* p : {dk, dv, dst}) CHECK_OK(free_device(p));
+    for (Slot* set : {ref, got})
+        for (int i = 0; i < kSlots; ++i) {
+            CHECK_OK(free_device(set[i].table));
+            for (int a = 0; a < kArr; ++a) {
+                CHECK_OK(free_device(set[i].dev[a]));
+                CHECK_OK(free_host(set[i].host[a]));
+            }
+        }
+}
+
 // ---- the verify window's multi-cell q4_0 append (kv_append_q4_steps) -------------------------------
 //
 // The q4 twin of run_append_steps above, with the CUDA kernel's own row rule: kv_append_q4_steps takes only a
@@ -1766,6 +1898,7 @@ int main() {
 
     run_append_steps("steps padded strides", s, 2, 13, -1);
     run_append_steps("steps contiguous, page 1 absent", s, 0, 0, 1);
+    run_append_groups(s);
 
     // 9. the q4_0 twin - a padded step stride, a non-resident page, and the folded plane (V shares K)
     run_append_q4_steps("q4 steps padded stride", s, 3, -1, false);
