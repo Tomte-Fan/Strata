@@ -508,6 +508,9 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
   (Strata says so). For one conversation at a time leave `--parallel` out: Auto then uses DFlash2, about 12% faster
   than the MTP on the RX 7900 XTX (table above). Speed with several requests was not
   compared with HIP. The first 0.1.96 build (c88eb397c) stopped with SIGABRT as soon as two requests overlapped.
+- With a large context, the engine may keep part of the conversation (its K/V) in RAM without being asked
+  (`STRATA_KV_AUTO_RESIDENT`). That copy is pinned whole at the start, as with `--kv-resident`. The step-by-step
+  pinning of the HIP engine (`STRATA_KV_HOST_LAZY`) is not supported and is ignored, so this uses more RAM than HIP.
 - Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL), Qwen4-35B-A3B (Unsloth's
   UD-Q4_K_XL and UD-IQ4_XS, ISTA-DASLab's GSQ-RCO-Q3_K_XL and GSQ-RCO-IQ2_S, Strata's Compact) and NemoChonk-Nano-95B-A7B
   (Compact).

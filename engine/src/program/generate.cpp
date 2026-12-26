@@ -9550,7 +9550,7 @@ int main(int argc, char** argv) {
         ki.shared_kv_pool_active = skv_pool_active;
         ki.slot_kv_elastic_active = slot_kv_explicit && !kve3_explicit;
         ki.vram_elastic = o.vram_elastic;
-#if defined(__linux__)
+#if defined(__linux__) && !defined(STRATA_GPU_VULKAN)   // Vulkan: the host copy is pinned whole (kv_host_lazy_env, layer.cpp)
         {
             const char* le = ::strata::program::RuntimeConfig::value("STRATA_KV_HOST_LAZY");
             ki.lazy_host_supported = !(le != nullptr && le[0] == '0');
