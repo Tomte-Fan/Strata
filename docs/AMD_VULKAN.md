@@ -506,7 +506,8 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
 - Several requests at once (`--parallel 2` or more) run, but a request is drafted only while it runs alone: the engine
   has no per-request drafters. So Auto uses the MTP with `--parallel`, and `--drafting dflash2 --parallel N` does too
   (Strata says so). For one conversation at a time leave `--parallel` out: Auto then uses DFlash2, about 12% faster
-  than the MTP on the RX 7900 XTX (table above). Speed with several requests was not measured.
+  than the MTP on the RX 7900 XTX (table above). Speed with several requests was not
+  compared with HIP. The first 0.1.96 build (c88eb397c) stopped with SIGABRT as soon as two requests overlapped.
 - Tested with Qwen3.8-Flash-Next (the IQ3_S native-experts pack and Unsloth's UD-Q4_K_XL), Qwen4-35B-A3B (Unsloth's
   UD-Q4_K_XL and UD-IQ4_XS, ISTA-DASLab's GSQ-RCO-Q3_K_XL and GSQ-RCO-IQ2_S, Strata's Compact) and NemoChonk-Nano-95B-A7B
   (Compact).
