@@ -170,7 +170,7 @@ void force_token(int32_t* tok, const int32_t* force, int j, void* stream) {
     pc.mode = 5;
     pc.n = j;
     pc.p0 = addr(tok, what);
-    pc.p1 = addr(force, what);
+    pc.p1 = addr_or_host(force, what);   // mapped host memory, read when the kernel runs
     Grid g;
     run(pc, g, what, stream);   // one thread writes
 }

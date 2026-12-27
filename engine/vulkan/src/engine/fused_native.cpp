@@ -65,13 +65,12 @@ Pipeline group_pipe() {
 // before the device is up: device_has_coopmat answers false then).
 Pipeline h11_pipe() {
     if (!device_has_coopmat(false, true)) return nullptr;
-    static std::once_flag once;
-    static Pipeline p = nullptr;
-    std::call_once(once, [] {
-        p = find_pipe("iq_mmq_h11", false);
+    static PerCardOnce<Pipeline> per_card;
+    return per_card.get([] {
+        const Pipeline p = find_pipe("iq_mmq_h11", false);
         if (!p) std::fprintf(stderr, "vulkan fused experts: iq_mmq_h11 refused; the prompt's experts keep the host-grouped path\n");
+        return p;
     });
-    return p;
 }
 
 // The format's own module (iq_mmq_h11.comp -DH11_FMT=<type>: one decode compiled, the codebook array that format's size,
@@ -89,8 +88,10 @@ Pipeline h11_fmt_pipe(int fmt) {
     const Pipeline g = h11_pipe();
     if (!on || !g || fmt < 0 || fmt >= 64) return g;
     static std::mutex mu;
-    static Pipeline cache[64] = {};
-    static bool tried[64] = {};
+    struct Formats { Pipeline cache[64] = {}; bool tried[64] = {}; };
+    static PerCard<Formats> formats;
+    Pipeline (&cache)[64] = formats.here().cache;
+    bool (&tried)[64] = formats.here().tried;
     std::lock_guard<std::mutex> lk(mu);
     if (!tried[fmt]) {
         tried[fmt] = true;
@@ -149,11 +150,12 @@ uint32_t spread(int64_t n) { return uint32_t(std::clamp<int64_t>((n + 255) / 256
 // a stream-ordered copy before its launch (the runtime stages the host bytes at once), so a table is not rewritten
 // before the launch that reads it has run on that stream.
 uint64_t* blob_table(int i) {
-    static void* buf = nullptr;
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static PerCardOnce<void*> per_card;
+    void* const buf = per_card.get([] {
+        void* buf = nullptr;
         if (gpu::malloc_device_raw(&buf, 256 * kMaxBatch * sizeof(uint64_t)) != kSuccess)
             fail("experts_native", "no device memory for the blob tables");
+        return buf;
     });
     return static_cast<uint64_t*>(buf) + (size_t) (i & 255) * kMaxBatch;
 }

@@ -83,7 +83,7 @@ bool fmt_of(int t, FmtC* f) {
 }
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
@@ -176,7 +176,7 @@ bool mmq_takes(const NativeExpertLayout& L) {
 // STRATA_VK_MMQ_BIG=0 never, =1 always (on a card without the int8 matrices).
 static bool mmq_big_on(int64_t most) {
     static const int sw = [] { const char* e = std::getenv("STRATA_VK_MMQ_BIG"); return e && *e ? std::atoi(e) : -1; }();
-    static const bool rdna2 = std::string_view(strata::gpu::device_gfx(0)).substr(0, 6) == "gfx103";
+    const bool rdna2 = std::string_view(strata::gpu::vulkan::gfx_here()).substr(0, 6) == "gfx103";
     if (sw == 0) return false;
     if (sw == 1) return true;
     return rdna2 && most >= 16;
@@ -189,8 +189,10 @@ static bool mmq_big_on(int64_t most) {
 Pipeline mmq_cm_pipe() {
     const char* e = std::getenv("STRATA_VK_MMQ_CM");
     if (e && e[0] == '0') return nullptr;
-    static bool refused = false;
-    static Pipeline pipe = nullptr;
+    static PerCard<bool> refused_;
+    static PerCard<Pipeline> pipe_;
+    bool& refused = refused_.here();
+    Pipeline& pipe = pipe_.here();
     if (refused) return nullptr;
     if (pipe) return pipe;
     if (!device_has_coopmat(true, false) || !coopmat_layout().ok || coopmat_layout().elems != 8) return nullptr;   // the kernel's 8 a lane
@@ -233,8 +235,10 @@ Pipeline mmq_h11_pipe(const NativeExpertLayout& L, bool down = false) {
     }
     const char* e = std::getenv("STRATA_VK_MMQ_H11");
     if (e && e[0] == '0') return nullptr;
-    static bool refused = false;
-    static Pipeline pipe = nullptr;
+    static PerCard<bool> refused_;
+    static PerCard<Pipeline> pipe_;
+    bool& refused = refused_.here();
+    Pipeline& pipe = pipe_.here();
     if (refused) return nullptr;
     if (pipe) return pipe;
     if (!device_has_coopmat(false, true)) return nullptr;
@@ -506,7 +510,8 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     (void) scratch;
     if (cap_groups <= 0 || cap_entries <= 0) return;
     struct Scr { void* p = nullptr; size_t bytes = 0; };
-    static std::map<void*, Scr> per_stream;
+    static PerCard<std::map<void*, Scr>> per_stream_;
+    auto& per_stream = per_stream_.here();
     Scr& sc = per_stream[stream];
     const size_t need = native_expert_scratch_bytes(cap_entries, L.n_ff);
     if (need > sc.bytes) {

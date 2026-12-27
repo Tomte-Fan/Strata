@@ -1462,6 +1462,10 @@ public:
     /// --ram-keep-gib W, in bytes (0: none): the arena is chosen only if this much RAM stays available after it (ple_residency.hpp,
     /// arena_need_with_keep).  Set before `open`.  With the fallback not allowed the shortfall is only warned about, as for any other.
     uint64_t ram_keep_bytes = 0;
+#if defined(STRATA_GPU_VULKAN)
+    /// A layer split: the card that runs each layer.  Its part of the arena is that card's pinned memory.  Set before `open`.
+    std::vector<int> layer_cards;
+#endif
     /// The headroom the arena must find under a HARD memory limit (cgroup, container, job object) beyond its own size when the fallback is
     /// allowed: the RAM copy's headroom (ple_residency.hpp, arena_hard_limit_need).  0: none.  Set before `open`.
     uint64_t hard_limit_headroom_bytes = 0;

@@ -265,9 +265,10 @@ int main() {
         void* a = nullptr; void* b = nullptr;
         CHECK_OK(malloc_device_raw(&a, 1024));
         CHECK_OK(malloc_device_raw(&b, 1024));
-        CHECK_ERR(memcpy_2d_async(a, 64, b, 64, 32, 8, kDeviceToDevice), kErrorUnsupported);
+        CHECK_OK(memcpy_2d_async(a, 64, b, 64, 32, 8, kDeviceToDevice));   // rows between device buffers
+        CHECK_ERR(memcpy_2d_async(a, 16, b, 64, 32, 8, kDeviceToDevice), kErrorInvalidValue);   // wider than its pitch
         CHECK_OK(memcpy_peer_async(a, 0, b, 0, 64));   // same-device peer spelling behaves as a plain copy
-        CHECK_ERR(memcpy_peer_async(a, 0, b, 1, 64), kErrorUnsupported);   // there is no device 1
+        CHECK_ERR(memcpy_peer_async(a, 0, b, 8, 64), kErrorUnsupported);   // a card past the last slot is never there
         CHECK_OK(free_device(a));
         CHECK_OK(free_device(b));
     }

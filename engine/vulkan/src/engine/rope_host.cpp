@@ -15,14 +15,13 @@
 // device pointers the session uploaded (core/layer.cpp:964) together with the scaling they were built
 // with, `rope_table_release` forgets them before the memory is freed (core/session.cpp:131), and
 // `mrope_table_set` stores the vision path's per-cell position table (program/generate.cpp:5916, 6484).
-// A store and a load, no device call.  native_rope.cu keeps one entry per CUDA device because a layer
-// split can run the rope kernels on several; this backend runs one logical device per process (the
-// runtime selects one card at startup), so there is one entry and the "current device" argument goes
-// away.  The kernels that read these pointers are still named aborts.
+// A store and a load, no device call.  One entry a card, as native_rope.cu keeps one per CUDA device: a layer
+// split runs the rope kernels on several.
 //
 // Why this is compiled instead of stubbed (the `nv_defaults.cpp` / `iq_policy.cpp` rule): a seam that is
 // pure host policy behind a shared header is the shared code, not a port.  The GPU-less VM links and runs
 // the builders, so the float64 table is produced by real code on a machine with no GPU at all.
+#include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -38,27 +37,29 @@ namespace {
 // session_init builds any table - and readers after it.  Plain storage, as in rope.cu.
 RopeScaling g_rope_scaling;
 
-// native_rope.cu:146-152 without the per-device index (one logical device per process).
+// native_rope.cu:146-152: one entry a card (a layer split's stages have a table each).
 struct RopeReg {
     RopeTab tab;
     RopeScaling scaling;
 };
-RopeReg g_rope_tab;
+gpu::vulkan::PerCard<RopeReg> g_rope_tabs;
 
-const int32_t* g_mrope_tab = nullptr;   // native_rope.cu:141, one entry for the same reason
+gpu::vulkan::PerCard<const int32_t*> g_mrope_tabs;   // native_rope.cu:141
 }  // namespace
 
 // native_rope.cu:165 / 131 / 142: the three table registries, host-only.  The scaling is stored with the table
 // because the reader (`rope_table_for`, native_rope.cu:172) hands the table out only to a caller that asks for
 // the scaling it was built with; that reader belongs with the rotation kernels, which are still named aborts.
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
-    g_rope_tab = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
+    g_rope_tabs.here() = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
 }
 void rope_table_release(const float* cos_tab) {
-    if (cos_tab != nullptr && g_rope_tab.tab.cos == cos_tab) g_rope_tab = RopeReg{};
+    if (cos_tab == nullptr) return;
+    for (RopeReg& r : g_rope_tabs.v)
+        if (r.tab.cos == cos_tab) r = RopeReg{};
 }
-void mrope_table_set(const int32_t* device_table) { g_mrope_tab = device_table; }
-const int32_t* mrope_table() { return g_mrope_tab; }
+void mrope_table_set(const int32_t* device_table) { g_mrope_tabs.here() = device_table; }
+const int32_t* mrope_table() { return g_mrope_tabs.here(); }
 
 namespace {
 // native_rope.cu:152-158
@@ -81,7 +82,8 @@ bool rope_table_enabled() {
 // opt-in is set - the analytic path is the default on every backend this one shares its outputs with.
 RopeTab rope_table_for(const RopeScaling& scaling) {
     if (!rope_table_enabled()) return {};
-    return g_rope_tab.tab.cos != nullptr && same_scaling(g_rope_tab.scaling, scaling) ? g_rope_tab.tab : RopeTab{};
+    const RopeReg& r = g_rope_tabs.here();
+    return r.tab.cos != nullptr && same_scaling(r.scaling, scaling) ? r.tab : RopeTab{};
 }
 
 void rope_scaling_set(const RopeScaling& scaling) { g_rope_scaling = scaling; }

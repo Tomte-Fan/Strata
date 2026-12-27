@@ -45,7 +45,7 @@ using strata::gpu::Stream;
 using namespace strata::gpu::vulkan;
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
@@ -104,7 +104,8 @@ struct CmGemm {
     Pipeline pipe_g = nullptr;   // pf_gemm_cmg (vk_cm_g_on), for a product of one k slice with K a multiple of 32
 };
 const CmGemm& cm_gemm() {
-    static const CmGemm g = [] {
+    static PerCardOnce<CmGemm> per_card;
+    return per_card.get([] {
         CmGemm r;
         const char* e = std::getenv("STRATA_VK_GEMM_CM");
         if ((e != nullptr && e[0] == '0') || !device_has_coopmat(false, true)) return r;
@@ -129,8 +130,7 @@ const CmGemm& cm_gemm() {
             }
         }
         return r;
-    }();
-    return g;
+    });
 }
 
 // pf_gemm_big.comp: the TILE shape with a 128 x 128 tile (8 x 8 outputs a thread) on RDNA2 (gfx103x, no float16 matrices),
@@ -146,7 +146,7 @@ const CmGemm& cm_gemm() {
 // STRATA_VK_PFGEMM_BIG=0 keeps pf_gemm, =1 takes pf_gemm_big for every tile-shape product on any card without float16 matrices.
 bool big_on(int64_t T, int64_t N, bool d2) {
     static const int sw = [] { const char* e = std::getenv("STRATA_VK_PFGEMM_BIG"); return e && *e ? std::atoi(e) : -1; }();
-    static const bool rdna2 = std::string_view(strata::gpu::device_gfx(0)).substr(0, 6) == "gfx103";
+    const bool rdna2 = std::string_view(strata::gpu::vulkan::gfx_here()).substr(0, 6) == "gfx103";
     if (sw == 0) return false;
     if (sw == 1) return true;
     return rdna2 && ((N + 127) / 128) * ((T + 127) / 128) >= (d2 ? 32 : 48);
@@ -167,7 +167,8 @@ bool cm_split_on() {
 constexpr size_t kSplitScratch = size_t(32) << 20;
 void* split_scratch(void* stream) {
     static std::mutex mu;
-    static std::map<void*, void*> per_stream;   // never freed: a free beside a running prompt stalls the queues
+    static PerCard<std::map<void*, void*>> per_stream_;
+    auto& per_stream = per_stream_.here();   // never freed: a free beside a running prompt stalls the queues
     std::lock_guard<std::mutex> lk(mu);
     void*& p = per_stream[stream];
     if (p == nullptr && strata::gpu::malloc_device_raw(&p, kSplitScratch) != kSuccess) {
@@ -371,13 +372,13 @@ void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int6
 //   RX 9070 XT, the 16K prompt one-shot (A B B A): 4,839-4,885 ms off, 4,685-4,737 ms on.
 // RX 6000 has no float16 matrices: pf_gemm_cm never runs there.
 bool vk_cm_g_on() {
-    static const bool on = [] {
+    static PerCardOnce<bool> per_card;
+    return per_card.get([] {
         const char* e = std::getenv("STRATA_VK_GEMM_CMG");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
-        const std::string_view gfx(strata::gpu::device_gfx(0));
+        const std::string_view gfx(strata::gpu::vulkan::gfx_here());
         return gfx.substr(0, 5) == "gfx11" || gfx.substr(0, 5) == "gfx12";
-    }();
-    return on;
+    });
 }
 
 // the split-k scratch of `stream` (kSplitScratch bytes, made once, never freed) for prefill_hcd.cpp's product

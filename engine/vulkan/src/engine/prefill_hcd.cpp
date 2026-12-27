@@ -55,7 +55,8 @@ struct Pipes {
     Pipeline gemm_g = nullptr;   // pf_hcd_cmg (vk_cm_g_on): the same bits, for K a multiple of 32
 };
 const Pipes& pipes() {
-    static const Pipes p = [] {
+    static PerCardOnce<Pipes> per_card;
+    return per_card.get([] {
         Pipes r;
         const char* e = std::getenv("STRATA_VK_GEMM_CM");
         if ((e != nullptr && e[0] == '0') || !device_has_coopmat(false, true)) return r;
@@ -64,8 +65,7 @@ const Pipes& pipes() {
         if (r.gemm == nullptr || r.red == nullptr) r = Pipes{};
         if (r.gemm != nullptr && vk_cm_g_on()) r.gemm_g = pipe_named("pf_hcd_cmg");
         return r;
-    }();
-    return p;
+    });
 }
 
 bool addr_of(const void* p, uint64_t* a) { return p != nullptr && device_address(p, a); }
@@ -94,12 +94,12 @@ int env_int(const char* name, int dflt) {
 }  // namespace
 
 bool vk_hcdown_default() {
-    static const bool on = [] {
+    static PerCardOnce<bool> per_card;
+    return per_card.get([] {
         const char* e = std::getenv("STRATA_VK_HCDOWN");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
         return pipes().gemm != nullptr;
-    }();
-    return on;
+    });
 }
 
 }  // namespace strata::prefill

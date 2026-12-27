@@ -545,6 +545,9 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+#if defined(STRATA_GPU_VULKAN)
+    for (auto& c : copies_) if (c.second != nullptr) (void) cudaFreeHost(c.second);
+#endif
     if (host_) cudaFreeHost(host_);
     else if (dev_) cudaFree(const_cast<void*>(dev_));   // the VRAM fallback below
 }
@@ -662,12 +665,36 @@ bool NativeEmbed::load(const std::vector<std::string>& shards, int64_t n_embd, i
     }
 }
 
+#if defined(STRATA_GPU_VULKAN)
+const void* NativeEmbed::table() const {
+    void* d = nullptr;
+    if (host_ == nullptr || cudaHostGetDevicePointer(&d, host_, 0) == cudaSuccess) return dev_;
+    (void) cudaGetLastError();
+    int card = 0;
+    (void) cudaGetDevice(&card);
+    std::lock_guard<std::mutex> lk(copies_mu_);
+    void*& c = copies_[card];
+    if (c == nullptr) {
+        if (cudaHostAlloc(&c, bytes_, cudaHostAllocMapped) != cudaSuccess) {
+            std::fprintf(stderr, "strata: native embedding: no pinned memory for card %d's copy (%llu MiB)\n", card,
+                         (unsigned long long) (bytes_ >> 20));
+            c = nullptr;
+            return dev_;   // refused at the launch
+        }
+        std::memcpy(c, host_, bytes_);
+        std::fprintf(stderr, "strata: native embedding: a copy for card %d (%llu MiB of pinned memory)\n", card,
+                     (unsigned long long) (bytes_ >> 20));
+    }
+    return c;
+}
+#endif
+
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
-    strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
+    strata::kernels::iq_embed_rows(type_, table(), row_, tokens, n_tok, n_embd_, out, stream);
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
-    strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);
+    strata::kernels::iq_dequant_f32(type_, (const uint8_t*) table() + (size_t) token * row_, n_embd_, out, stream);
 }
 
 }  // namespace strata::core

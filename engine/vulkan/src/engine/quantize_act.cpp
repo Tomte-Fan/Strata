@@ -36,7 +36,7 @@ using namespace strata::gpu::vulkan;
 constexpr int QK = 32;   // Q8_0's block
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
