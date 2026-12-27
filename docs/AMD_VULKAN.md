@@ -37,7 +37,8 @@ the app (Settings > Engine) then start it like any other engine. `strata compone
 released engines.
 
 The engine picks the first AMD card. To choose another one, set `HIP_VISIBLE_DEVICES` as for the HIP engine (the
-numbering is the same), or `STRATA_VULKAN_RENDER_NODE=renderD129` for a render node.
+numbering is the same), or `STRATA_VULKAN_RENDER_NODE=renderD129` for a render node. To use several cards for one
+model, see [Two or more cards](#two-or-more-cards).
 
 ## Speed
 
@@ -450,7 +451,8 @@ Every one of these is a measurement or rollback switch; the defaults are the mea
 | `STRATA_I8_DEFER=0` | RX 6000, Flash-Next: an expert that no token of the prompt picked cuts the open group of expert products short again, as before. On the server, an RX 6900 XT then reads the 4K prompt at 767-770 tokens a second, not 874-878 (2026-12-18, two runs each) |
 | `STRATA_VK_HOST_UNCACHED=0` | no device-uncached host memory (the hand-off waits go through host callbacks) |
 | `STRATA_VK_GTT_RESERVE_MIB=N` | GTT left free for later allocations (default 6144) |
-| `STRATA_VULKAN_RENDER_NODE=renderD12N` | the card to run on |
+| `STRATA_VULKAN_RENDER_NODE=renderD12N` | the card to run on, or several in the order of the split: `renderD129,renderD128` |
+| `STRATA_SPLIT_OVERLAP=0` | several cards: strictly one after the other (see [Two or more cards](#two-or-more-cards)) |
 | `STRATA_VK_IDLE_SUSPEND_S=N` | a server lets the card power down N seconds after its last request (default 60; see [At idle](#at-idle)) |
 | `STRATA_VK_KEEP_AWAKE=1`, `=0` | keep the card awake for the whole run (no power saving at idle), or never (the card may then power down during the start too) |
 | `STRATA_PREFILL_ROUTED_STREAM=0` | RX 7000 and 9000: a prompt copies every expert it streams, in order, without the routed stream (see below the table) |
@@ -493,6 +495,46 @@ wake up, about 1.7 s more on the RX 7900 XTX (a short chat took 2.4-2.8 s instea
 fault). A request within the 60 seconds finds the card awake. `STRATA_VK_IDLE_SUSPEND_S=N` changes the 60 seconds,
 and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
 
+## Two or more cards
+
+One model can run across several Radeon cards, also of different families: each card runs some of the layers and holds
+their experts (a layer split, [MULTI_GPU.md](MULTI_GPU.md)). Name the cards:
+
+```sh
+strata launch --gpu 0,1
+```
+
+The numbers are HIP's, as for one card. Strata puts the faster card last. To name render nodes yourself instead, set
+`STRATA_VULKAN_RENDER_NODE=renderD129,renderD128` (first card first) and give the engine `--layer-split auto`.
+
+**A second card adds memory, not speed.** If the model already runs well on your fastest card, use that card alone.
+Measured on 2026-12-27 on one computer (EPYC 7453, 152 GB, Mesa 26.2.8). Lowest and highest of two to four starts:
+
+| | RX 7900 XTX alone | with an RX 6900 XT |
+|---|---|---|
+| Flash-Next IQ3_S (DFlash2), chat reply, tok/s | 104-105 | 94 |
+| the same, code reply, tok/s | 129-132 | 134-139 |
+| the same, first token of a 16K prompt, s | 5.0 | 7.7-7.8 |
+| Flash-Next UD-Q4_K_XL (DFlash2), chat reply, tok/s | 68-79 | 73-74 |
+| the same, code reply, tok/s | 97-104 | 99-103 |
+| the same, first token of a 16K prompt, s | 6.0 in two starts, 11.3 and 13.0 in two | 8.1-8.2 |
+| Qwen4-35B-A3B, chat reply, tok/s | 116 | 75-78 |
+| the same, first token of a 16K prompt, s | 3.0 | 4.0-4.2 |
+
+This computer has a lot of fast RAM, so the experts that one card does not hold cost little here. A computer with
+less RAM or fewer CPU cores was not measured.
+
+- The next card's work is queued before the card in front of it has finished (`STRATA_SPLIT_OVERLAP`). This is on by
+  default here; `STRATA_SPLIT_OVERLAP=0` runs the cards strictly in turn. Qwen4 chat went from 65 to 73 tok/s with
+  the same text, Flash-Next chat from 68 to 89.
+- Each card keeps its layers' experts in RAM pages of its own, so both copy at full speed (27 GB/s each). The token
+  table is held in RAM once per card (322 MiB for IQ3_S).
+- `--pipeline-windows` is switched off on a split (the log says so), and `--parallel` runs one group of requests at a
+  time: with two windows in flight on one card the engine stopped with a GPU error.
+- NemoChonk runs on one card. `--peer-device` is not supported.
+- Tested with these two cards only, one of each. Not tested: two equal cards, RX 9000 cards in a split, three or more
+  cards, pictures on a split.
+
 ## Messages you can ignore
 
 - `WARNING: radv is not a conformant Vulkan implementation, testing use only.` RADV prints this for some cards; it does
@@ -502,7 +544,7 @@ and `STRATA_VK_KEEP_AWAKE=1` keeps the card awake for the whole run.
 
 ## Limits
 
-- Linux only, one card at a time: no layer split over several cards.
+- Linux only. Several cards: see [Two or more cards](#two-or-more-cards) for what works and what does not.
 - Several requests at once (`--parallel 2` or more) run, but a request is drafted only while it runs alone: the engine
   has no per-request drafters. So Auto uses the MTP with `--parallel`, and `--drafting dflash2 --parallel N` does too
   (Strata says so). For one conversation at a time leave `--parallel` out: Auto then uses DFlash2, about 12% faster
