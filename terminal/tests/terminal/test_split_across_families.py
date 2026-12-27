@@ -8,6 +8,7 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 TERMINAL = Path(__file__).resolve().parents[2]
 if str(TERMINAL) not in sys.path:
@@ -85,6 +86,15 @@ class Launch(unittest.TestCase):
         s.gpus = [0, 1]
         notes = cmd.gpu_notices(s, computer(R9700, RX6800))
         self.assertTrue(any(n.level == "error" and "no single engine package" in n.text for n in notes))
+
+    def test_the_vulkan_engine_runs_on_both_families(self):
+        """One Vulkan package runs on every AMD card (an RX 7900 XTX + RX 6900 XT, 2026-12-27); the HIP engines keep the refusal."""
+        s = S.LaunchSettings()
+        s.gpus = [0, 1]
+        with mock.patch.object(cmd, "on_vulkan_main_engine", return_value=True):
+            self.assertIsNone(cmd.split_across_card_families(s, computer(R9700, RX6800)))
+        with mock.patch.object(cmd, "on_vulkan_main_engine", return_value=False):
+            self.assertIsNotNone(cmd.split_across_card_families(s, computer(R9700, RX6800)))
 
     def test_nvidia_is_never_judged(self):
         s = S.LaunchSettings()

@@ -747,7 +747,7 @@ def split_across_card_families(s: S.LaunchSettings, comp) -> "S.Notice | None":
     if str(comp.engine_vendor or "").lower() != "amd":
         return None
     named = {int(i) for i in (s.gpus or [])} | {int(k) for k, v in (s.gpu_roles or {}).items() if v != "off"}
-    if len(named) < 2:
+    if len(named) < 2 or on_vulkan_main_engine(s, comp):     # the AMD Vulkan engine: one package runs on every AMD card (SPIR-V, compiled for each card by its driver)
         return None
     from strata_control import qwen4_fit
     words = qwen4_fit.split_refusal_words([c for c in comp.usable_gpus if int(c.get("index", -1)) in named])
