@@ -22132,7 +22132,14 @@ int main(int argc, char** argv) {
                 const float prior = strata::route_prior_resolve(::strata::program::RuntimeConfig::value("STRATA_ROUTE_PRIOR"), false, false, 0.0);
                 return !strata::window_warm_on(::strata::program::RuntimeConfig::value("STRATA_WINDOW_WARM"), prior);
             }();
-            if (!warm_off && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
+#if defined(STRATA_GPU_VULKAN)
+            // A layer split too: with an empty shader cache the first window compiles both cards' shaders (100 s on an RX 6900 XT + RX 7900 XTX),
+            // and inside the first request the watchdog took that for a hang and stopped the engine.
+            const bool warm_stages = true;
+#else
+            const bool warm_stages = n_stages == 1;
+#endif
+            if (!warm_off && o.spec >= 2 && warm_stages && o.batch <= 0) {
                 const Clock::time_point w0 = Clock::now();
                 std::vector<int32_t> wtok((size_t) o.spec, 1), wout((size_t) o.spec + 1, 0);
                 std::string werr, wlist;
@@ -22163,6 +22170,13 @@ int main(int argc, char** argv) {
                 } else {
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     cudaStreamSynchronize(main_stream);
+#if defined(STRATA_GPU_VULKAN)
+                    for (auto& st : stages) {
+                        const strata::core::OnDevice on_stage(st->dev);
+                        strata::core::session_zero(st->ss, g, nullptr, st->stream);
+                        cudaStreamSynchronize(st->stream);
+                    }
+#endif
 #ifdef STRATA_WITH_LOOP
                     ver.set_loop_cd_in_thinking(false);
 #endif
