@@ -11,6 +11,8 @@
     {"nc_embed", "nc_embed", nc_embed_spv, sizeof(nc_embed_spv), false, 32, 256},
     {"nc_gdp", "nc_gdp", nc_gdp_spv, sizeof(nc_gdp_spv), false, 32, 64},
     {"nc_dsa_attn", "nc_dsa_attn", nc_dsa_attn_spv, sizeof(nc_dsa_attn_spv), false, 32, 256},
+    {"nc_dsa_attn_h2", "nc_dsa_attnh", nc_dsa_attn_h2_spv, sizeof(nc_dsa_attn_h2_spv), false, 32, 256},
+    {"nc_dsa_attn_h4", "nc_dsa_attnh", nc_dsa_attn_h4_spv, sizeof(nc_dsa_attn_h4_spv), false, 32, 256},
     {"nc_dsa_dec", "nc_dsa_dec", nc_dsa_dec_spv, sizeof(nc_dsa_dec_spv), false, 32, 256},
     {"nc_dsa_idx", "nc_dsa_idx", nc_dsa_idx_spv, sizeof(nc_dsa_idx_spv), false, 32, 1024},
     {"nc_route", "nc_route", nc_route_spv, sizeof(nc_route_spv), false, 32, 256},

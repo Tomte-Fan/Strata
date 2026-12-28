@@ -10,6 +10,8 @@
 #include "nc_embed_spv.h"
 #include "nc_gdp_spv.h"
 #include "nc_dsa_attn_spv.h"
+#include "nc_dsa_attn_h2_spv.h"
+#include "nc_dsa_attn_h4_spv.h"
 #include "nc_dsa_dec_spv.h"
 #include "nc_dsa_idx_spv.h"
 #include "nc_route_spv.h"

@@ -489,8 +489,12 @@ void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, co
 
 // ---- DSA ---------------------------------------------------------------------------------------------------------------------------------
 void dsa_attn(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int T, int past) {
-    PIPE(pa, "nc_dsa_attn");
     struct { uint64_t q, K, V, sel, out; int32_t topk, past, a, b; } pc{addr(qv), addr(K), addr(V), addr(sel), addr(out), topk, past, 0, 0};
+    // heads a work-group (the same bits): NCVK_DSA_HG=1 | 2 | 4
+    static const int hg = std::getenv("NCVK_DSA_HG") ? std::atoi(std::getenv("NCVK_DSA_HG")) : 2;
+    if (hg == 4) { PIPE(p4, "nc_dsa_attn_h4"); launch(q, p4, pc, static_cast<uint32_t>(T) * 4); return; }
+    if (hg == 2) { PIPE(p2, "nc_dsa_attn_h2"); launch(q, p2, pc, static_cast<uint32_t>(T) * 8); return; }
+    PIPE(pa, "nc_dsa_attn");
     launch(q, pa, pc, static_cast<uint32_t>(T) * 16);
 }
 void dsa_attn_decode2(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {

@@ -346,6 +346,19 @@ tokens): chat 66.3 -> 66.8-66.9 tok/s, decode after a 4,096-token prompt 62.0-62
 6900 XT it made no difference, so it is on only on a card with matrix cores and less than 14 GiB free after the model's
 fixed part. `NCVK_PROMO_PIPE=1` or `0` turns it on or off.
 
+Prompts, 2026-12-28 (the same tokens as the build before in every comparison, a 32K context):
+
+- the sparse attention works out two of the 16 heads in one group, so a key and a value are read once for both. An
+  8,048-token prompt: RX 7900 XTX 1,790 -> 1,886 tok/s, RX 6900 XT 683 -> 796 (one run each).
+  `NCVK_DSA_HG=1` goes back, `4` takes four heads.
+- the RX 6900 XT reads the prompt 2,048 tokens at a time, no longer 1,024: the same prompt 725-726 -> 1,071-1,073
+  tok/s, sampled chats 61.1-61.5 -> 60.6-60.8 tok/s, an 8-turn conversation 61.9-62.1 -> 60.8-61.2 (two runs each).
+  With a 128K context 715 -> 1,055 and 60.2 -> 59.4 (one run each). `--chunk 1024` goes back.
+- on the RX 7900 XTX `--chunk 4096` reads that prompt at 2,209-2,213 tok/s instead of 1,477-1,828, but with DMTP-5 the
+  replies after it come at 132.5-134.8 tok/s instead of 140.9-142.4. It stays at 2,048.
+
+The two tables above were measured before this.
+
 How it gets there, so the numbers can be checked:
 
 - **Matrix cores.** On RX 7000 and 9000 cards the prompt's products run on the cards' matrix cores through

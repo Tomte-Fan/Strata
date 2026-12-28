@@ -211,6 +211,12 @@ void Engine::load(const Opts& op) {
         //     63.3 -> 66.5 tok/s, 4096-token prompt ~1830 -> ~1390 tok/s (HIP from main, gfx1201: 64.2-65.1 / 576-608)
         const double fgc = free_gib();
         CH = (fgc > 0 && fgc < 14.0) ? 1024 : 2048;
+        // RX 6900 XT, 2026-12-28, with the prompt rows lent to the expert cache between prompts (kLoanPrompt): an 8048-token prompt
+        //   796 -> 1072 tok/s with 2048 rows, decode after it 57.4 -> 56.5, an 8-turn conversation 60.4 -> 60.1, the same tokens
+        gpu::DeviceProp dp{};
+        const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
+        const char* pl = std::getenv("NCVK_PROMPT_LOAN");
+        if ((std::strstr(nm, "NAVI21") || std::strstr(nm, "6900")) && (!pl || std::atoi(pl) != 0)) CH = 2048;
     }
     alloc_state();
     if (!o.dmtp5.empty()) o.spec = true;
