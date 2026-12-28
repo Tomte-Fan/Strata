@@ -359,6 +359,20 @@ Prompts, 2026-12-28 (the same tokens as the build before in every comparison, a 
 
 The two tables above were measured before this.
 
+Later turns of an agent session, 2026-12-28: with the reasoning off, a prompt ends in an empty reasoning block that the
+same turn leaves out once a reply follows it. The engine kept a restart point only after that block and at every 4,096
+tokens, so a next turn read the conversation again from the last 4,096 border. It now keeps one right before the block,
+as the HIP engine does. A session of five prompts, about 1,850 new tokens each from the second on, 32K context, the
+same replies before and after; seconds to the first token of prompts 2 to 5 (2,277 to 7,809 tokens):
+
+| | before | now | HIP |
+|---|---|---|---|
+| RX 7900 XTX, DMTP-5 | 1.53, 2.32, 1.07, 2.13 | 1.14, 1.36, 1.09, 1.12 | 0.94, 1.05, 0.93, 0.94 |
+| RX 6900 XT, lookup | 2.69, 4.06, 1.82, 3.65 | 1.93, 2.17, 1.92, 1.95 | 2.39, 2.66, 2.45, 2.47 |
+
+HIP is the engine of upstream's main (0.1.96) built with ROCm 7.2.4 on the same computer, not the release package. One
+session each. `NCVK_PRE_TAIL=0` turns the restart point off.
+
 Sampled replies, 2026-12-28: the pick of the 512 likeliest tokens takes 0.19 ms a token instead of 0.47 (EPYC 7453). RX
 7900 XTX, 8 chats of 160 tokens: 97.1-97.2 -> 99.0-100.1 tok/s, RX 6900 XT 60.7-61.0 -> 61.3-61.6.
 

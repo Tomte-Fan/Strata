@@ -380,14 +380,27 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int o = reused;
             bool stopped = false;
             double last_pp = t0;
+            // with the reasoning off a prompt ends in an empty [THINK] (34) [/THINK] (35), which the same turn leaves out once a reply
+            // follows it: a checkpoint right before the pair, or the next turn finds none past the last 4096 border and reads the
+            // conversation again (ncx_main.cu's pre_tail).  NCVK_PRE_TAIL=0: off
+            int pre_tail = -1;
+            static const bool pre_tail_on = !std::getenv("NCVK_PRE_TAIL") || std::atoi(std::getenv("NCVK_PRE_TAIL")) != 0;
+            if (pre_tail_on && so.prefix_cache && n >= 18) {
+                int pt = n;
+                if (ids[static_cast<size_t>(pt - 1)] == 35) --pt;
+                if (ids[static_cast<size_t>(pt - 1)] == 34) --pt;
+                if (pt < n && pt > reused) pre_tail = pt;
+            }
             while (o < n) {
                 int T = std::min(tmax, n - o);
                 const int to4k = 4096 - (o % 4096);
                 if (to4k < T) T = to4k;
+                if (o < pre_tail && o + T > pre_tail) T = pre_tail - o;
+                e.pp_last = o + T == pre_tail;
                 if (o + T == n) e.forward(ids.data() + o, T, nullptr, 1);  // the last chunk also computes the logits of its last row
                 else { e.prefill_chunk(ids.data() + o, T, false, 0); e.sync(); }
                 o += T;
-                if (o < n && o % 4096 == 0) {
+                if (o < n && (o % 4096 == 0 || o == pre_tail)) {
                     std::vector<int> save(live);
                     live.resize(static_cast<size_t>(o));
                     add_ckpt(mtp_req && e.mtp->have_prev);

@@ -297,6 +297,7 @@ public:
     int pp_admit = 80;
     int pp_admit_rows = 32;             // (NCVK_PP_ADMIT_ROWS) the candidates: the experts of the chunk's last rows
     int pp_admit_pct = 50;              // (NCVK_PP_ADMIT_PCT) the victims: among the oldest this percent of the layer's slots
+    bool pp_last = false;               // (the server) this chunk is the prompt's last but for the few tokens after its checkpoint: it admits
     bool pp_admit_now = false;          // this prompt chunk is the last one: its MoE layers admit
     // only a prompt read from position 0 (reset sets it; the server clears it when it resumes from a checkpoint): a resumed conversation's
     // answer runs on the experts its last answer left in the cache.  RX 9070 XT, --spec 1, admitting on resumed prompts too: a 4-turn
