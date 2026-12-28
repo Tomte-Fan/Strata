@@ -555,12 +555,35 @@ def nvidia_speeds(timeout: float = 20.0) -> dict[int, float]:
         return {}
 
 
+def amd_speeds(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, float]:
+    """{HIP number: SIMDs x max engine clock} of the AMD cards, from the KFD topology on Linux: its GPU nodes in node order, as setup and the engine
+    number them. {} when the files are not there (Windows, no amdgpu driver)."""
+    import os
+    try:
+        nodes = sorted(int(n) for n in os.listdir(root) if n.isdigit())
+    except OSError:
+        return {}
+    cards: list[float] = []
+    for n in nodes:
+        try:
+            with open(os.path.join(root, str(n), "properties")) as fh:
+                props = dict(line.split() for line in fh if len(line.split()) == 2)
+            simd, clk = int(props.get("simd_count", 0)), int(props.get("max_engine_clk_fcompute", 0))
+        except (OSError, ValueError):
+            continue
+        if simd > 0:
+            cards.append(float(simd) * float(clk or 1))
+    return dict(enumerate(cards))
+
+
 def add_speeds(gpus: list[dict]) -> None:
-    """Puts "speed" on the NVIDIA cards of a hardware report (in place); a card it cannot measure keeps none."""
-    nv = [g for g in gpus if str(g.get("vendor")) == "nvidia"]
-    if not nv:
-        return
-    sp = nvidia_speeds()
-    for g in nv:
-        if g.get("index") in sp:
-            g["speed"] = sp[g["index"]]
+    """Puts "speed" on the NVIDIA and AMD cards of a hardware report (in place); a card it cannot measure keeps none. AMD: the server orders a split
+    by the same numbers (serve/server.py ordered_gpus), so without them the plan could name another Main card than the start uses."""
+    for vendor, measure in (("nvidia", nvidia_speeds), ("amd", amd_speeds)):
+        mine = [g for g in gpus if str(g.get("vendor")) == vendor]
+        if not mine or (vendor == "amd" and len(mine) < 2):
+            continue
+        sp = measure()
+        for g in mine:
+            if g.get("index") in sp:
+                g["speed"] = sp[g["index"]]

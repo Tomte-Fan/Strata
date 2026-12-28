@@ -1107,22 +1107,8 @@ def gpu_speed_scores(indices: list[int]) -> dict[int, float] | None:
 def hip_speed_scores(indices: list[int], root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, float] | None:
     """AMD on Linux: SIMDs x max engine clock of each card, from the KFD topology (the order setup and the engine use
     for "gpu" there: the GPU nodes in node order).  None when the files are not there (Windows, no ROCm driver)."""
-    try:
-        nodes = sorted((int(n) for n in os.listdir(root) if n.isdigit()))
-    except OSError:
-        return None
-    cards = []
-    for n in nodes:
-        try:
-            with open(os.path.join(root, str(n), "properties")) as fh:
-                props = dict(line.split() for line in fh if len(line.split()) == 2)
-            simd, clk = int(props.get("simd_count", 0)), int(props.get("max_engine_clk_fcompute", 0))
-        except (OSError, ValueError):
-            continue
-        if simd > 0:
-            cards.append(float(simd) * float(clk or 1))
-    got = dict(enumerate(cards))
-    return got if all(i in got for i in indices) else None
+    got = gpu_roles.amd_speeds(root)                         # `strata launch --plan` reads the same numbers (gpu_roles.add_speeds)
+    return got if got and all(i in got for i in indices) else None
 
 
 def igpu_cards(indices: list[int], archs: dict[int, str] | None) -> set[int]:
