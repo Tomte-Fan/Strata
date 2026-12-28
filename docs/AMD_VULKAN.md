@@ -359,6 +359,14 @@ Prompts, 2026-12-28 (the same tokens as the build before in every comparison, a 
 
 The two tables above were measured before this.
 
+Sampled replies, 2026-12-28: the pick of the 512 likeliest tokens takes 0.19 ms a token instead of 0.47 (EPYC 7453). RX
+7900 XTX, 8 chats of 160 tokens: 97.1-97.2 -> 99.0-100.1 tok/s, RX 6900 XT 60.7-61.0 -> 61.3-61.6.
+
+`NCVK_SPEC_SAMPLED=1` also drafts for sampled replies (temperature above 0). Each drafted token is checked with the
+reply's own random numbers, so a seed gives the same reply with it and without it. RX 7900 XTX with DMTP-5, 8 chats of
+160 tokens and two seeds: temperature 0.7 99.4 -> 107.7 tok/s, temperature 1.0 98.5 -> 104.9, all 32 replies the same.
+RX 6900 XT with lookup alone: no difference. It is off by default and was not run on the RX 9070 XT.
+
 How it gets there, so the numbers can be checked:
 
 - **Matrix cores.** On RX 7000 and 9000 cards the prompt's products run on the cards' matrix cores through
