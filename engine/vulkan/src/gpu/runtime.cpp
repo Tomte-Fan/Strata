@@ -42,6 +42,7 @@
 #include <dlfcn.h>
 #include <unistd.h>   // gettid
 
+#include "strata/core/progress.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 
@@ -4129,6 +4130,7 @@ bool ensure_module_pipeline(int idx, int32_t& result_out) {
     cp.stage = st;
     cp.layout = g_rt.ppl;
     r = vkCreateComputePipelines(g_rt.dev, VK_NULL_HANDLE, 1, &cp, nullptr, &g_rt.pipelines[idx].p);
+    strata::core::progress_beat();   // an empty shader cache compiles for a minute or more: work, not a hang (the 60 s watchdog)
     vkDestroyShaderModule(g_rt.dev, st.module, nullptr);
     g_rt.pipe_created[idx] = r == VK_SUCCESS;
     g_rt.pipe_result[idx] = static_cast<int32_t>(r);

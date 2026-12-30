@@ -2,6 +2,7 @@
 //
 //   kernels/cuda/kv_q8.cu  kv_append_q8_step   shaders/kv_q8.comp mode 0
 //   kernels/cuda/kv_q8.cu  kv_append_q8_steps  shaders/kv_q8.comp mode 0 with a token dimension
+//   kernels/cuda/kv_q8.cu  kv_append_q8_groups one kv_append_q8_steps dispatch per slot
 //   kernels/cuda/kv_q8.cu  kv_gather_q8_step   shaders/kv_q8.comp mode 1
 //
 // These are the calls the canonical decode step makes for an int8 KV cache: the
@@ -213,6 +214,25 @@ void kv_append_q8_steps(int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v
     g.y = static_cast<uint32_t>(2 * n_tok);
     launched("kv_append_q8_steps", dispatch((Stream) stream, module_pipe(), &pc, sizeof pc, nullptr, 0, g,
                                            Grid{256, 1, 1}));
+}
+
+// The batch window's append (--parallel): each group is another slot's pools and a run of rows in the shared input.
+// CUDA walks the groups inside one launch; here each run is its own multi-cell dispatch.  The stores are the same, as
+// the slots' pools do not overlap (the caller checks it).
+void kv_append_q8_groups(const KvAppendQ8Groups& groups, const int32_t* step, int step_stride, const float* kcur,
+                         const float* vcur, int cur_stride, int n_tok, const QsaShapes& s, void* stream) {
+    validate(s, "kv_append_q8_groups");
+    if (n_tok < 1 || groups.ng < 1) return;
+    need(groups.ng <= kKvAppendMaxGroups, "kv_append_q8_groups", "more groups than kKvAppendMaxGroups");
+    check_ptrs("kv_append_q8_groups", {step, kcur, vcur});
+    for (int i = 0; i < groups.ng; ++i) {
+        const auto& g = groups.group[i];
+        need(g.first >= 0 && g.ntok >= 0 && g.first + g.ntok <= n_tok, "kv_append_q8_groups",
+             "a group's rows are outside the window");
+        kv_append_q8_steps(g.k_q, g.v_q, g.k_scale, g.v_scale, g.page_table, step + (size_t) g.first * step_stride,
+                           step_stride, kcur + (size_t) g.first * cur_stride, vcur + (size_t) g.first * cur_stride,
+                           cur_stride, g.ntok, s, stream, &g.host);
+    }
 }
 
 // kv_q8.cu:205 - one invocation per 4 values of one cell and head; the grid is the capacity, the count is in
