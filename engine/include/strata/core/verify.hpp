@@ -1105,6 +1105,7 @@ private:
     // pointers to VkDeviceAddresses in mapped host memory, before flag A rises: the graph's plan-copy node then
     // carries addresses the grouped shaders can deref, fresh every window.
     void fixup_plan_ptrs();
+    void dump_plan(std::FILE* f) const;   // the error path's report
 #endif
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study

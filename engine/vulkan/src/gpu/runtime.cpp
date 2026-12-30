@@ -2169,6 +2169,39 @@ bool open_card() {
         feats.pNext = &abr_e;
         denable.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
     }
+    // VK_EXT_device_fault: after a page fault on the card the driver can name the address (fault_report); no cost before
+    VkPhysicalDeviceFaultFeaturesEXT flt_e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    if (have_dev(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &flt_e;
+        vkGetPhysicalDeviceFeatures2(g_rt.phys, &f2);
+        flt_e.deviceFaultVendorBinary = VK_FALSE;
+        flt_e.pNext = nullptr;
+        if (flt_e.deviceFault == VK_TRUE) {
+            flt_e.pNext = feats.pNext;
+            feats.pNext = &flt_e;
+            denable.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        }
+    }
+#if defined(STRATA_VK_NEMOCHONK)
+    // the NemoChonk engine's shaders (nemochonk/shaders) read bytes, halves and bf16 words through 8- and 16-bit
+    // buffer references and compute in fp16 / int8: those features come on in its own build of this runtime only
+    VkPhysicalDeviceVulkan11Features v11_e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    {
+        VkPhysicalDeviceVulkan11Features v11_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &v11_q;
+        vkGetPhysicalDeviceFeatures2(g_rt.phys, &f2);
+        v11_e.storageBuffer16BitAccess = v11_q.storageBuffer16BitAccess;
+        v11_e.uniformAndStorageBuffer16BitAccess = v11_q.uniformAndStorageBuffer16BitAccess;
+        v11_e.pNext = feats.pNext;
+        feats.pNext = &v11_e;
+        v12.storageBuffer8BitAccess = v12_q.storageBuffer8BitAccess;
+        v12.uniformAndStorageBuffer8BitAccess = v12_q.uniformAndStorageBuffer8BitAccess;
+        v12.shaderInt8 = v12_q.shaderInt8;
+        v12.shaderFloat16 = v12_q.shaderFloat16;
+    }
+#endif
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &feats;
     dci.queueCreateInfoCount = n_qci;
@@ -4637,6 +4670,27 @@ bool buffer_base(const void* device_pointer, const void** base, uint64_t* offset
 }
 
 // The converse of address_is_dead: is this a VkDeviceAddress that some live allocation contains?
+void fault_report(std::FILE* f) {
+    if (!impl::g_ready || f == nullptr) return;
+    const auto get = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(vkGetDeviceProcAddr(impl::g_rt.dev, "vkGetDeviceFaultInfoEXT"));
+    VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (get == nullptr || get(impl::g_rt.dev, &n, nullptr) != VK_SUCCESS || n.addressInfoCount == 0) {
+        std::fprintf(f, "strata vulkan: the driver names no faulting address\n");
+        return;
+    }
+    std::vector<VkDeviceFaultAddressInfoEXT> at(n.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendor(n.vendorInfoCount);
+    VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = at.data();
+    info.pVendorInfos = vendor.data();
+    n.vendorBinarySize = 0;
+    if (get(impl::g_rt.dev, &n, &info) < 0) return;
+    for (uint32_t i = 0; i < n.addressInfoCount; ++i)
+        std::fprintf(f, "strata vulkan: the card faulted at 0x%llx (+- %llu, type %d), %s\n", (unsigned long long) at[i].reportedAddress,
+                     (unsigned long long) at[i].addressPrecision, (int) at[i].addressType,
+                     impl::bda_live(at[i].reportedAddress) ? "inside a live allocation" : "in no live allocation");
+}
+
 bool address_is_live(uint64_t a) {
     if (a == 0) return false;
     if (impl::g_ready && impl::g_rt.bda && impl::bda_live(a)) return true;
