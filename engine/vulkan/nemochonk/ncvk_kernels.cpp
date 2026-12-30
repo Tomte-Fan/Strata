@@ -241,12 +241,12 @@ int mm_bucket(int nrows) {
     static const bool on = mm_cm() && (!std::getenv("NCVK_MM_BUCKETS") || std::atoi(std::getenv("NCVK_MM_BUCKETS")) != 0);
     return !on || nrows > 32 ? 2 : nrows > 16 ? 1 : 0;
 }
-void mm_grouped(Stream q, int code, int bucket, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap) {
+void mm_grouped(Stream q, int code, int bucket, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap, bool xhalf) {
     if (ntiles <= 0) return;
     MMPIPE(p3, "g3");
     MMPIPE(p7, "g7");
     MMPIPE(p9, "g9");
-    PcMm pc{addr(X), 0, addr(Y), addr(tiles), ymap ? addr(ymap) : 0, g_e8p, g_d255, 0, N, K, ntiles};
+    PcMm pc{addr(X), 0, addr(Y), addr(tiles), ymap ? addr(ymap) : 0, g_e8p, g_d255, xhalf ? 1 : 0, N, K, ntiles};
     vk::Pipeline p = code == C_E8P ? p7 : code == C_S3K ? p3 : code == C_MXFP4 ? p9 : nullptr;
     if (bucket < 2 && p) {
         static const vk::Pipeline s[2][3] = {{pipe("nc_mm_g3_r16"), pipe("nc_mm_g7_r16"), pipe("nc_mm_g9_r16")}, {pipe("nc_mm_g3_r32"), pipe("nc_mm_g7_r32"), pipe("nc_mm_g9_r32")}};
@@ -268,17 +268,17 @@ void gemm_grouped(Stream q, const Tile* tiles, int ntiles, int N, int K, const f
 }
 
 namespace {
-struct PcFwht { uint64_t X, src, flag; uint32_t nblocks, row_mask; int32_t blocks_per_row, mode, relu2, src_stride; };
+struct PcFwht { uint64_t X, src, flag; uint32_t nblocks, row_mask; int32_t blocks_per_row, mode, relu2, src_stride, half16 = 0, pad = 0; };
 }
-void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask, int blocks_per_row) {
+void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask, int blocks_per_row, bool relu2) {
     PIPE(pf, "nc_fwht");
-    PcFwht pc{addr(X), 0, 0, static_cast<uint32_t>(nblocks), row_mask, blocks_per_row, 0, 0, 0};
+    PcFwht pc{addr(X), 0, 0, static_cast<uint32_t>(nblocks), row_mask, blocks_per_row, 0, relu2 ? 1 : 0, 0};
     launch(q, pf, pc, cdiv(nblocks, 4));
 }
-void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag) {
+void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag, bool relu2, bool half16) {
     PIPE(pf, "nc_fwht");
     const size_t nb = static_cast<size_t>(nrows) * blocks_per_row;
-    PcFwht pc{addr(X), 0, addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 1, 0, 0};
+    PcFwht pc{addr(X), 0, addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 1, relu2 ? 1 : 0, 0, half16 ? 1 : 0};
     launch(q, pf, pc, cdiv(nb, 4));
 }
 void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag, int rows) {
@@ -322,6 +322,12 @@ void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes) {
     launch(q, pc_, pc, wg ? std::min(wg, pieces) : pieces, static_cast<uint32_t>(n));
 }
 
+void wait_word(Stream q, const uint32_t* word, uint32_t value, uint32_t* err, bool atomic) {
+    PIPE(pw_, "nc_wait");
+    struct { uint64_t word, err; uint32_t value, max_iter, mode, pad; } pc{addr(word), addr(err), value, 20000000u, atomic ? 1u : 0u, 0};
+    launch(q, pw_, pc, 1);
+}
+
 void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hid, uint32_t hmoff) {
     PIPE(pp, "nc_moe_vprep");
@@ -332,12 +338,12 @@ void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem*
 }
 
 void moe_vdedup(Stream q, int T, const int32_t* idx, const ExpDev* ed, VItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
-                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist, int group) {
+                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist, int group, uint32_t tag) {
     PIPE(pp, "nc_moe_vdedup");
     if (T < 1 || T > 8) { std::fprintf(stderr, "ncvk: moe_vdedup takes 1..8 tokens (%d)\n", T); std::exit(1); }
     struct { uint64_t idx, dir, items, xrot, xraw, h, eo, f1, f2, cnt, ents, scr, scnt, hist; uint32_t nscr, scr_bytes, T, pad; } pc{
         addr(idx), addr(ed), addr(items), addr(xrot), addr(xraw), addr(h), addr(eo), addr(f1), addr(f2), addr(cnt), ents ? addr(ents) : 0, scr ? addr(scr) : 0,
-        addr(scnt), hist ? addr(hist) : 0, nscr, scr_bytes, static_cast<uint32_t>(T), static_cast<uint32_t>(group)};
+        addr(scnt), hist ? addr(hist) : 0, nscr, scr_bytes, static_cast<uint32_t>(T) | (tag << 8), static_cast<uint32_t>(group)};
     launch(q, pp, pc, 1);
 }
 
@@ -364,8 +370,8 @@ void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, 
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
                     const MissRing* ring, const float* xraw) {
     PIPE(pp, "nc_moe_prep");
-    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt, ents, scr, scnt, miss; uint32_t nscr, scr_bytes; uint64_t xraw; } pc{
-        addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt), 0, 0, 0, 0, 0, 0, addr(xraw)};
+    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt, ents, scr, scnt, miss; uint32_t nscr, scr_bytes, tag, pad; uint64_t xraw; } pc{
+        addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt), 0, 0, 0, 0, 0, 0, 0, 0, addr(xraw)};
     if (ring) {
         pc.ents = addr(ring->ents);
         pc.scr = addr(ring->scr);
@@ -373,6 +379,7 @@ void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* i
         pc.miss = addr(ring->miss);
         pc.nscr = ring->nscr;
         pc.scr_bytes = ring->scr_bytes;
+        pc.tag = ring->tag;
     }
     launch(q, pp, pc, 1);
 }
@@ -463,16 +470,34 @@ void embed_rows(Stream q, int code, const uint8_t* W, const int32_t* ids, float*
     launch(q, pe, pc, stride_groups(n, 256));
 }
 
+// NCVK_PP_CM: the prompt's mixers on the matrix cores: 1 the sparse attention, 2 the GDP mixer in blocks of 16 tokens, 8 the indexer's scores
+// (FP16 inside the products: close results, not the same bits), and with the same results 4 the conv and 16 the top 2,048 in fewer reads.
+// All on (31) on the two cards it was measured on, 0 = off.  2026-12-30, prompt tok/s at 2,451 / 9,821 / 71,316 tokens:
+// RX 9070 XT 2,600 -> 2,890, 2,540 -> 3,160, 2,120 -> 3,155; RX 7900 XTX 2,345 -> 2,590, 2,420 -> 2,840, 2,155 -> 2,795
+int g_pp_cm = -1;
+int pp_cm() {
+    if (g_pp_cm < 0) {
+        strata::gpu::DeviceProp dp{};
+        const char* nm = strata::gpu::get_device_properties(&dp, 0) == strata::gpu::kSuccess ? dp.name : "";
+        const char* e = std::getenv("NCVK_PP_CM");
+        const int want = e ? std::atoi(e) : std::strstr(nm, "GFX1201") || std::strstr(nm, "9070") || std::strstr(nm, "7900 XTX") ? 31 : 0;
+        g_pp_cm = want && vk::device_has_coopmat(false, true) ? want : 0;
+    }
+    return g_pp_cm;
+}
+
 // ---- GDP ---------------------------------------------------------------------------------------------------------------------------------
 namespace {
 struct PcGdp { uint64_t proj, prev, wc, co, Alog, dtb, qn, kn, beta, decay, S, out; int32_t T, C, proj_stride, mode; };
 }
+// the mixer takes its blocks of 16 tokens on the matrix cores (gdp_mix); gdp_conv writes their rows as halves then
+static bool gdp_blocks(int T) { return (pp_cm() & 2) != 0 && T >= 128; }
 void gdp_conv(Stream q, const float* proj, int proj_stride, float* prev, const uint16_t* wc_bf16, float* co, int T, int C) {
     PIPE(pg, "nc_gdp");
     PcGdp pc{addr(proj), addr(prev), addr(wc_bf16), addr(co), 0, 0, 0, 0, 0, 0, 0, 0, T, C, proj_stride, 0};
     if (T == 1) { launch(q, pg, pc, stride_groups(static_cast<size_t>(C), 64)); return; }
-    pc.mode = 1;
-    launch(q, pg, pc, stride_groups(static_cast<size_t>(T) * C, 64));
+    pc.mode = gdp_blocks(T) ? 10 : pp_cm() & 4 ? 9 : 1;
+    launch(q, pg, pc, stride_groups(static_cast<size_t>(T) * C / (pc.mode == 1 ? 1 : 64), 64));
     pc.mode = 2;
     launch(q, pg, pc, stride_groups(static_cast<size_t>(C), 64));
 }
@@ -484,6 +509,30 @@ void gdp_prep(Stream q, const float* co, const float* proj, int proj_stride, con
     launch(q, pg, pc, cdiv(static_cast<size_t>(T) * 96, 4));
     pc.mode = 5;
     launch(q, pg, pc, stride_groups(static_cast<size_t>(T) * 72, 64));
+}
+// the whole mixer of T prompt tokens after the conv: blocks of 16 tokens on the matrix cores (nc_gdp_wy.comp), the last T % 16 as before.
+// kn (its T x 9216 floats) is the workspace, `sub` blocks a round
+void gdp_mix(Stream q, float* S, const float* co, const float* proj, int proj_stride, const float* Alog, const float* dtb, float* qn, float* kn, float* beta, float* decay,
+             float* out, int T, int C) {
+    int t0 = 0;
+    if (gdp_blocks(T)) {
+        PIPE(p1, "nc_gdp_wy1");
+        PIPE(p2, "nc_gdp_wy2");
+        static const int want = std::getenv("NCVK_WY_SUB") ? std::max(1, std::atoi(std::getenv("NCVK_WY_SUB"))) : 16;
+        const int nb = T / 16, room = static_cast<int>(static_cast<size_t>(T) * 9216 * 4 / (24 * 45072)), sub = std::min(want, room);
+        struct { uint64_t proj, co, Alog, dtb, S, out, ws; int32_t ps, C, b0, nb; } pc{addr(proj), addr(co), addr(Alog), addr(dtb), addr(S), addr(out), addr(kn), proj_stride, C, 0, 0};
+        for (int b = 0; b < nb; b += sub) {
+            pc.b0 = b;
+            pc.nb = std::min(sub, nb - b);
+            launch(q, p1, pc, 24, static_cast<uint32_t>(pc.nb));
+            launch(q, p2, pc, 24, 4);
+        }
+        t0 = nb * 16;
+        if (t0 == T) return;
+    }
+    const size_t o = static_cast<size_t>(t0);
+    gdp_prep(q, co + o * C, proj + o * proj_stride, proj_stride, Alog, dtb, qn, kn, beta, decay, T - t0);
+    gdp_scan(q, S, qn, kn, co + o * C, beta, decay, out + o * 1536, T - t0);
 }
 void gdp_scan(Stream q, float* S, const float* qn, const float* kn, const float* co, const float* beta, const float* decay, float* out, int T) {
     PIPE(pg, "nc_gdp");
@@ -513,6 +562,8 @@ void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, co
 // ---- DSA ---------------------------------------------------------------------------------------------------------------------------------
 void dsa_attn(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int T, int past) {
     struct { uint64_t q, K, V, sel, out; int32_t topk, past, a, b; } pc{addr(qv), addr(K), addr(V), addr(sel), addr(out), topk, past, 0, 0};
+    // all 16 heads at once on the matrix cores (FP16 inside the products: close, not the same bits)
+    if (pp_cm() & 1) { PIPE(pc1, "nc_dsa_attn_cm"); launch(q, pc1, pc, static_cast<uint32_t>(T)); return; }
     // heads a work-group (the same bits): NCVK_DSA_HG=1 | 2 | 4
     static const int hg = std::getenv("NCVK_DSA_HG") ? std::atoi(std::getenv("NCVK_DSA_HG")) : 2;
     if (hg == 4) { PIPE(p4, "nc_dsa_attn_h4"); launch(q, p4, pc, static_cast<uint32_t>(T) * 4); return; }
@@ -555,6 +606,19 @@ void dsa_scores(Stream q, const float* qi, const float* wi, const float* IK, flo
     const int nmax = past + T;
     struct { uint64_t qi, wi, IK, scores, sel; uint32_t stride; int32_t past, k, mode, t0; } pc{addr(qi), addr(wi), addr(IK), addr(scores), 0, static_cast<uint32_t>(stride), past, 0, 0, 0};
     const uint32_t gx = cdiv(static_cast<size_t>(nmax) * 16, 1024);
+    if ((pp_cm() & 8) && T >= 16) {
+        PIPE(pc1, "nc_dsa_idx_cm");
+        pc.k = T;
+        launch(q, pc1, pc, cdiv(static_cast<size_t>(T), 16), cdiv(static_cast<size_t>(nmax), 256));
+        return;
+    }
+    const char* te = std::getenv("NCVK_IDX_TILE");   // =0: a work-group a token (every key read once a token)
+    if (T >= 8 && !(te && te[0] == '0')) {
+        PIPE(pt, "nc_dsa_idx_t");
+        pc.k = T;
+        launch(q, pt, pc, gx, cdiv(static_cast<size_t>(T), 8));
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 65535) {
         pc.t0 = t0;
         launch(q, pi, pc, gx, static_cast<uint32_t>(std::min(65535, T - t0)));
@@ -562,6 +626,14 @@ void dsa_scores(Stream q, const float* qi, const float* wi, const float* IK, flo
 }
 void dsa_topk(Stream q, const float* scores, size_t stride, int32_t* sel, int T, int past, int k) {
     PIPE(pi, "nc_dsa_idx");
+    // (RX 9070 XT, 1,024 tokens: 0.38 against 0.20 ms at 4,096 keys, 0.89 against 2.05 at 31,000, 2.0 against 16.2 at 71,000)
+    static const int topk_from = std::getenv("NCVK_TOPK_FROM") ? std::atoi(std::getenv("NCVK_TOPK_FROM")) : 12288;
+    if ((pp_cm() & 16) && T >= 16 && past + T >= topk_from && past + T <= 131072) {
+        PIPE(pt, "nc_dsa_topk");
+        struct { uint64_t scores, sel; uint32_t stride; int32_t past, k, pad; } pk{addr(scores), addr(sel), static_cast<uint32_t>(stride), past, k, 0};
+        launch(q, pt, pk, static_cast<uint32_t>(T));
+        return;
+    }
     struct { uint64_t qi, wi, IK, scores, sel; uint32_t stride; int32_t past, k, mode, t0; } pc{0, 0, 0, addr(scores), addr(sel), static_cast<uint32_t>(stride), past, k, 1, 0};
     launch(q, pi, pc, static_cast<uint32_t>(T));
 }
