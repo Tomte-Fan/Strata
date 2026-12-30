@@ -79,7 +79,7 @@ export interface EngineList {
 }
 
 /** The make of graphics card an engine is built for, in the words a person knows. */
-export const engineMake = (backend: string): string => ({ cuda: 'NVIDIA', hip: 'AMD', sycl: 'Intel', metal: 'Apple', cpu: 'CPU' } as Record<string, string>)[backend] ?? backend;
+export const engineMake = (backend: string): string => ({ cuda: 'NVIDIA', hip: 'AMD', vulkan: 'AMD (Vulkan)', sycl: 'Intel', metal: 'Apple', cpu: 'CPU' } as Record<string, string>)[backend] ?? backend;
 
 /** Logo family key for ModelLogo brand SVG marks (NVIDIA, AMD, Intel, Apple). */
 export const engineVendorKey = (backend?: string | null): string => ({
