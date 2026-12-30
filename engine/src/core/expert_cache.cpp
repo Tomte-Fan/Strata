@@ -1354,9 +1354,10 @@ namespace {
 // an event, so the order is the one stream 0 gave.  Its stream 0 is a compute queue, and a compute queue copies host
 // memory at a third of the SDMA engines' rate: 8.5-10 GB/s against 27 (vk-bench-copy, RX 7900 XTX, PCIe 4.0 x16,
 // 2026-12-07) - the server refilled the 1,350 slots a 4K prompt lent in 275 ms where HIP took 70.  STRATA_VK_FILL_SDMA=0:
-// stream 0.
+// stream 0.  One a card (a layer split keeps a cache on each).
 cudaStream_t queued_fill_stream() {
-    static const cudaStream_t s = [] {
+    static strata::gpu::vulkan::PerCardOnce<cudaStream_t> per_card;
+    return per_card.get([] {
         const char* v = std::getenv("STRATA_VK_FILL_SDMA");
         if (v != nullptr && v[0] == '0') return (cudaStream_t) 0;
         cudaStream_t t = nullptr;
@@ -1366,19 +1367,19 @@ cudaStream_t queued_fill_stream() {
             return (cudaStream_t) 0;
         }
         return t;
-    }();
-    return s;
+    });
 }
-std::atomic<bool> g_fill_armed{false};   // the fill stream already waits for stream 0's work before this batch
+strata::gpu::vulkan::PerCard<std::atomic<bool>> g_fill_armed;   // the fill stream already waits for stream 0's work before this batch
 // the stream for the next queued fill: on its own stream, ordered after stream 0's work (once a batch)
 cudaError_t queued_fill_begin(cudaStream_t& fs) {
     fs = queued_fill_stream();
-    if (fs == (cudaStream_t) 0 || g_fill_armed.exchange(true)) return cudaSuccess;
-    static cudaEvent_t ev = nullptr;   // one, re-recorded (a destroy would wait for it on the host)
+    if (fs == (cudaStream_t) 0 || g_fill_armed.here().exchange(true)) return cudaSuccess;
+    static strata::gpu::vulkan::PerCard<cudaEvent_t> events;
+    cudaEvent_t& ev = events.here();   // one, re-recorded (a destroy would wait for it on the host)
     cudaError_t e = ev != nullptr ? cudaSuccess : cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
     if (e == cudaSuccess) e = cudaEventRecord(ev, (cudaStream_t) 0);
     if (e == cudaSuccess) e = cudaStreamWaitEvent(fs, ev, 0);
-    if (e != cudaSuccess) g_fill_armed = false;
+    if (e != cudaSuccess) g_fill_armed.here() = false;
     return e;
 }
 }  // namespace
@@ -1488,7 +1489,7 @@ bool ExpertCache::sync_queued(std::string& err) {
 #if defined(STRATA_GPU_VULKAN)
     const cudaStream_t fs = queued_fill_stream();
     cudaError_t e = fs != (cudaStream_t) 0 ? cudaStreamSynchronize(fs) : cudaSuccess;
-    g_fill_armed = false;
+    g_fill_armed.here() = false;
     if (e == cudaSuccess) e = cudaStreamSynchronize((cudaStream_t) 0);
 #else
     const cudaError_t e = cudaStreamSynchronize((cudaStream_t) 0);

@@ -49,7 +49,7 @@ constexpr int FF = (int) strata::core::kCompiledGeometry.n_ff;     // 640
 constexpr int WARPS = 8;                                           // 256 threads
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;

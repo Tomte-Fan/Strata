@@ -7,6 +7,7 @@
 // tables unconditionally while it allocates (verify.cpp:1261), which is why this is on the token loop's path.
 //
 // One logical device per process, so the CUDA's per-device map collapses to the (host pointer, width) pair.
+#include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include "strata/gpu/runtime.hpp"
@@ -30,7 +31,8 @@ struct Key {
 
 const float* hadamard_device_signs(const float* host, int width) {
     if (host == nullptr || width <= 0) return nullptr;
-    static std::map<Key, float*> table;
+    static strata::gpu::vulkan::PerCard<std::map<Key, float*>> table_;
+    auto& table = table_.here();
     const Key key{host, width};
     auto it = table.find(key);
     if (it != table.end()) return it->second;

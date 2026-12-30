@@ -446,6 +446,9 @@ struct MidSpliceResult {
 #include "strata/program/kv_auto_spill.hpp"
 #include "strata/program/par_counters.hpp"
 #if defined(__linux__)
+#if defined(STRATA_GPU_VULKAN)
+#include <sys/mman.h>
+#endif
 #include <execinfo.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -3213,6 +3216,22 @@ int64_t res_patch_pairs(const std::vector<int32_t>& idx, const std::vector<int32
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     return (int64_t) idx.size();
+}
+
+/// Mapped host memory that the kernels of every card of a layer split read and write; never freed.  On Vulkan a pinned
+/// allocation is its own card's, so there it is plain memory registered with the driver, which each card maps by itself.
+cudaError_t split_host_alloc(void** p, size_t bytes) {
+#if defined(STRATA_GPU_VULKAN)
+    const size_t sz = (bytes + 4095) & ~(size_t) 4095;
+    void* m = ::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (m == MAP_FAILED) return cudaErrorMemoryAllocation;
+    const cudaError_t e = cudaHostRegister(m, sz, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (e != cudaSuccess) { ::munmap(m, sz); return e; }
+    *p = m;
+    return cudaSuccess;
+#else
+    return cudaHostAlloc(p, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+#endif
 }
 
 /// Mapped host memory for res_patch_pairs (portable: every card of a layer split reads it), or null.  The kernels read
@@ -9463,6 +9482,9 @@ int main(int argc, char** argv) {
     if (o.pipeline_windows > 0) {
         const bool helpers = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         const char* off = !o.serve ? "it needs --serve"
+#if defined(STRATA_GPU_VULKAN)
+                        : multi_gpu ? "not on the Vulkan engine (two windows at once on a card ended in GPU errors); the overlapped hand-off is on instead"
+#endif
                         : split_same ? "it needs each stage of the layer split on its own GPU"
                         : !multi_gpu ? "it needs a layer split on two GPUs"
                         : split_devs.empty() ? "it needs a layer split into two or more stages"
@@ -11534,6 +11556,21 @@ int main(int argc, char** argv) {
                                  !(o.draft == "dflash2" && !o.draft_auto);
             bin.mtp_piped = mp_explicit ? (mp[0] != '0') : mp_auto;
         }
+#if defined(STRATA_GPU_VULKAN)
+        // One group at a time: a card's kernels share one ordered queue here, so two groups' windows in flight on it can wait
+        // for each other (RX 6900 XT + RX 7900 XTX, --parallel 2: a window that never ended, then a lost device).
+        if (!stages.empty()) {
+            static const bool said = [&] {
+                if (o.batch > 1 && o.batch_groups_set && (o.batch_groups_auto || o.batch_groups > 1))
+                    std::fprintf(stderr, "strata generate: --batch-groups: the Vulkan engine runs one group at a time on a layer split\n");
+                return true;
+            }();
+            (void) said;
+            bin.set = true;
+            bin.auto_given = false;
+            bin.given = 1;
+        }
+#endif
         return strata::program::batch_groups::resolve(bin);
     };
     // DFlash2 slot drafts (the default for --draft dflash2 with --batch; STRATA_BATCH_DF2=0 turns them off): every batch slot gets its own drafter (the pack,
@@ -13721,6 +13758,14 @@ int main(int argc, char** argv) {
                                  "STRATA_RESIDENT_HEADROOM_GIB decides when set)\n",
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                          (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
+#if defined(STRATA_GPU_VULKAN)
+        if (multi_gpu && !split_at.empty() && !split_same)
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                size_t st = 0;
+                while (st < split_at.size() && l >= split_at[st]) ++st;
+                arena_src.layer_cards.push_back(st == 0 ? strata::core::primary_device() : split_devs[st - 1]);
+            }
+#endif
         const int arena_threads = o.pool_workers > 0 ? std::min(6, o.pool_workers) : 6;
         const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_threads, err, pin_limit,
                                              o.shared_expert_arena);
@@ -20910,7 +20955,7 @@ int main(int argc, char** argv) {
                 }
                 if (!p2p_allocated) {
                     float* hh = nullptr;
-                    if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    if (split_host_alloc((void**) &hh, hb) != cudaSuccess ||
                         cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the layer-split hand-off allocation failed\n");
                         return 1;
@@ -20925,6 +20970,13 @@ int main(int argc, char** argv) {
                 const char* v = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_OVERLAP");
                 return v != nullptr && std::atoi(v) != 0;
             }();
+#if defined(STRATA_GPU_VULKAN)
+            // On by default between two Vulkan cards (=0: the serial order).  RX 6900 XT + RX 7900 XTX, Qwen4 256-token replies:
+            // 64.6 -> 72.8 tok/s, the same text; the waiting card's queue stays busy, so its clock does not fall between windows.
+            const bool overlap_dflt = ::strata::program::RuntimeConfig::value("STRATA_SPLIT_OVERLAP") == nullptr;
+#else
+            constexpr bool overlap_dflt = false;
+#endif
 #ifdef STRATA_WITH_LOOP
             // --loop-adapter with a cut inside the recurrent core: the window visits the stages in turn (a cyclic split)
             std::vector<int64_t> stage_begin{0};
@@ -20937,11 +20989,11 @@ int main(int argc, char** argv) {
 #endif
             // --pipeline-windows (#859) runs its own overlapped loop with its own hand-offs: the two do not mix
 #ifdef STRATA_WITH_LOOP
-            const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0 && !cyc_split;
+            const bool overlap = (overlap_asked || overlap_dflt) && !split_same && o.pipeline_windows == 0 && !cyc_split;
             if (overlap_asked && cyc_split)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off on a cyclic layer split (--loop-adapter)\n");
 #else
-            const bool overlap = overlap_asked && !split_same && o.pipeline_windows == 0;
+            const bool overlap = (overlap_asked || overlap_dflt) && !split_same && o.pipeline_windows == 0;
 #endif
             if (overlap_asked && o.pipeline_windows > 0)
                 std::fprintf(stderr, "strata serve: STRATA_SPLIT_OVERLAP is off beside --pipeline-windows %d "
@@ -20949,6 +21001,11 @@ int main(int argc, char** argv) {
             std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr), hflag_d((size_t) n_stages - 1, nullptr);
             if (overlap)
                 for (size_t i = 0; i < hflag_h.size(); ++i) {
+#if defined(STRATA_GPU_VULKAN)
+                    // the reading stage's word: a GPU only polls memory of its own card; the host raises it once the
+                    // writing stage's payload is out (Verifier::run)
+                    const strata::core::OnDevice on_reader(split_same ? strata::core::primary_device() : stages[i]->dev);
+#endif
                     if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                         cudaHostGetDevicePointer((void**) &hflag_d[i], hflag_h[i], 0) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the layer-split hand-off flag allocation failed\n");
@@ -20986,7 +21043,7 @@ int main(int argc, char** argv) {
                 std::vector<float*> cyc_in((size_t) n_stages, nullptr);
                 for (float*& h : cyc_in) {
                     float* hh = nullptr;
-                    if (cudaHostAlloc((void**) &hh, hbc, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    if (split_host_alloc((void**) &hh, hbc) != cudaSuccess ||
                         cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
                         std::fprintf(stderr, "strata serve: the cyclic layer-split hand-off allocation failed\n");
                         return 1;
@@ -21060,7 +21117,7 @@ int main(int argc, char** argv) {
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
-                         overlap ? " (overlapped: STRATA_SPLIT_OVERLAP=1)" : "");
+                         overlap ? overlap_dflt ? " (overlapped; STRATA_SPLIT_OVERLAP=0: one after the other)" : " (overlapped: STRATA_SPLIT_OVERLAP=1)" : "");
 #ifdef STRATA_WITH_LOOP
             if (cyc_split)
                 std::fprintf(stderr, "strata serve: layer split: the cut is inside the looped core [%d,%d): each window visits the "
@@ -21077,7 +21134,7 @@ int main(int argc, char** argv) {
             std::vector<float*> hand_b((size_t) n_stages - 1, nullptr);   // the odd windows' hand-off per boundary
             for (float*& h : hand_b) {
                 float* hh = nullptr;
-                if (cudaHostAlloc((void**) &hh, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                if (split_host_alloc((void**) &hh, hb) != cudaSuccess ||
                     cudaHostGetDevicePointer((void**) &h, hh, 0) != cudaSuccess) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second hand-off allocation failed\n");
                     return 1;
@@ -26139,7 +26196,14 @@ int main(int argc, char** argv) {
                 const float prior = strata::route_prior_resolve(::strata::program::RuntimeConfig::value("STRATA_ROUTE_PRIOR"), false, false, 0.0);
                 return !strata::window_warm_on(::strata::program::RuntimeConfig::value("STRATA_WINDOW_WARM"), prior);
             }();
-            if (!warm_off && o.spec >= 2 && n_stages == 1 && o.batch <= 0) {
+#if defined(STRATA_GPU_VULKAN)
+            // A layer split too: with an empty shader cache the first window compiles both cards' shaders (100 s on an RX 6900 XT + RX 7900 XTX),
+            // and inside the first request the watchdog took that for a hang and stopped the engine.
+            const bool warm_stages = true;
+#else
+            const bool warm_stages = n_stages == 1;
+#endif
+            if (!warm_off && o.spec >= 2 && warm_stages && o.batch <= 0) {
                 const Clock::time_point w0 = Clock::now();
                 std::vector<int32_t> wtok((size_t) o.spec, 1), wout((size_t) o.spec + 1, 0);
                 std::string werr, wlist;
@@ -26175,6 +26239,13 @@ int main(int argc, char** argv) {
 #else
                     strata::core::session_zero(ss, g, nullptr, main_cs);
                     cudaStreamSynchronize(main_stream);
+#endif
+#if defined(STRATA_GPU_VULKAN)
+                    for (auto& st : stages) {
+                        const strata::core::OnDevice on_stage(st->dev);
+                        strata::core::session_zero(st->ss, g, nullptr, st->stream);
+                        cudaStreamSynchronize(st->stream);
+                    }
 #endif
 #ifdef STRATA_WITH_LOOP
                     ver.set_loop_cd_in_thinking(false);

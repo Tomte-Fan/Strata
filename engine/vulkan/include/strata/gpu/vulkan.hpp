@@ -11,10 +11,13 @@
 // VK_EXT_physical_device_drm node numbers it read.
 #pragma once
 
+#include <mutex>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "strata/gpu/runtime.hpp"
 
@@ -123,6 +126,9 @@ bool host_device_address(const void* host_pointer, uint64_t* out, uint64_t* room
 // The bytes from `host_pointer` to the end of the part of its pinned range that is backed by driver (GTT) memory, which
 // the copy engine reads directly; true only for a range that is GTT-backed (in full or in part, see back_with_gtt).
 bool host_backed_prefix(const void* host_pointer, uint64_t* bytes);
+/// Several cards: which card's memory backs which part of the large registrations made from here on, as {end offset, card} in
+/// ascending order; empty: the registering card's, all of it (the default).  Each card copies its own part directly.
+void host_cards_next(const std::vector<std::pair<uint64_t, int>>& ends);
 
 /// The allocation BASE and byte offset of a device or pinned-host pointer, for a kernel that must bind through a
 /// descriptor at offset 0 and carry an interior offset (a row of a packed table) in a push constant: a
@@ -144,6 +150,36 @@ struct Stats {
     uint64_t graph_recordings = 0;   // graphs recorded into a kept command buffer (STRATA_VK_PREREC)
 };
 Stats stats();
+
+// ---- several cards (a layer split) ----------------------------------------------------------------------
+/// The calling thread's current card (set_device), 0 .. device_count-1, and its gfx name.  A Pipeline is good on every card: a
+/// launch runs the module on its stream's card.  What a kernel file keeps for itself - a buffer, or a choice made from what the
+/// card can do - is kept per card, in one of the two holders below.
+int card();
+inline const char* gfx_here() { return device_gfx(card()); }
+constexpr int kCardSlots = 8;   // the runtime's kMaxCards
+
+template <class T>
+struct PerCard {
+    T v[kCardSlots]{};
+    T& here() { return v[card()]; }
+};
+
+/// A value made once per card, by the first call on it.
+template <class T>
+class PerCardOnce {
+public:
+    template <class F>
+    const T& get(F&& make) {
+        const int c = card();
+        std::call_once(once_[c], [&] { v_[c] = make(); });
+        return v_[c];
+    }
+
+private:
+    std::once_flag once_[kCardSlots];
+    T v_[kCardSlots]{};
+};
 
 // ---- the pure selection tables (tests/vulkan_selection_cpu_test.cpp pins every row) --------------------
 

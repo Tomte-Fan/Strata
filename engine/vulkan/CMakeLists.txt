@@ -636,3 +636,10 @@ target_include_directories(vk-handoff PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/includ
 target_link_libraries(vk-handoff PRIVATE strata_vulkan_kernels strata_vulkan_host strata_vulkan_kernels)
 add_test(NAME vk_handoff_test COMMAND vk-handoff)
 set_tests_properties(vk_handoff_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+
+# two cards in one process, as a layer split uses them (skips where fewer than two are visible)
+add_executable(vk-multigpu tests/vk_multigpu_test.cpp)
+target_include_directories(vk-multigpu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include)
+target_link_libraries(vk-multigpu PRIVATE strata_vulkan_kernels strata_vulkan_host strata_vulkan_kernels)
+add_test(NAME vk_multigpu_test COMMAND vk-multigpu)
+set_tests_properties(vk_multigpu_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)

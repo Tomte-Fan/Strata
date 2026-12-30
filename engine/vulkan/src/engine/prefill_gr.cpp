@@ -43,7 +43,7 @@ constexpr int D = N * HC;                                        // 10240
 constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;   // 320
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
@@ -311,26 +311,26 @@ bool env_off(const char* name) {
 }
 // 1 = pf_upmix_cm, 2 = pf_upmix_d2, 0 = neither
 int upmix_form() {
-    static const int f = [] {
+    static PerCardOnce<int> per_card;
+    return per_card.get([] {
         if (device_has_coopmat(false, true))
             return env_off("STRATA_VK_GEMM_CM") || env_off("STRATA_VK_GEMM_CM_BF16") ? 0 : 1;
-        if (device_has_mixed_dot2() && std::string_view(strata::gpu::device_gfx(0)).substr(0, 6) == "gfx103")
+        if (device_has_mixed_dot2() && std::string_view(strata::gpu::vulkan::gfx_here()).substr(0, 6) == "gfx103")
             return env_off("STRATA_VK_BF16_DOT2") || env_off("STRATA_VK_PFGEMM_BIG") ? 0 : 2;
         return 0;
-    }();
-    return f;
+    });
 }
 }  // namespace
 
 // prefill.cpp's hc_upmix() on this backend, where STRATA_HC_UPMIX is not set.  STRATA_VK_UPMIX=0 keeps the pair, =1
 // asks for the fused read on any card that has one of its forms.
 bool vk_upmix_default() {
-    static const bool on = [] {
+    static PerCardOnce<bool> per_card;
+    return per_card.get([] {
         const char* e = std::getenv("STRATA_VK_UPMIX");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
         return upmix_form() != 0;
-    }();
-    return on;
+    });
 }
 
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
