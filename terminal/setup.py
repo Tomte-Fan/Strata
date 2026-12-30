@@ -14564,7 +14564,7 @@ def qwen4_hip_card_for_package(gpu) -> dict | None:
         cards = H.card_archs()
         found = shape_engine.find(qwen4_family.SHAPE, full=False)
         built = [str(x) for x in (found.archs or ())]
-        if not cards or len(cards) < 2 or not built:
+        if not cards or len(cards) < 2 or not built or H.ANY_AMD_CARD in built:      # an AMD Vulkan package runs on every AMD card: the usual key
             return None
         main = int((gpu or {}).get("index", 0))
         if cards.get(main) in built or main not in cards:
@@ -19595,7 +19595,7 @@ def main() -> int:
                 fail(f"AMD GPU {a.gpu} cannot be used", "use one of: " + ", ".join(f"--gpu {g['index']}" for g in usable) + extra_hint)
             chosen = [gpu]
         else:
-            # the card the environment chose (HIP_VISIBLE_DEVICES; gpu_roles.env_amd_card): the config names it, so the
+            # the card the environment chose (STRATA_VULKAN_RENDER_NODE, HIP_VISIBLE_DEVICES; gpu_roles.env_amd_card): the config names it, so the
             # server's HIP_VISIBLE_DEVICES, the engine, the picture reader and the sizing below all use it, not the largest card
             from strata_control import gpu_roles
             picked, by = (None, "") if WIN else gpu_roles.env_amd_card([g["index"] for g in amd])
