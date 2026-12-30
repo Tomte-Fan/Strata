@@ -898,12 +898,18 @@ class Strata:
     @staticmethod
     def nemochonk_on_vulkan(usable) -> bool:
         """Does NemoChonk run here on the AMD Vulkan engine (an AMD card, and the engine `strata components add-build` added and chose: nemochonk_family.vulkan_engine)?  That engine
-        reads no pictures (setup fetches no Vision file there) and drafts with DMTP-5 by its own rule (nemochonk_family.vulkan_default_dmtp5), or with LOOK alone (vulkan_default_look)."""
+        reads pictures when it declares them (nemochonk_family.vulkan_pictures; else setup fetches no Vision file) and drafts with DMTP-5 by its own rule (nemochonk_family.vulkan_default_dmtp5), or with LOOK alone (vulkan_default_look)."""
         vendor = str(next((g.get("vendor") for g in usable or [] if g.get("vendor")), "") or "").lower()
         if vendor != "amd":
             return False
         from strata_control import nemochonk_family
         return nemochonk_family.vulkan_engine()
+
+    @staticmethod
+    def nemochonk_vulkan_pictures() -> bool:
+        """The AMD Vulkan engine in use here reads pictures (nemochonk_family.vulkan_pictures)."""
+        from strata_control import nemochonk_family
+        return nemochonk_family.vulkan_pictures()
 
     def nemochonk_fit_row(self, build, ram, usable, ctx: int | None = None, vision: bool = True, ram_available_gib: float | None = None) -> dict | None:
         """Where NemoChonk-Nano-95B-A7B `build`'s experts go on this PC (strata_control/nemochonk_fit.py, the engine's own arithmetic): tier A / B / C (video memory / RAM / SSD), the placement in GiB,
@@ -927,15 +933,16 @@ class Strata:
         backend = {"amd": "hip", "intel": "sycl", "apple": "metal"}.get(vendor, "cuda")
         vendor0 = str(next((g.get("vendor") for g in usable if g.get("vendor")), "") or "").lower()
         metal = vendor0 == "apple" or mac
-        vulkan = backend == "hip" and not metal and self.nemochonk_on_vulkan(usable)        # the AMD Vulkan engine: AMD's rules, no pictures, its own drafting rule (as setup plans it)
-        kw = dict(unified=unified, mac=mac, vision=False if vulkan else vision, ram_available_gib=ram_available_gib)
+        vulkan = backend == "hip" and not metal and self.nemochonk_on_vulkan(usable)        # the AMD Vulkan engine: AMD's rules, its own drafting rule (as setup plans it)
+        no_pictures = vulkan and not self.nemochonk_vulkan_pictures()
+        kw = dict(unified=unified, mac=mac, vision=False if no_pictures else vision, ram_available_gib=ram_available_gib)
         lead = max((g for g in usable if isinstance(g, dict) and g.get("vram_gb")), key=lambda g: float(g["vram_gb"]), default=None)
         amd = {"backend": "hip", "vulkan": True, "card": lead} if vulkan else {}    # (the lead card decides its drafting default: nemochonk_family.vulkan_default_dmtp5)
         p = nemochonk_fit.plan(build, cards, ram_gib, ctx=ctx or nemochonk_family.DEFAULT_CONTEXT, **({"backend": backend} | amd), **kw)
         rec = nemochonk_fit.recommend_gsqrco(cards, ram_gib, **kw) if (nemochonk_family.gsqrco_released() and not vulkan) else nemochonk_fit.recommend(cards, ram_gib, **kw, **amd)
         nemo_feed = self.nemochonk_feed()
         return {"tier": p["tier_mode"], "tier_word": p["tier"], "placement": {"vram_gb": p["vram_use_gib"], "ram_gb": p["ram_use_gib"], "ssd_gb": p["ssd_gib"]}, "mode": "cross_tier_ssd" if p["tier_mode"] == "C" else "ram_vram_zero_ssd",
-                "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision) and not vulkan,
+                "words": p["words"], "recommended": build == rec, "unified": unified, "context": p["ctx"], "warnings": p["warnings"], "feasible": bool(p["fits"]), "need_more_gb": p["need_more_gib"], "vision": bool(vision) and not no_pictures,
                 "vision_words": p["vision_words"], "vision_device": p["vision_device"], "vision_ram_gib": p["vision_ram_gib"], "drafting_words": (nemochonk_family.METAL_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.METAL_NO_DRAFTING_WORDS) if metal else
                 (nemochonk_family.VULKAN_DRAFTING_WORDS if p["dmtp5"] else nemochonk_family.VULKAN_LOOK_WORDS if p.get("look") else nemochonk_family.VULKAN_DRAFTING_OFF_WORDS) if vulkan else None,
                 "dmtp5": p["dmtp5"], **({"look": bool(p.get("look"))} if vulkan else {}), "kv": p["kv"], "elastic": p["elastic"], "resident_pct": p["resident_pct"], "backend": backend, "mac": backend == "metal", "no_card": not cards and not unified, "cards": len(p["cards"]),
@@ -4100,8 +4107,8 @@ class Tools:
             can_read = md.get("vision", families[family].get("vision")) is not False
             vision = "yes" if can_read else "no"
         nemochonk_vulkan = bool(md.get("nemochonk")) and not mac and backend in (None, "auto", "hip") and s.nemochonk_on_vulkan(s.engine_gpus(hw))
-        if nemochonk_vulkan:
-            vision = "no"                         # the AMD Vulkan engine reads no pictures: setup fetches no Vision shard there (setup.install_nemochonk)
+        if nemochonk_vulkan and not s.nemochonk_vulkan_pictures():
+            vision = "no"                         # an AMD Vulkan engine without the picture reader: setup fetches no Vision shard there (setup.install_nemochonk)
         target = self.check_data_dir(data_dir) if data_dir else s.data_dir()
         tag = (families[family].get("tag", "") + model)
         have_dir = target / "models" / tag

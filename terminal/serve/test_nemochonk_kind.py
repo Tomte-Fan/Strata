@@ -270,6 +270,20 @@ class VulkanEngine(unittest.TestCase):
                 mock.patch.object(K, "_amd_apu", return_value=False), mock.patch("builtins.print") as said:
             return K.engine_args(cfg, exe), said
 
+    def test_an_older_vulkan_engine_starts_without_the_picture_flags(self):
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            exe = self.engine(td, "vulkan")
+            cfg = {"backend": "hip", "args": self.PACK_ARGS, "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
+            args, _ = self.run_args(cfg, exe)
+            self.assertNotIn("--vision", args)
+            self.assertNotIn("--vision-mode", args)
+            (Path(exe).parent / "engine-component.json").write_text(json.dumps({"backend": "vulkan", "features": ["nemochonk_pictures"]}), encoding="utf-8")
+            args, _ = self.run_args(cfg, exe)
+            self.assertEqual(args[args.index("--vision") + 1], "C:/m/V.strata")
+            self.assertEqual(args[args.index("--vision-mode") + 1], "gpu")
+
     def test_the_vulkan_engine_drafts_with_no_drafter_or_picture_room(self):
         import tempfile
         from strata_control import nemochonk_family as F

@@ -475,27 +475,30 @@ def dmtp5_wanted_vulkan(choice, card: dict | None = None, vram_gib: float | None
     return F.vulkan_default_dmtp5(card, vram_gib)
 
 
-def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None) -> str:
+def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None, vulkan: bool = False) -> str:
     """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
     with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and ALL discrete GPUs default to gpu via v0.2.47 Dynamic Elastic Vision (0.00 GiB idle VRAM, automatic CPU fallback on tight OOM);
-    only GPU-less CPU-only PCs default to cpu."""
+    only GPU-less CPU-only PCs default to cpu.
+    The AMD Vulkan engine (`vulkan`) reads on every card: its reader takes no video memory (nemochonk_family.VULKAN_PICTURES_FEATURE)."""
     import os
     word = str(choice or "").strip().lower()
     if word not in ("cpu", "gpu"):
         word = str((env if env is not None else os.environ).get(F.VISION_DEVICE_ENV) or "").strip().lower()
     if word in ("cpu", "gpu"):
         return word
-    if unified:
+    if unified or vulkan:
         return "gpu"
     min_gib = F.GSQRCO_VISION_GPU_MIN_GIB if F.is_gsqrco_build(build) else F.VISION_GPU_MIN_GIB
     return "gpu" if vram_gib and float(vram_gib) + VISION_SLACK_GIB >= min_gib else "cpu"
 
 
-def vision_words(device: str, vision: bool = True) -> str:
+def vision_words(device: str, vision: bool = True, vulkan: bool = False) -> str:
     """The plan line about pictures."""
     if not vision:
         return "pictures are off"
     gib = F.gib_of(F.VISION_FILE)
+    if vulkan and device == "gpu":
+        return f"pictures are read on the card ({gib:.2f} GiB of RAM, no video memory)"
     return (f"pictures are read on the processor ({gib:.2f} GiB of RAM)" if device == "cpu" else f"pictures are read on the card ({gib:.2f} GiB of video memory)")
 
 
@@ -578,8 +581,8 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     use_dmtp5 = dmtp5_wanted_vulkan(dmtp5, card, draft_gib) if vulkan else dmtp5_wanted(dmtp5, draft_gib, unified, backend, card)
     refused = word == "on" and not use_dmtp5                              # `--mtp on` on a card whose engine does not draft with DMTP-5: said, not loaded
     auto_on = word is None and use_dmtp5
-    vdev = vision_device(vision_device_choice, card_gib, unified, build=build)       # the CARD decides, not what the person keeps back of it
-    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete and not vulkan) else (F.DRAFT_HOLD_VISION_GIB if (vision_hold and discrete and vision and vdev == "gpu") else 0.0)
+    vdev = vision_device(vision_device_choice, card_gib, unified, build=build, vulkan=vulkan)       # the CARD decides, not what the person keeps back of it
+    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete and not vulkan) else (F.DRAFT_HOLD_VISION_GIB if (vision_hold and discrete and vision and vdev == "gpu" and not vulkan) else 0.0)
     if hold:
         vram = max(0.0, vram - hold)                  # a drafting start keeps DMTP-5's room (and the GPU picture reader's) free of experts: serve passes `--vram-gib` = the card less this
     want_ctx = max(MIN_CONTEXT, min(int(ctx or F.DEFAULT_CONTEXT), F.MAX_CONTEXT))
@@ -599,7 +602,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     kv_on_card = (kv_gib(min(want_ctx, kv_res_explicit), kv, use_dmtp5) if (kv_res_explicit and kv_res_explicit > 0)
                   else kv_gib(min(want_ctx, ELASTIC_KV_INIT_CTX), kv, use_dmtp5) if elastic else kv_total)
     vision_gib = F.gib_of(F.VISION_FILE) if vision else 0.0
-    vision_ram = vision_gib if (vision and vdev == "cpu") else 0.0           # on the processor the shard's weights sit in RAM; on discrete GPUs dynamic elastic Vision uses 0.00 GiB idle VRAM
+    vision_ram = vision_gib if (vision and (vdev == "cpu" or (vulkan and discrete))) else 0.0           # on the processor the shard's weights sit in RAM; on discrete GPUs dynamic elastic Vision uses 0.00 GiB idle VRAM (the AMD Vulkan engine keeps the weights in pinned RAM on either device)
     if discrete:
         per_fixed = fixed + kv_on_card
         second = sum(c - SECOND_CARD_RESERVE_GIB for c in used_cards[1:])         # the second card holds experts only
@@ -637,7 +640,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
                     ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, kv_resident=kv_resident, kv_grow=kv_grow, vulkan=vulkan)
-    if (F.DRAFT_HOLD_VISION_GIB > 0.0 and not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
+    if (F.DRAFT_HOLD_VISION_GIB > 0.0 and not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal" and not vulkan
             and resident_pct * ENGINE_RESIDENT_FACTOR >= 100.0 * F.DRAFT_MIN_RESIDENT):
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5=dmtp5, kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
@@ -672,7 +675,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
             "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
             "kv_resident": kv_res_explicit, "kv_resident_auto": kv_res_auto, "kv_grow": kv_grow,
             "dmtp5": use_dmtp5, "dmtp5_refused": refused, "vram_hold_gib": round(hold, 2), "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2),
-            "vision_words": vision_words(vdev, bool(vision)), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
+            "vision_words": vision_words(vdev, bool(vision), vulkan), "backend": backend, "vram_use_gib": round(vram_use, 2), "ram_use_gib": round(ram_use, 2), "ssd_gib": round(ssd, 2), "experts_gib": round(experts, 2),
             "profile": profile, "ram_reserve_gib": round(keep, 2), "ram_free_gib": round(free_ram, 2),
             "ram_budget_gib": F.pinned_ram_gib(experts, ram, ram_available_gib, profile=profile, user_reserve_gib=ram_reserve_gib, extra_gib=vision_ram + embd_ram) if not unified else 0.0,
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
@@ -804,7 +807,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     hold = float(p.get("vram_hold_gib") or 0.0)                            # DMTP-5's room and the GPU picture reader's are kept out of the engine's budget (plan: vram_hold_gib)
     if p["dmtp5"] and not use_dmtp5:
         hold = max(0.0, hold - F.DRAFT_HOLD_DMTP5_GIB)                     # planned but the shard is not there: no drafter, only the picture room
-    if vision and p.get("vision_device") == "gpu" and not show_vision:
+    if vision and p.get("vision_device") == "gpu" and not show_vision and not vulkan:
         hold = max(0.0, hold - F.DRAFT_HOLD_VISION_GIB)                    # planned but the picture shard is not there: no picture reader on the card
     lead_gib = _vram_gib(lead_gpu) if lead_gpu is not None else (cards[0] if cards else 0.0)
     peer_gib = _vram_gib(peer_gpu) if peer_gpu is not None else (cards[1] if len(cards) > 1 else 0.0)

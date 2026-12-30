@@ -18775,7 +18775,8 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     ram_avail = nemochonk_ram_available_gib(ram_gib)
     vision = getattr(a, "vision", None) not in ("no", "none")
     vulkan = backend == "hip" and nemochonk_family.vulkan_engine()
-    if vulkan:                                          # the AMD Vulkan engine (strata components add-build) reads no pictures yet: no Vision shard, no picture keys
+    vulkan_pictures = vulkan and nemochonk_family.vulkan_pictures()      # the AMD Vulkan engine (strata components add-build): one that does not declare its picture reader gets no Vision shard, no picture keys
+    if vulkan and not vulkan_pictures:
         if vision and getattr(a, "vision", None) not in (None, "auto"):
             warn(f"{nemochonk_family.VULKAN_NO_PICTURES_WORDS}: the model answers text only")
         vision = False
@@ -18846,7 +18847,7 @@ def install_nemochonk(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     say(f"    video memory in use {plan['vram_use_gib']:.1f} GiB, RAM {plan['ram_use_gib']:.1f} GiB, read from the SSD {plan['ssd_gib']:.1f} GiB" + (f", {len(plan['cards'])} cards together" if len(plan["cards"]) > 1 else ""))
     if vision or backend == "metal":
         say("    " + plan["vision_words"])
-    elif vulkan:
+    elif vulkan and not vulkan_pictures:
         say("    " + nemochonk_family.VULKAN_NO_PICTURES_WORDS)
     if backend == "metal":
         say("    " + (nemochonk_family.METAL_DRAFTING_WORDS if plan.get("dmtp5_planned") else nemochonk_family.METAL_NO_DRAFTING_WORDS))

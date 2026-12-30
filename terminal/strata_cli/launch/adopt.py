@@ -331,7 +331,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         gpus = [{"index": 0, "vram_gb": float(vram_gb or 0.0)}] if vram_gb else []
         mac = str(backend or "").lower() == "metal"                           # the Metal engine: --model PACK --ctx N [--spec-pack DMTP5] [--vision VISION]; drafting on by default when the shard is there
         vulkan = str(backend or "").lower() in ("hip", "rocm") and nemochonk_family.vulkan_engine()
-        if vulkan:                                                            # the AMD Vulkan engine reads no pictures: no file, flag or key for them (as setup writes it); it drafts on `--drafting on`
+        if vulkan and not nemochonk_family.vulkan_pictures():                 # an AMD Vulkan engine without the picture reader: no file, flag or key for them (as setup writes it); it drafts on `--drafting on`
             vis = None
         word = str(drafting or "").strip().lower()
         pl = nemochonk_fit.launch_plan(build, gpus, float(ram_gb or 64.0), backend="metal" if mac else "hip" if vulkan else "cuda", ctx=context, kv=kv if kv in nemochonk_family.KV_FORMATS else nemochonk_family.DEFAULT_KV, vision=vis is not None,
