@@ -74,7 +74,9 @@ inline std::vector<std::pair<std::string, std::string>> gfx103_discrete_exact_en
         {"STRATA_SMALL_UNR", "3"},
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
+#if !defined(STRATA_GPU_VULKAN)   // Vulkan, RX 6900 XT, Flash-Next IQ3_S: 82.1 tok/s with it, 84.5 without; Qwen4 the same
         {"STRATA_PCIE_SIDE", "1"},
+#endif
         // STRATA_VERIFY_ASYNC_LAUNCH and GPU_ENABLE_PAL_SDMA stay opt-in: enabling them by default
         // caused a -22%..-29% MTP decode regression on discrete RDNA2 (#10752, #10720).
         // STRATA_PCIE_SIDE runs the PCIe expert share beside the VRAM-hit experts instead of serially

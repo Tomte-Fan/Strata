@@ -77,6 +77,9 @@ bool df2_wide_commit_graph_on() {
 }
 
 bool df2_fork_2nd_on() {
+#if defined(STRATA_GPU_VULKAN)
+    return false;   // no df2_select_fork kernel in the Vulkan build
+#endif
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_FORK_2ND");
         return e != nullptr && e[0] == '1' && e[1] == '\0';

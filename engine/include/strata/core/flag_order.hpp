@@ -51,7 +51,7 @@ struct FlagRaise {
 };
 
 inline bool flag_b_memop_enabled() {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_FLAGB_MEMOP");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -62,7 +62,7 @@ inline bool flag_b_memop_enabled() {
 #endif
 }
 
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
 inline std::atomic<int>& flag_b_memop_state_slot(int dev) {
     static std::atomic<int> states[64]{};
     return states[dev];
@@ -137,7 +137,7 @@ inline cudaError_t raise_flag_b_ordered(bool copies_queued, cudaStream_t copy, F
         flag_raise_max(flag, value);
         return cudaSuccess;
     }
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
     if (flag_b_memop_enabled() && flag_b_memop_try_write(copy, flag, dev_flag, value)) return cudaSuccess;
 #else
     (void) dev_flag;
