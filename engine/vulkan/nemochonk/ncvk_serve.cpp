@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cmath>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -105,28 +106,54 @@ size_t lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
 // never prefers a NaN found past its first NC entries (it compares false both ways), so the row itself is sorted unless a NaN is among
 // those entries or a candidate is not finite; only then a cleaned copy is sorted again.  A row of finite logits goes as before (a
 // separate pass over the row to find a NaN cost 0.07 ms a token on the CPU of this machine)
-int sample(const std::vector<float>& row, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+int sample(const float* row, size_t V, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
     int n = NC;
     if (top_k > 0) n = std::min(n, top_k);
-    std::vector<int> idx(row.size());
-    auto top = [&](const std::vector<float>& l) {
-        for (size_t i = 0; i < idx.size(); ++i) idx[i] = static_cast<int>(i);
-        std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) { return l[static_cast<size_t>(a)] > l[static_cast<size_t>(b)]; });
+    // the NC largest, equal logits by the lower index.  The NC-th largest of the 64-entry blocks' maxima is a floor under the row's NC-th
+    // value: only the entries at or over it are sorted (131072 random logits: 0.47 -> 0.19 ms a token, EPYC 7453, 2026-12-28)
+    std::vector<int> idx;
+    std::vector<float> bm;
+    auto top = [&](const float* l) -> bool {
+        constexpr size_t B = 64;
+        const size_t nb = V / B;
+        float floor = -INFINITY;
+        bm.resize(nb);
+        for (size_t b = 0; b < nb; ++b) {
+            float x = -INFINITY;
+            for (size_t i = 0; i < B; ++i) { const float y = l[b * B + i]; x = y > x ? y : x; }  // (a NaN is passed over)
+            bm[b] = x;
+        }
+        if (nb >= static_cast<size_t>(NC)) {
+            std::vector<float> t(bm);
+            std::nth_element(t.begin(), t.begin() + (NC - 1), t.end(), std::greater<float>());
+            floor = t[static_cast<size_t>(NC - 1)];
+        }
+        idx.clear();
+        for (size_t b = 0; b < nb; ++b)
+            if (bm[b] >= floor)
+                for (size_t i = b * B; i < (b + 1) * B; ++i) if (l[i] >= floor) idx.push_back(static_cast<int>(i));
+        for (size_t i = nb * B; i < V; ++i) if (l[i] >= floor) idx.push_back(static_cast<int>(i));
+        if (idx.size() < static_cast<size_t>(NC)) return false;  // (NaNs: the cleaned row has none)
+        std::partial_sort(idx.begin(), idx.begin() + NC, idx.end(), [&](int a, int b) {
+            const float x = l[static_cast<size_t>(a)], y = l[static_cast<size_t>(b)];
+            return x > y || (x == y && a < b);
+        });
+        return true;
     };
     bool bad = false;
     for (int i = 0; i < NC; ++i) bad |= !std::isfinite(row[static_cast<size_t>(i)]);
     if (!bad) {
-        top(row);
-        for (int i = 0; i < n; ++i) bad |= !std::isfinite(row[static_cast<size_t>(idx[static_cast<size_t>(i)])]);
+        bad = !top(row);
+        for (int i = 0; i < n && !bad; ++i) bad |= !std::isfinite(row[static_cast<size_t>(idx[static_cast<size_t>(i)])]);
     }
     std::vector<float> clean;
     if (bad) {
-        clean = row;
+        clean.assign(row, row + V);
         for (float& v : clean) if (!std::isfinite(v)) v = -1e30f;
-        top(clean);
+        top(clean.data());
     }
-    const std::vector<float>& lg = bad ? clean : row;
+    const float* lg = bad ? clean.data() : row;
     std::vector<double> p(static_cast<size_t>(n));
     const double mx = lg[static_cast<size_t>(idx[0])];
     double sum = 0;
@@ -182,8 +209,10 @@ int run_serve(Engine& e, const ServeOpts& so) {
     const int tmax = e.CH;
     // SPECULATIVE DECODING (Opts::spec, which --dmtp5 turns on): a greedy request (temperature <= 0) drafts, LOOK first, then the DMTP-5
     // drafter when it is loaded; a verify window keeps the drafts the trunk itself would have produced, so the answer is the plain one.  A
-    // sampled request decodes one token a step as without drafting.  Only where a window gives the decode step's bits (Engine::window_exact)
+    // sampled request decodes one token a step, unless NCVK_SPEC_SAMPLED=1: then a window's rows are sampled in order with the request's own
+    // random numbers and a draft is kept when the sampled token equals it, the same tokens as without drafting for the same seed.  Only where a window gives the decode step's bits (Engine::window_exact)
     const bool serve_spec = e.o.spec && e.window_exact();
+    const bool spec_sampled = serve_spec && (std::getenv("NCVK_SPEC_SAMPLED") ? std::atoi(std::getenv("NCVK_SPEC_SAMPLED")) != 0 : e.o.spec_sampled);
     const bool serve_mtp = serve_spec && e.mtp && e.mtp->loaded;
     if (e.o.spec && !serve_spec)
         std::fprintf(stderr, "[ncvk] serve: drafting off: the verify window is exact only when every expert is in VRAM or pinned RAM (more --ram-gib)\n");
@@ -197,7 +226,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
     std::vector<int> live;  // tokens whose KV occupies positions [0, live.size())
     uint64_t clock = 0;
     e.reset();
-    std::vector<float> row(static_cast<size_t>(V));
+    float* const row = e.halloc<float>(static_cast<size_t>(V) * Engine::kHistSlots);  // pinned: the sampled rows on the host
+    if (!row) throw std::runtime_error("pinned logits rows: allocation failed");
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
@@ -295,8 +325,9 @@ int run_serve(Engine& e, const ServeOpts& so) {
             std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
             const long h0 = e.n_hit, m0 = e.n_miss;
 
-            // this request drafts (greedy on a drafting server); with the DMTP-5 drafter: its window follows the prompt
-            const bool spec_req = serve_spec && temp <= 0.f;
+            // this request drafts (on a drafting server: a greedy one, with NCVK_SPEC_SAMPLED=1 a sampled one too); with the DMTP-5 drafter: its window follows the prompt
+            const bool spec_req = serve_spec && (temp <= 0.f || spec_sampled);
+            if (serve_mtp && spec_req) e.mtp->sampled_mode(temp > 0.f);
             const bool mtp_req = spec_req && serve_mtp;
             // ---- choose the checkpoint to resume from ----
             // (one that covers the whole prompt only with its logits row, and not for a DMTP-5 request: its drafter needs the prompt's last row)
@@ -349,14 +380,27 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int o = reused;
             bool stopped = false;
             double last_pp = t0;
+            // with the reasoning off a prompt ends in an empty [THINK] (34) [/THINK] (35), which the same turn leaves out once a reply
+            // follows it: a checkpoint right before the pair, or the next turn finds none past the last 4096 border and reads the
+            // conversation again (ncx_main.cu's pre_tail).  NCVK_PRE_TAIL=0: off
+            int pre_tail = -1;
+            static const bool pre_tail_on = !std::getenv("NCVK_PRE_TAIL") || std::atoi(std::getenv("NCVK_PRE_TAIL")) != 0;
+            if (pre_tail_on && so.prefix_cache && n >= 18) {
+                int pt = n;
+                if (ids[static_cast<size_t>(pt - 1)] == 35) --pt;
+                if (ids[static_cast<size_t>(pt - 1)] == 34) --pt;
+                if (pt < n && pt > reused) pre_tail = pt;
+            }
             while (o < n) {
                 int T = std::min(tmax, n - o);
                 const int to4k = 4096 - (o % 4096);
                 if (to4k < T) T = to4k;
+                if (o < pre_tail && o + T > pre_tail) T = pre_tail - o;
+                e.pp_last = o + T == pre_tail;
                 if (o + T == n) e.forward(ids.data() + o, T, nullptr, 1);  // the last chunk also computes the logits of its last row
                 else { e.prefill_chunk(ids.data() + o, T, false, 0); e.sync(); }
                 o += T;
-                if (o < n && o % 4096 == 0) {
+                if (o < n && (o % 4096 == 0 || o == pre_tail)) {
                     std::vector<int> save(live);
                     live.resize(static_cast<size_t>(o));
                     add_ckpt(mtp_req && e.mtp->have_prev);
@@ -394,8 +438,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             // ---- decode ----
             auto pick = [&]() -> int {
                 if (temp <= 0.f) return e.next_token_greedy();
-                e.q.memcpy(row.data(), e.logits, static_cast<size_t>(V) * 4).wait();
-                return sample(row, temp, top_p, min_p, top_k, rng);
+                e.q.memcpy(row, e.logits, static_cast<size_t>(V) * 4).wait();
+                return sample(row, static_cast<size_t>(V), temp, top_p, min_p, top_k, rng);
             };
             int next = pick();
             int gen_cnt = 0;
@@ -411,6 +455,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 Look lk;
                 const SpecOpts sop;
                 SpecRun R(e, lk, st, sop);
+                R.rows = row;
+                if (temp > 0.f) R.pick = [&](const float* r) -> int32_t { return sample(r, static_cast<size_t>(V), temp, top_p, min_p, top_k, rng); };
                 R.begin(ids.data(), n, next, mtp_req);
                 int32_t em[Engine::kHistSlots];
                 if (!stop_req()) {
