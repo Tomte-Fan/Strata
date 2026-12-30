@@ -18,6 +18,7 @@ import contextlib
 import io
 import os
 import re
+import tempfile
 import unittest
 from unittest import mock
 
@@ -158,6 +159,49 @@ class SpeedStageOrder(unittest.TestCase):
         self.assertEqual(asked, [])
         self.f([1, 0], {0: 100.0, 1: 150.0}, vram)                  # a reorder: asked once
         self.assertEqual(asked, [1])
+
+
+
+class AmdCards(unittest.TestCase):
+    """AMD cards had no "speed" in the hardware report, so the plan kept the typed order while the start put the faster card last: `--gpu 0,1` with an
+    RX 7900 XTX (0) and an RX 6900 XT (1) was shown with the RX 6900 XT as Main and ran with the RX 7900 XTX as Main."""
+
+    NODES = ((0, 0), (192, 2526), (160, 2660))              # the CPU node, then the two cards (KFD topology, read 2026-12-28)
+
+    def cards(self):
+        return [{"index": 0, "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0, "arch": "gfx1100", "usable": True, "vendor": "amd"},
+                {"index": 1, "name": "AMD Radeon RX 6900 XT", "vram_gb": 16.0, "arch": "gfx1030", "usable": True, "vendor": "amd"}]
+
+    def topology(self, d):
+        for n, (simd, clk) in enumerate(self.NODES):
+            os.makedirs(os.path.join(d, str(n)))
+            with open(os.path.join(d, str(n), "properties"), "w") as f:
+                f.write(f"simd_count {simd}\nmax_engine_clk_fcompute {clk}\n")
+
+    def test_the_plan_and_the_start_name_the_same_main_card(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.topology(d)
+            speeds = gpu_roles.amd_speeds(d)
+            self.assertEqual(speeds, {0: 192 * 2526.0, 1: 160 * 2660.0})
+            self.assertEqual(server.hip_speed_scores([0, 1], root=d), speeds)
+            cards = self.cards()
+            with mock.patch.object(gpu_roles, "amd_speeds", lambda: speeds):
+                gpu_roles.add_speeds(cards)
+        for typed in ((0, 1), (1, 0)):
+            with self.subTest(typed=typed):
+                roles = gpu_roles.from_legacy(list(typed), cards)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    order = server.ordered_gpus({"gpu": list(typed), "backend": "hip", "layer_split": "auto"}, scores=speeds,
+                                                vrams={0: 24576, 1: 16384}, archs={0: "gfx1100", 1: "gfx1030"})
+                self.assertEqual(order[-1], 0)
+                self.assertEqual([i for i, r in roles.items() if r == "main"], [0])
+
+    def test_no_topology_and_one_card_change_nothing(self):
+        self.assertEqual(gpu_roles.amd_speeds("/nonexistent/kfd"), {})
+        one = self.cards()[:1]
+        with mock.patch.object(gpu_roles, "amd_speeds", side_effect=AssertionError("asked for one card")):
+            gpu_roles.add_speeds(one)
+        self.assertNotIn("speed", one[0])
 
 
 if __name__ == "__main__":
