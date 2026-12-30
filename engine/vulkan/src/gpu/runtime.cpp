@@ -73,6 +73,9 @@
 #include <vector>
 
 #include "poison_fill_spv.h"
+#if defined(STRATA_VK_NEMOCHONK)
+#include "nc_spv.inc"
+#endif
 #include "gemv_q8_0_spv.h"
 #include "gemv_q8_0_dot4_spv.h"
 #include "gemv_q8_1_spv.h"
@@ -984,6 +987,9 @@ constexpr ShaderEntry kShaders[] = {
     {"pf_gemm_red_hcd", "pf_gemm_red", pf_gemm_red_hcd_spv, sizeof(pf_gemm_red_hcd_spv), false, 0, 256},   // -DHCD=1
     // pf_gemm_cm's split-k partials summed in order (one element an invocation, no subgroup operation)
     {"pf_gemm_red", "pf_gemm_red", pf_gemm_red_spv, sizeof(pf_gemm_red_spv), false, 0, 256},
+#if defined(STRATA_VK_NEMOCHONK)
+#include "nc_registry.inc"
+#endif
 };
 constexpr int kShaderCount = static_cast<int>(sizeof(kShaders) / sizeof(kShaders[0]));
 constexpr int kFamilies[] = {0, 1, 3, 5, 6, 7};   // the generic twins; the dot4 variants are reached through them
@@ -1118,6 +1124,9 @@ struct StreamImpl {
     VkCommandBuffer cb = VK_NULL_HANDLE;           // the open recording; nullptr = nothing recorded yet
     bool peer_wait = false;                        // it waits for another card's event: a staged upload reads its host source after that
     bool wrote = false;                            // a recorded command wrote memory: the next one needs a barrier
+#if defined(STRATA_VK_NEMOCHONK)
+    bool skip_barrier = false;                     // stream_skip_next_barrier: the next command runs beside the one before it
+#endif
     std::vector<VkDescriptorPool> dpools;          // sets for the open segment, owned by the next Submit
     VkQueue q = VK_NULL_HANDLE;                    // its own queue (stream_own_queue); null: the runtime's queue
     uint32_t fam = UINT32_MAX;                     // its queue's family when not the runtime's (the copy family)
@@ -3309,8 +3318,15 @@ VkCommandBuffer cur_cb(StreamImpl* s) {
 // is what a correct-first port costs; nothing is batched away yet.  HOST_WRITE covers the staging memcpy a
 // host-to-device copy reads back.
 VkCommandBuffer begin_write(StreamImpl* s) {
+#if defined(STRATA_VK_NEMOCHONK)
+    const bool skip = s->skip_barrier && s->cb != VK_NULL_HANDLE;   // never across a submit
+    s->skip_barrier = false;
+    VkCommandBuffer cb = cur_cb(s);
+    if (s->wrote && !skip) {
+#else
     VkCommandBuffer cb = cur_cb(s);
     if (s->wrote) {
+#endif
         VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         // HOST_WRITE is in the source mask because the engine publishes its plan / doorbell / PLE rows into
         // PINNED HOST memory that kernels read through the imported alias, and those stores happen on the CPU
