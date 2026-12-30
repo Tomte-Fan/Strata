@@ -16,6 +16,9 @@
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"   // kNativeTypeQ4s
+#endif
 
 #include <cstdlib>
 #include <string_view>
@@ -63,6 +66,10 @@ NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd,
     L.d_type = d_type;
     L.n_embd = n_embd;
     L.n_ff = n_ff;
+#if defined(STRATA_HAVE_Q4S)
+    // Qwen4 .strata (Q4S) experts: per-expert codecs, their layout and sizes in each blob's Q4sBlobHeader (iq_kernels.cu)
+    if (gu_type == strata::core::kNativeTypeQ4s && d_type == strata::core::kNativeTypeQ4s) return L;
+#endif
     L.gu_row = iq_row_bytes(gu_type, n_embd);
     L.d_row = iq_row_bytes(d_type, n_ff);
     L.up_off = (size_t) n_ff * L.gu_row;
@@ -103,6 +110,9 @@ int i8_switch() {
 bool native_expert_i8_prompt(const NativeExpertLayout& L, int64_t group_entries) noexcept {
     (void) group_entries;
     if (i8_switch() == 0) return false;
+#if defined(STRATA_HAVE_Q4S)
+    if (L.gu_type == strata::core::kNativeTypeQ4s) return false;   // Q4S: q4s_prefill_grouped_host (q4s.cpp), not the GGUF int8 kernels
+#endif
     return native_expert_supported(L.gu_type, L.d_type, (int64_t) L.n_embd, (int64_t) L.n_ff) && !L.gu_nib &&
            L.tail_off == 0 && L.had_block == 0;
 }
