@@ -32,6 +32,13 @@ layout(push_constant) uniform P {
     uint nscr, scr_bytes, T, pad;
 } p;
 
+// the entry of a slab for the planning thread (ncvk_dma.cpp), in pinned memory: pad is the step's tag mixed with the other words, so the host
+// knows a whole entry of this step from a half written or an old one
+Ent dma_ent(uint64_t src, uint64_t dst, uint bytes, uint tag) {
+    const uvec2 a = unpack32(src), b = unpack32(dst);
+    return Ent(src, dst, bytes, (tag * 2654435761u) ^ a.x ^ (a.y * 3u) ^ (b.x * 5u) ^ (b.y * 7u) ^ (bytes * 11u));
+}
+
 const uint kMax = 80u;
 shared int s_e[kMax];
 shared uint s_lead[kMax];
@@ -42,7 +49,7 @@ shared int s_r[kMax];
 shared uint s_nl;
 
 void main() {
-    const uint i = gl_LocalInvocationID.x, n = p.T * 10u;
+    const uint i = gl_LocalInvocationID.x, n = (p.T & 255u) * 10u, tag = p.T >> 8;   // tag != 0: one entry a slab, for the copy queue
     const uint gp = p.pad & 255u, li = p.pad >> 8;
     const uint G = gp == 0u ? 4u : min(gp, 4u);         // tokens an item at most
     int e = -1;
@@ -147,9 +154,13 @@ void main() {
                     e2 = Ent(d.ptr + uint64_t(cut), w + uint64_t(cut), cut2 - cut, 0u);
                     e3 = Ent(d.ptr + uint64_t(cut2), w + uint64_t(cut2), total - cut2, 0u);
                 }
-                Ents(p.ents).e[ui] = e1;
-                Ents(p.ents).e[n + ui] = e2;
-                Ents(p.ents).e[2u * n + ui] = e3;
+                if (tag != 0u) {
+                    Ents(p.ents).e[ui] = dma_ent(e1.src, e1.dst, e1.bytes + e2.bytes + e3.bytes, tag);
+                } else {
+                    Ents(p.ents).e[ui] = e1;
+                    Ents(p.ents).e[n + ui] = e2;
+                    Ents(p.ents).e[2u * n + ui] = e3;
+                }
             }
         }
         const uint64_t hrow = p.h + uint64_t(i * 4096u * 4u);
@@ -163,9 +174,13 @@ void main() {
         if ((d.vram & 255u) != 0u) atomicAdd(Cnt(p.cnt).c[0], 1u);
         // the empty copy entries past the items
         if (i >= nu && p.ents != 0ul) {
-            Ents(p.ents).e[i] = Ent(0ul, 0ul, 0u, 0u);
-            Ents(p.ents).e[n + i] = Ent(0ul, 0ul, 0u, 0u);
-            Ents(p.ents).e[2u * n + i] = Ent(0ul, 0ul, 0u, 0u);
+            if (tag != 0u) {
+                Ents(p.ents).e[i] = dma_ent(0ul, 0ul, 0u, tag);
+            } else {
+                Ents(p.ents).e[i] = Ent(0ul, 0ul, 0u, 0u);
+                Ents(p.ents).e[n + i] = Ent(0ul, 0ul, 0u, 0u);
+                Ents(p.ents).e[2u * n + i] = Ent(0ul, 0ul, 0u, 0u);
+            }
         }
         if (i == 0u) { Cnt(p.scnt).c[1] = nu; atomicAdd(Cnt(p.scnt).c[7], nu); }
     }

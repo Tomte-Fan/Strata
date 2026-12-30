@@ -91,6 +91,13 @@ static bool loans_measured() {
     return false;
 }
 
+// ... and those the prompt's early routing and its slices were measured on (Engine::pp_early, Engine::SL)
+static bool pp_fast_measured() {
+    gpu::DeviceProp dp{};
+    if (gpu::get_device_properties(&dp, 0) != gpu::kSuccess) return false;
+    return std::strstr(dp.name, "GFX1201") || std::strstr(dp.name, "9070");
+}
+
 void Engine::load(const Opts& op) {
     o = op;
     if (const char* e = std::getenv("NCVK_WIN_LOSSY")) o.lossy = std::atoi(e) != 0;  // (lossy verify windows: Opts::lossy)
@@ -210,6 +217,8 @@ void Engine::load(const Opts& op) {
     init(e8p);
     std::fprintf(stderr, "[ncvk] trunk %.2f GiB uploaded in %.1fs (%zu tensors)\n", total / 1073741824.0, now_s() - t0, tens.size());
 
+    pp_fast = pp_fast_measured();
+    if (const char* e = std::getenv("NCVK_PP_EARLY")) pp_fast = std::atoi(e) != 0;
     if (CH <= 0) {
         // the prompt buffers grow with the chunk (~0.9 MiB a row), and what they take is taken from the expert pool.  A card with little
         // VRAM (under 14 GiB free here: the 16 GB cards) reads the prompt 1024 rows at a time without the loan
@@ -230,8 +239,19 @@ void Engine::load(const Opts& op) {
         //     it 144.5 -> 136.8 tok/s, prompt and a reply of 943 tokens 8.84 -> 8.26 s, a conversation 121.4 -> 119.7; --ctx 131072: 1845 -> 2212.
         //     Not on the 16 GB cards: at --ctx 131072 the RX 6900 XT gains 6% of the prompt for 4% of a conversation, the RX 9070 XT's
         //     conversation falls from 70.5 to 57.8 tok/s
+        //     RX 9070 XT, --ctx 32768, 2026-12-29 (missed experts over the copy queue): strata_bench's 4K and 16K prompts 2430 -> 2606 and 2346 ->
+        //     2514 tok/s, but its drafted agent turns 204 / 196 -> 182 / 180 tok/s
         const bool small = fgc > 0 && fgc < 14.0;
-        CH = lent ? (small ? 2048 : 4096) : (small ? 1024 : 2048);
+        //     In slices (Engine::SL) 4096 rows take what 2048 took (7.18 GiB of experts against 7.36), 2026-12-29, the same replies: 4000 and 16000
+        //     new tokens 1730 -> 2160 and 1630 -> 2015 tok/s, and with the chunk routed early 2590 and 2371
+        CH = lent ? (small && !pp_fast ? 2048 : 4096) : (small ? 1024 : 2048);
+    }
+    {
+        const char* e = std::getenv("NCVK_PP_SLICE");
+        const int v = e ? std::atoi(e) : pp_fast ? 1024 : 0;
+        SL = v > 0 ? std::min(CH, std::max(128, v / 64 * 64)) : CH;
+        HB = SL < CH ? std::min(CH, std::max(SL, 2048)) : CH;  // (hbuf and y1 hold a picture's patches too: as with a 2048-row chunk)
+        Y1R = HB;
     }
     alloc_state();
     if (!o.dmtp5.empty()) o.spec = true;
@@ -262,8 +282,15 @@ void Engine::load(const Opts& op) {
     tiles_cap = 2 * (static_cast<size_t>(CH) * 10 / 8 + 1100);
     tiles_d = dalloc<Tile>(tiles_cap);
     tiles_h = halloc<Tile>(tiles_cap);
+    idx_h = halloc<int32_t>(static_cast<size_t>(CH) * 10);
+    rows_h = halloc<int32_t>(static_cast<size_t>(CH) * 10);
+    pos_h = halloc<int32_t>(static_cast<size_t>(CH) * 10);
+    rf1_h = halloc<uint8_t>(static_cast<size_t>(CH) * 10);
+    rf2_h = halloc<uint8_t>(static_cast<size_t>(CH) * 10);
+    if (!idx_h || !rows_h || !pos_h || !rf1_h || !rf2_h) throw std::runtime_error("pinned prompt lists: allocation failed");
+    if (gpu::event_create(&ev_route) != gpu::kSuccess) throw std::runtime_error("event creation failed");
     // (the verify windows keep their missed experts in y1's first 10 * kHistSlots expert slots: the layer ring, n_lring)
-    y1 = dalloc_rows(static_cast<size_t>(CH), 10 * 4096, o.spec ? 10 * kHistSlots * scratch_bytes / (10 * 4096 * 4) + 1 : 16);
+    y1 = dalloc_rows(static_cast<size_t>(Y1R), 10 * 4096, o.spec ? 10 * kHistSlots * scratch_bytes / (10 * 4096 * 4) + 1 : 16);
     xall = dalloc_rows(static_cast<size_t>(CH), 10 * 768);
     rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
@@ -432,7 +459,7 @@ void Engine::load(const Opts& op) {
             vitems_d = dalloc<VItem>(2 * 10 * kHistSlots);
             whist_d = dalloc<int32_t>(moe_lids.size() * 160);
             whist_h = halloc<int32_t>(moe_lids.size() * 160);
-            n_lring = static_cast<int>(std::min<size_t>(static_cast<size_t>(CH) * 10 * 4096 * 4 / scratch_bytes, 10 * kHistSlots));
+            n_lring = static_cast<int>(std::min<size_t>(static_cast<size_t>(Y1R) * 10 * 4096 * 4 / scratch_bytes, 10 * kHistSlots));
             // NCVK_WIN_LRING=N: at most N layer ring slots (0: the misses past the step's ring are read from pinned RAM in the product)
             if (const char* e = std::getenv("NCVK_WIN_LRING")) n_lring = std::max(0, std::min(n_lring, std::atoi(e)));
             uint32_t c[16] = {0, 0, static_cast<uint32_t>(n_lring)};  // ([8..14]: the lent slots, nc_moe_vdedup.comp)
@@ -452,6 +479,7 @@ void Engine::load(const Opts& op) {
         q.memset(ones_d, 1, 32).wait();
         cnt_d = dalloc<uint32_t>(2);
         q.memset(cnt_d, 0, 8).wait();
+        dma_init();
     }
     std::fprintf(stderr, "[ncvk] no-sync decode MoE: %s\n", async_ok ? "on (all experts in VRAM or pinned RAM)" : "off");
 }
@@ -498,24 +526,24 @@ void Engine::alloc_state() {
             }
         }
     }
-    const size_t C = CH;
+    const size_t C = CH, S = SL;
     // (the rows past 16 of the bigger ones: group 1 of the loans, Engine::lg)
     st_a = dalloc_rows(C, 3 * D); st_b = dalloc_rows(C, 3 * D); st_m = dalloc_rows(C, 3 * D);
-    xa = dalloc_rows(C, D); xb = dalloc_rows(C, D); xt = dalloc_rows(C, 4096);
-    proj = dalloc_rows(C, 18528); co = dalloc_rows(C, 16896);
-    qn = dalloc_rows(C, 24 * 128); kn = dalloc_rows(C, 72 * 128); beta = dalloc<float>(C * 72); decay = dalloc<float>(C * 24);
-    gout = dalloc_rows(C, 24 * 64); gu = dalloc_rows(C, 1536);
-    qd = dalloc_rows(C, 4096); ikr = dalloc<float>(C * 128); ato = dalloc_rows(C, 4096);
+    xa = dalloc_rows(C, D); xb = dalloc_rows(C, D); xt = dalloc_rows(S, 4096);
+    proj = dalloc_rows(S, 18528); co = dalloc_rows(S, 16896);
+    qn = dalloc_rows(S, 24 * 128); kn = dalloc_rows(S, 72 * 128); beta = dalloc<float>(S * 72); decay = dalloc<float>(S * 24);
+    gout = dalloc_rows(S, 24 * 64); gu = dalloc_rows(S, 1536);
+    qd = dalloc_rows(S, 4096); ikr = dalloc<float>(S * 128); ato = dalloc_rows(S, 4096);
     glog = dalloc<float>(C * 512); wts = dalloc<float>(C * 10); zin = dalloc_rows(C, 768);
     eo = dalloc_rows(C, 10 * 768); zr = dalloc_rows(C, 768); zn = dalloc_rows(C, 768);
     ur = dalloc_rows(C, 3072); us = dalloc_rows(C, 3072); um = dalloc_rows(C, 3072); uf = dalloc_rows(C, 3072);
-    hbuf = dalloc_rows(C, 12288); xin = dalloc_rows(C, 768); obuf = dalloc_rows(C, 768);
+    hbuf = dalloc_rows(static_cast<size_t>(HB), 12288); xin = dalloc_rows(C, 768); obuf = dalloc_rows(C, 768);
     emb = dalloc_rows(C, 3072); hfin = dalloc_rows(C, 3072);
     logits = dalloc<float>(static_cast<size_t>(64) * V);
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
-    am_d = dalloc<int32_t>(16); sel_d = reinterpret_cast<int32_t*>(dalloc_rows(C, 2048));
-    qin = dalloc_rows(C, 3072); qi = dalloc_rows(C, 512); wi = dalloc<float>(C * 4);
-    scores = dalloc_rows(C, static_cast<size_t>(o.max_ctx));
+    am_d = dalloc<int32_t>(16); sel_d = reinterpret_cast<int32_t*>(dalloc_rows(S, 2048));
+    qin = dalloc_rows(S, 3072); qi = dalloc_rows(S, 512); wi = dalloc<float>(S * 4);
+    scores = dalloc_rows(S, static_cast<size_t>(o.max_ctx));
     lg[kLoanPrompt].name = "the prompt chunk's rows";
     {
         const char* e = std::getenv("NCVK_PROMPT_LOAN");
@@ -526,7 +554,7 @@ void Engine::alloc_state() {
     dpart = dalloc<float>(16 * 32 * 258);
     dsc = dalloc<float>(16 * 2048);
     cur = st_a; alt = st_b;
-    std::fprintf(stderr, "[ncvk] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d)\n", tracked_bytes / 1073741824.0, o.max_ctx, CH);
+    std::fprintf(stderr, "[ncvk] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d, slices of %d)\n", tracked_bytes / 1073741824.0, o.max_ctx, CH, SL);
     reset();
 }
 
@@ -654,6 +682,9 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
             if (_t.fwht && vexact && (M) > 1 && gemv_fwht_shape(_t.code, _t.cols, true)) {          \
                 rot_rows_g1(q, X, M, _t.cols, true);                                                \
                 mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                     \
+            } else if (_t.fwht && (M) > 1 && !vexact) {  /* relu2 and the rotation in one pass */    \
+                fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128), 0xFFFFFFFFu, 1, true);      \
+                mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                     \
             } else {                                                                                \
             relu2(q, X, static_cast<size_t>(M) * _t.cols);                                          \
             GEMV_T(tn, X, Y, M);                                                                    \
@@ -663,6 +694,10 @@ static void coeffs(const Engine& E, const std::string& pf_read, const std::strin
 
 
 void Engine::gdp_layer(int lid, int Tn) {
+    for (int r = 0; r < Tn; r += SL) gdp_rows(lid, std::min(SL, Tn - r), xa + static_cast<size_t>(r) * D, um + static_cast<size_t>(r) * D);
+}
+
+void Engine::gdp_rows(int lid, int Tn, float* xa, float* um) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
     const int gi = gdp_idx.at(lid);
     GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
@@ -684,6 +719,11 @@ void Engine::gdp_layer(int lid, int Tn) {
 }
 
 void Engine::dsa_layer(int lid, int Tn) {
+    // (a slice's keys and values are in the KV cache before the next slice's queries: the rows see what they see in one piece)
+    for (int r = 0; r < Tn; r += SL) dsa_rows(lid, std::min(SL, Tn - r), past + r, xa + static_cast<size_t>(r) * D, um + static_cast<size_t>(r) * D);
+}
+
+void Engine::dsa_rows(int lid, int Tn, int past, float* xa, float* um) {
     const std::string pf = "layers." + std::to_string(lid) + ".attention.";
     const int di = dsa_idx.at(lid);
     double tt = now_s();
@@ -736,8 +776,11 @@ void Engine::dsa_layer(int lid, int Tn) {
 
 void Engine::dense_ffn(int lid, int Tn) {
     const std::string pf = "layers." + std::to_string(lid) + ".ffn.ffn.";
-    GEMV_T(pf + "w1.weight", xb, hbuf, Tn);
-    GEMV_TR(pf + "w2.weight", hbuf, uf, Tn);
+    for (int r = 0; r < Tn; r += HB) {
+        const int n = std::min(HB, Tn - r);
+        GEMV_T(pf + "w1.weight", xb + static_cast<size_t>(r) * D, hbuf, n);
+        GEMV_TR(pf + "w2.weight", hbuf, uf + static_cast<size_t>(r) * D, n);
+    }
 }
 
 void Engine::moe_layer_simple(int lid, int Tn) {
@@ -856,6 +899,18 @@ void Engine::run_block(int bi, int Tn, int) {
         coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
         t0 = now_s();
         state_read_rms(pre, a, reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn);
+        if (dma && dma_ready(Tn) && has(pf + "ffn_norm.weight") && !has(pf + "ffn.ffn.w1.weight")) {  // the routed experts' input is `pre` too: route now
+            float sa[3];
+            for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
+            wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xr, Tn, D, 1e-5f);
+            dma_route(lid, Tn);
+        } else if (pp_early(Tn) && has(pf + "ffn_norm.weight") && !has(pf + "ffn.ffn.w1.weight")) {
+            float sa[3];
+            for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
+            // (xb: free until the feed-forward's norm after the mixer)
+            wide_read_rms(q, pre, sa[0], sa[1], sa[2], reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xb, Tn, D, 1e-5f);
+            pp_route(lid, Tn);
+        }
         if (has(pf + "attention.w_gdp_in.weight")) { gdp_layer(lid, Tn); tick("gdp", t0); }
         else { dsa_layer(lid, Tn); tick("dsa", t0); }
         state_write(pre, um, st_m, w, g, Tn);
@@ -876,8 +931,9 @@ void Engine::run_block(int bi, int Tn, int) {
             // the shortcut reader reads `pre` and writes xa: beside the norm before it in a decode step, when that one does not write
             // `pre` (it writes the new state into `mid`: only a block with an attention sublayer has mid != pre)
             static const bool ovl = !std::getenv("NCVK_NO_OVERLAP");
-            if (Tn == 1 && ovl && !pw.on && mid != pre) no_barrier_next(q.s);
-            state_read_rms(pre, sa, reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn);
+            if (dma_seq == 0 && Tn == 1 && ovl && !pw.on && mid != pre) no_barrier_next(q.s);
+            if (dma_seq != 0 || pp_routed) state_flush();  // (routed before the mixer: dma_route)
+            else state_read_rms(pre, sa, reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn);
             moe_layer(lid, Tn);
             if (cache_check_on > 1 && !ck_admitted.empty()) {  // (NCVK_CACHE_CHECK=2) the slots admitted at this step's start, after every MoE layer
                 char where[64];
@@ -936,8 +992,9 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     // a decode step is recorded on the host while the device runs its first blocks: the stream is submitted every few blocks (an event
     // record submits it); otherwise the device waited for the whole step's recording (~2 ms on the rig's CPU)
     static const int flush_every = std::getenv("NCVK_FLUSH_EVERY") ? std::atoi(std::getenv("NCVK_FLUSH_EVERY")) : 4;
+    const bool dma_step = dma && dma_submit && dma_ready(n);  // (dma_route submits)
     for (size_t bi = 0; bi < lids.size(); ++bi) {
-        if ((n == 1 || vexact) && flush_every > 0 && bi > 0 && bi % flush_every == 0) gpu::event_record(ev_flush[(bi / flush_every) % kFlushEv], q.s);
+        if ((n == 1 || vexact) && !dma_step && flush_every > 0 && bi > 0 && bi % flush_every == 0) gpu::event_record(ev_flush[(bi / flush_every) % kFlushEv], q.s);
         cur_block = static_cast<int>(bi);
         run_block(static_cast<int>(bi), n, past);
         if (trace) { state_flush(); trace_state(*this, lids[bi], n, "block"); }
@@ -1011,6 +1068,7 @@ void Engine::step_begin() {
     for (int g : {kLoanPrompt, kLoanPromptB, kLoanPromptC}) loan_give(g);  // (the prompt chunk's rows, after a prompt)
     if (promo_h) std::memset(promo_h, 0, moe_lids.size() * promo_w * sizeof(CopyEnt));
     promo_fill = 1;
+    if (dma) dma->check();
     promote_step();  // (reads the last step's half of the ring)
     if (cache_check_on > 1 && !ck_admitted.empty()) { q.wait(); cache_check("right after the admissions", &ck_admitted); }
     if (promo_pipe) {
@@ -1037,6 +1095,7 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
     if (out) {
         out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
         q.memcpy(out->data(), logits, out->size() * 4).wait();
+        if (dma) { dma->check(); dma->step_done(); }
     }
     if (n == 1 && hist_h && ed_h && uniform_flags) {  // the step's routed ids, read by the next step's promote_step
         q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
@@ -1085,6 +1144,7 @@ void Engine::verify(const int32_t* vt, int T) {
         q.memcpy(lend_rec_h, lend_rec_d, nb * lend_stride * 4);
     }
     q.wait();
+    if (dma) { dma->check(); dma->step_done(); }
     lend_end();
     if (win_stat && T > 1 && win_dedup && whist_d) {
         uint32_t c[16];
@@ -1618,6 +1678,7 @@ int32_t Engine::next_token_greedy() {
     argmax_rows(q, logits, V, am_d, 1);
     int32_t r;
     q.memcpy(&r, am_d, 4).wait();
+    if (dma) { dma->check(); dma->step_done(); }
     return r;
 }
 

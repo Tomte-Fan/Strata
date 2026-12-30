@@ -241,12 +241,12 @@ int mm_bucket(int nrows) {
     static const bool on = mm_cm() && (!std::getenv("NCVK_MM_BUCKETS") || std::atoi(std::getenv("NCVK_MM_BUCKETS")) != 0);
     return !on || nrows > 32 ? 2 : nrows > 16 ? 1 : 0;
 }
-void mm_grouped(Stream q, int code, int bucket, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap) {
+void mm_grouped(Stream q, int code, int bucket, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap, bool xhalf) {
     if (ntiles <= 0) return;
     MMPIPE(p3, "g3");
     MMPIPE(p7, "g7");
     MMPIPE(p9, "g9");
-    PcMm pc{addr(X), 0, addr(Y), addr(tiles), ymap ? addr(ymap) : 0, g_e8p, g_d255, 0, N, K, ntiles};
+    PcMm pc{addr(X), 0, addr(Y), addr(tiles), ymap ? addr(ymap) : 0, g_e8p, g_d255, xhalf ? 1 : 0, N, K, ntiles};
     vk::Pipeline p = code == C_E8P ? p7 : code == C_S3K ? p3 : code == C_MXFP4 ? p9 : nullptr;
     if (bucket < 2 && p) {
         static const vk::Pipeline s[2][3] = {{pipe("nc_mm_g3_r16"), pipe("nc_mm_g7_r16"), pipe("nc_mm_g9_r16")}, {pipe("nc_mm_g3_r32"), pipe("nc_mm_g7_r32"), pipe("nc_mm_g9_r32")}};
@@ -268,17 +268,17 @@ void gemm_grouped(Stream q, const Tile* tiles, int ntiles, int N, int K, const f
 }
 
 namespace {
-struct PcFwht { uint64_t X, src, flag; uint32_t nblocks, row_mask; int32_t blocks_per_row, mode, relu2, src_stride; };
+struct PcFwht { uint64_t X, src, flag; uint32_t nblocks, row_mask; int32_t blocks_per_row, mode, relu2, src_stride, half16 = 0, pad = 0; };
 }
-void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask, int blocks_per_row) {
+void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask, int blocks_per_row, bool relu2) {
     PIPE(pf, "nc_fwht");
-    PcFwht pc{addr(X), 0, 0, static_cast<uint32_t>(nblocks), row_mask, blocks_per_row, 0, 0, 0};
+    PcFwht pc{addr(X), 0, 0, static_cast<uint32_t>(nblocks), row_mask, blocks_per_row, 0, relu2 ? 1 : 0, 0};
     launch(q, pf, pc, cdiv(nblocks, 4));
 }
-void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag) {
+void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag, bool relu2, bool half16) {
     PIPE(pf, "nc_fwht");
     const size_t nb = static_cast<size_t>(nrows) * blocks_per_row;
-    PcFwht pc{addr(X), 0, addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 1, 0, 0};
+    PcFwht pc{addr(X), 0, addr(flag), static_cast<uint32_t>(nb), 0xFFFFFFFFu, blocks_per_row, 1, relu2 ? 1 : 0, 0, half16 ? 1 : 0};
     launch(q, pf, pc, cdiv(nb, 4));
 }
 void fwht128_flagged_src(Stream q, bool relu2, const float* src, size_t src_stride, float* X, int nrows, int blocks_per_row, const uint8_t* flag, int rows) {
@@ -322,6 +322,12 @@ void copy_slabs(Stream q, const CopyEnt* ents, int n, uint32_t max_bytes) {
     launch(q, pc_, pc, wg ? std::min(wg, pieces) : pieces, static_cast<uint32_t>(n));
 }
 
+void wait_word(Stream q, const uint32_t* word, uint32_t value, uint32_t* err, bool atomic) {
+    PIPE(pw_, "nc_wait");
+    struct { uint64_t word, err; uint32_t value, max_iter, mode, pad; } pc{addr(word), addr(err), value, 20000000u, atomic ? 1u : 0u, 0};
+    launch(q, pw_, pc, 1);
+}
+
 void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hid, uint32_t hmoff) {
     PIPE(pp, "nc_moe_vprep");
@@ -332,12 +338,12 @@ void moe_vprep(Stream q, int T, const int32_t* idx, const ExpDev* ed, MultiItem*
 }
 
 void moe_vdedup(Stream q, int T, const int32_t* idx, const ExpDev* ed, VItem* items, const float* xrot, const float* xraw, float* h, float* eo, uint8_t* f1, uint8_t* f2,
-                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist, int group) {
+                uint32_t* cnt, CopyEnt* ents, uint8_t* scr, uint32_t* scnt, uint32_t nscr, uint32_t scr_bytes, int32_t* hist, int group, uint32_t tag) {
     PIPE(pp, "nc_moe_vdedup");
     if (T < 1 || T > 8) { std::fprintf(stderr, "ncvk: moe_vdedup takes 1..8 tokens (%d)\n", T); std::exit(1); }
     struct { uint64_t idx, dir, items, xrot, xraw, h, eo, f1, f2, cnt, ents, scr, scnt, hist; uint32_t nscr, scr_bytes, T, pad; } pc{
         addr(idx), addr(ed), addr(items), addr(xrot), addr(xraw), addr(h), addr(eo), addr(f1), addr(f2), addr(cnt), ents ? addr(ents) : 0, scr ? addr(scr) : 0,
-        addr(scnt), hist ? addr(hist) : 0, nscr, scr_bytes, static_cast<uint32_t>(T), static_cast<uint32_t>(group)};
+        addr(scnt), hist ? addr(hist) : 0, nscr, scr_bytes, static_cast<uint32_t>(T) | (tag << 8), static_cast<uint32_t>(group)};
     launch(q, pp, pc, 1);
 }
 
@@ -364,8 +370,8 @@ void gemv_multi_t(Stream q, const VItem* items, int nmax, const uint32_t* cntp, 
 void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* items, float* xin10, float* h10, float* eo, uint8_t* f1, uint8_t* f2, uint32_t* cnt,
                     const MissRing* ring, const float* xraw) {
     PIPE(pp, "nc_moe_prep");
-    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt, ents, scr, scnt, miss; uint32_t nscr, scr_bytes; uint64_t xraw; } pc{
-        addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt), 0, 0, 0, 0, 0, 0, addr(xraw)};
+    struct { uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt, ents, scr, scnt, miss; uint32_t nscr, scr_bytes, tag, pad; uint64_t xraw; } pc{
+        addr(idx), addr(ed), addr(items), addr(xin10), addr(h10), addr(eo), addr(f1), addr(f2), addr(cnt), 0, 0, 0, 0, 0, 0, 0, 0, addr(xraw)};
     if (ring) {
         pc.ents = addr(ring->ents);
         pc.scr = addr(ring->scr);
@@ -373,6 +379,7 @@ void moe_prep_items(Stream q, const int32_t* idx, const ExpDev* ed, MultiItem* i
         pc.miss = addr(ring->miss);
         pc.nscr = ring->nscr;
         pc.scr_bytes = ring->scr_bytes;
+        pc.tag = ring->tag;
     }
     launch(q, pp, pc, 1);
 }
@@ -555,6 +562,13 @@ void dsa_scores(Stream q, const float* qi, const float* wi, const float* IK, flo
     const int nmax = past + T;
     struct { uint64_t qi, wi, IK, scores, sel; uint32_t stride; int32_t past, k, mode, t0; } pc{addr(qi), addr(wi), addr(IK), addr(scores), 0, static_cast<uint32_t>(stride), past, 0, 0, 0};
     const uint32_t gx = cdiv(static_cast<size_t>(nmax) * 16, 1024);
+    const char* te = std::getenv("NCVK_IDX_TILE");   // =0: a work-group a token (every key read once a token)
+    if (T >= 8 && !(te && te[0] == '0')) {
+        PIPE(pt, "nc_dsa_idx_t");
+        pc.k = T;
+        launch(q, pt, pc, gx, cdiv(static_cast<size_t>(T), 8));
+        return;
+    }
     for (int t0 = 0; t0 < T; t0 += 65535) {
         pc.t0 = t0;
         launch(q, pi, pc, gx, static_cast<uint32_t>(std::min(65535, T - t0)));

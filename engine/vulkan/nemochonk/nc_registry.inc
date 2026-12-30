@@ -15,6 +15,7 @@
     {"nc_dsa_attn_h4", "nc_dsa_attnh", nc_dsa_attn_h4_spv, sizeof(nc_dsa_attn_h4_spv), false, 32, 256},
     {"nc_dsa_dec", "nc_dsa_dec", nc_dsa_dec_spv, sizeof(nc_dsa_dec_spv), false, 32, 256},
     {"nc_dsa_idx", "nc_dsa_idx", nc_dsa_idx_spv, sizeof(nc_dsa_idx_spv), false, 32, 1024},
+    {"nc_dsa_idx_t", "nc_dsa_idx", nc_dsa_idx_t_spv, sizeof(nc_dsa_idx_t_spv), false, 32, 1024},
     {"nc_route", "nc_route", nc_route_spv, sizeof(nc_route_spv), false, 32, 256},
     {"nc_gemv_2", "nc_gemv", nc_gemv_2_spv, sizeof(nc_gemv_2_spv), false, 32, 64},
     {"nc_gemv_3", "nc_gemv", nc_gemv_3_spv, sizeof(nc_gemv_3_spv), false, 32, 64},
@@ -182,5 +183,6 @@
     {"nc_g1q_m8_r2", "nc_gemv1q", nc_g1q_m8_r2_spv, sizeof(nc_g1q_m8_r2_spv), false, 32, 128},
     {"nc_g1q_m8_r4", "nc_gemv1q", nc_g1q_m8_r4_spv, sizeof(nc_g1q_m8_r4_spv), false, 32, 128},
     {"nc_vis_el", "nc_vis_el", nc_vis_el_spv, sizeof(nc_vis_el_spv), false, 32, 256},
+    {"nc_wait", "nc_wait", nc_wait_spv, sizeof(nc_wait_spv), false, 0, 1},   // no subgroup operation
     {"nc_vis_attn", "nc_vis_attn", nc_vis_attn_spv, sizeof(nc_vis_attn_spv), false, 32, 64},
     {"nc_vis_attn_d2", "nc_vis_attn", nc_vis_attn_d2_spv, sizeof(nc_vis_attn_d2_spv), false, 32, 64},

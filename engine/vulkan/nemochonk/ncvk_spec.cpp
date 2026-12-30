@@ -29,10 +29,10 @@ static inline uint32_t look_hash4(int32_t a, int32_t b, int32_t c, int32_t d) {
 
 namespace {
 // a card's start times (ms) of a window of T rows (T = 1: a plain step), lossless windows (bench-window and spec runs, 2026-12-22/23);
-// T values not measured are interpolated
+// T values not measured are interpolated.  RX 9070 XT: with the missed experts over the copy queue, 2026-12-29
 struct LookCard { const char* match[3]; const char* name; double cw[Engine::kHistSlots + 1]; };
 const LookCard kLookCards[] = {
-    {{"GFX1201", "9070", nullptr}, "RX 9070 XT", {0, 14.8, 19.9, 25.5, 31.1, 36.6, 42.0, 47.5, 53.0}},
+    {{"GFX1201", "9070", nullptr}, "RX 9070 XT", {0, 13.0, 16.9, 17.6, 20.2, 23.4, 26.5, 31.2, 35.9}},
     {{"NAVI31", "7900", nullptr}, "RX 7900 XTX", {0, 9.9, 11.7, 13.3, 15.0, 16.6, 18.2, 19.8, 21.3}},
     {{"NAVI21", "6900", nullptr}, "RX 6900 XT", {0, 16.7, 22.4, 28.2, 34.0, 38.5, 43.0, 47.6, 52.1}},
 };
