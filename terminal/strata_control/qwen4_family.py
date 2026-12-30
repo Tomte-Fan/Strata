@@ -168,7 +168,8 @@ MAIN_ROUTE_PICTURES_NEEDS_FLAG = ("sycl",)
 #: carries CPU `strata-vision` or if GPU OOMs. Explicit `--vision cpu` / `--vision-mode cpu` is always honored.
 MAIN_ROUTE_CPU_READER = ()
 #: the AMD/Intel GPU reader of an engine package and the CPU reader beside it (the same program without a GPU runtime)
-GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision", "strata-vision-sycl": "strata-vision"}
+GPU_TO_CPU_READER = {"strata-vision-hip": "strata-vision", "strata-vision-sycl": "strata-vision",
+                     "strata-vision-vulkan": "strata-vision"}      # the AMD Vulkan engine's folder carries both too (vision_reader.VULKAN_READER)
 
 
 def cpu_reader_of(exe):
@@ -209,6 +210,10 @@ def main_reader_kind(backend=None, *, vram_gb: float | None = None, unified: boo
         return "gpu"
     from strata_control import vision_reader
     make = "amd" if be == "hip" else "intel" if be == "sycl" else "nvidia" if be == "cuda" else ""
+    if be == "hip" and vulkan_engine():
+        # The AMD Vulkan engine's reader (vision_reader.VULKAN_READER) stays on the card between pictures: it has no on-demand start (serve.server.vision_on_demand_by_default), so under
+        # 23 GB the pictures are read on the processor, as they were before the readers that hold nothing at idle.
+        return vision_reader.default_mode(vram_gb, make, unified=unified, flash_next=True)
     return vision_reader.default_mode(vram_gb, make, unified=unified)
 
 
@@ -409,12 +414,49 @@ def kq_backends(build, components=None) -> tuple:
     return out
 
 
+def _engine_in_use(components=None):
+    """The Qwen4 engine package a start resolves: the chosen one (the pin), else the newest released one (a local build is used only when chosen); None when none is installed.  Never raises."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return None
+        pin = ec.pinned_folder(shape_engine.root(SHAPE, components))
+        picked = next((item for item in have if item.root.name == pin), None) if pin else None
+        if picked is None:
+            released = [item for item in have if not item.local]
+            picked = released[-1] if released else None
+        return picked
+    except Exception:                                        # noqa: BLE001
+        return None
+
+
+def vulkan_engine(components=None) -> bool:
+    """Is the Qwen4 engine in use here the AMD Vulkan engine (engine/vulkan, a q4_lite build added with `strata components add-build`)?  The package a start resolves (_engine_in_use).  That engine runs
+    the GGUF builds, and the .strata tiers only when vulkan_engine_reads_strata says so.  False when none is installed; never raises."""
+    picked = _engine_in_use(components)
+    return picked is not None and str(picked.backend or "").lower() == "vulkan"
+
+
+def vulkan_engine_reads_strata(components=None) -> bool:
+    """Does the AMD Vulkan engine in use here read the .strata tiers' experts?  add-build asks the program (`strata --expert-support 150,150,2048,512`: the Q4S codec at this model's sizes) and
+    records the answer in the package's manifest ("reads_strata"); a build without the Q4S route (configured without STRATA_Q4S, or from before 0.2.35) answers no.  Never raises."""
+    picked = _engine_in_use(components)
+    try:
+        return (picked is not None and str(picked.backend or "").lower() == "vulkan"
+                and (picked.raw or {}).get("reads_strata") is True)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
 def offered_builds(backend=None, components=None, ram_gb=None, *, env: dict | None = None) -> tuple:
     """The builds this backend's engine can run, in the order the lists show them: the .strata tiers whose program the package holds, then the UD GGUF builds (their program, `strata`, is in every package)."""
     ggufs = tuple(g for g in GGUF_BUILDS if GGUF_QUANTS.get(g, {}).get("menu", True) is not False and not gsq_hidden(g, backend, components))          # C1: hidden ("menu": False) rows are known/adoptable but not added to menus
     if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
     tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend, env=env, components=components), backend, components))
+    if str(backend or "").lower() in ("hip", "vulkan") and vulkan_engine(components) and not vulkan_engine_reads_strata(components):
+        tiers = ()                                             # an AMD Vulkan engine without the .strata reader runs the GGUF builds only: UD-Q4_K_XL first
     if str(backend or "").lower() == "sycl":
         if intel_tier_hidden(backend):
             tiers = ()                                         # an Intel card the tiers were never run on (Arc A-series): the UD builds only (intel_tier_hidden says why)
@@ -559,6 +601,9 @@ LOOP_MTP_NOTE = "The draft layer is off while Loop (2 steps) is on."
 LOOP_ONE_REQUEST_NOTE = "Loop (2 steps) runs one request at a time."
 LOOP_COMING_NOTE = "Loop (2 steps) is coming: its engine support is not in this release yet, so it stays off."
 LOOP_COMING_LABEL = "Loop (2 steps) - coming soon"
+#: The AMD Vulkan engine (engine/vulkan) has no Loop: its q4_lite build links loop_adapter_stub.cpp, which refuses --loop-adapter, so the engine would stop at the start.  ("gguf", "hip") and the main
+#: tier's "hip" row are the HIP engine's; on the Vulkan engine loop_ready is False and `--loop on` says this line and stays off.
+VULKAN_NO_LOOP_WORDS = "Loop (2 steps) is not on the AMD Vulkan engine yet, so it stays off."
 _BACKEND_WORDS = {"cuda": "an NVIDIA card", "hip": "an AMD card", "metal": "a Mac", "sycl": "an Intel Arc card"}
 
 
@@ -572,6 +617,8 @@ def loop_ready(build, backend=None, *, env: dict | None = None, components=None)
     if build not in ALL_BUILDS and build not in GGUF_QUANTS:
         return False
     be = str(backend or "cuda").lower()
+    if be in ("hip", "vulkan") and vulkan_engine(components):              # the AMD Vulkan engine has no Loop (VULKAN_NO_LOOP_WORDS)
+        return False
     if uses_main_converter(build, be, env=env, components=components):
         if be in MAIN_TIER_LOOP_READY:
             return bool(MAIN_TIER_LOOP_READY[be])
@@ -582,7 +629,9 @@ def loop_ready(build, backend=None, *, env: dict | None = None, components=None)
 
 
 def loop_coming_note(build=None, backend=None) -> str:
-    """The line for `--loop on` that does not count yet: LOOP_COMING_NOTE, naming the model and the card when they are known."""
+    """The line for `--loop on` that does not count yet: LOOP_COMING_NOTE, naming the model and the card when they are known (VULKAN_NO_LOOP_WORDS on the AMD Vulkan engine)."""
+    if str(backend or "").lower() in ("hip", "vulkan") and vulkan_engine():
+        return VULKAN_NO_LOOP_WORDS
     if build in ALL_BUILDS and str(backend or "").lower() in _BACKEND_WORDS:
         return f"Loop (2 steps) is coming: its engine support is not in this release yet for {build} on {_BACKEND_WORDS[str(backend).lower()]}, so it stays off."
     return LOOP_COMING_NOTE

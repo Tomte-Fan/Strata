@@ -123,7 +123,7 @@ _STRATA_TIER_PROBE = {"q4_lite": "150,150,2048,512"}
 
 def _reads_strata(exe: Path, folder: Path, shape: str | None) -> bool:
     """Does this build of `shape` read the shape's .strata tiers (`strata --expert-support`, exit 0 and "supported")?  False for a shape without tiers, and for a build that says no or cannot
-    answer."""
+    answer.  A Vulkan build has it in its manifest as "reads_strata" too (qwen4_family.vulkan_engine_reads_strata)."""
     probe = _STRATA_TIER_PROBE.get(shape or "")
     if not probe:
         return False
@@ -224,7 +224,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
     else:
         component_id, base = ec.COMPONENT_ID, Path(root)
     # the word a released q4_lite package of these families declares (package_engine.MAIN_ROUTE_FEATURE): setup installs a .strata tier only for an engine that has it
-    features = ["strata_on_main"] if family in ("cuda", "hip", "sycl") and _reads_strata(exe, folder, shape) else []
+    features = ["strata_on_main"] if family in ("cuda", "hip", "sycl", "vulkan") and _reads_strata(exe, folder, shape) else []
     name = f"{version}-{target}-{family}{LOCAL_SUFFIX}"
     engines = ec.engine_dir(base)
     final = engines / name
@@ -241,7 +241,8 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         manifest = {"schema_version": 2, "id": component_id, "name": component_id, **({"shape": shape} if shape else {}), "version": version, "platform": target,
                     "backend": family, "archs": archs, "min_driver": {}, "build_id": "local:" + str(build.get("source") or "unknown"),
                     "min_runtime": None, "entrypoint": exe.name, "files": entries, "signature": None, "local": True,
-                    "notes": "built on this computer (strata components add-build); not signed by Strata", **({"features": features} if features else {})}
+                    "notes": "built on this computer (strata components add-build); not signed by Strata", **({"features": features} if features else {}),
+                    **({"reads_strata": True} if features and family == "vulkan" else {})}
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         component = ec.read_manifest(staging, component_id)
         ec.verify(component, full=True)
