@@ -1,0 +1,146 @@
+// nc_gdp.comp - the Gated DeltaProduct (P = 3) mixer pieces of ncsy_kernels.hpp; `mode` picks the pass:
+//   0 conv, decode (gdp_conv T == 1): co[c] = silu(sum_j full[j][c] wc[c][j]) with full = (prev 3 rows, proj), and the state shift, one thread a channel
+//   1 conv, T > 1: co[t][c] = silu(sum_j full[t + j][c] wc[c][j]), full = concat(prev [3][C], proj [T][stride])
+//   2 the state shift after mode 1: prev <- the last 3 rows of full
+//   3 prep, decode: the 24 q and 72 k vectors normalized (q also by 128^-0.5) + beta (72) and decay (24) on 6 extra clusters
+//   4 prep, T > 1: the vectors of every token (one cluster each)       5 beta / decay of every token, one thread per (t, 72)
+//   6 scan: the row-decoupled recurrence, one cluster per (head, v-row) over all T tokens, the state row in registers
+//   7 post: u[t][h*64+v] = rms64(out[t][h][:] * silu(z)) * o_norm, z = proj[t][16896 + h*64 + v]
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uint64_t proj, prev, wc, co, Alog, dtb, qn, kn, beta, decay, S, out_;
+    int T, C, proj_stride, mode;
+} p;
+
+float silu(float a) { return a / (1.0 + exp(-a)); }
+float softplus20(float a) { return a > 20.0 ? a : log(1.0 + exp(min(a, 20.0))); }
+
+void prep_vec(int t, int r, int l, uint64_t cot) {
+    const uint64_t src = r < 24 ? cot + uint64_t(r * 128) * 4u : cot + uint64_t(3072 + (r - 24) * 128) * 4u;
+    float x[8];
+    float ss = 0.0;
+    for (int e = 0; e < 8; ++e) { x[e] = F32(src).v[l + 16 * e]; ss += x[e] * x[e]; }
+    ss = NC_RED16(ss);
+    float sc = inversesqrt(ss + 1e-6);
+    uint64_t dst;
+    if (r < 24) { sc *= 0.08838834764831845; dst = p.qn + (uint64_t(t) * 24u + uint64_t(r)) * 512u; }
+    else dst = p.kn + (uint64_t(t) * 72u + uint64_t(r - 24)) * 512u;
+    for (int e = 0; e < 8; ++e) F32(dst).v[l + 16 * e] = x[e] * sc;
+}
+
+void main() {
+    const int mode = p.mode;
+    const int C = p.C, T = p.T, ps = p.proj_stride;
+    const uint gid = gl_GlobalInvocationID.x;
+    const uint nthr = gl_NumWorkGroups.x * 64u;
+    const int l = NC_LANE;
+    if (mode == 0) {
+        for (uint c = gid; c < uint(C); c += nthr) {
+            const float p0 = F32(p.prev).v[c], p1 = F32(p.prev).v[uint(C) + c], p2 = F32(p.prev).v[2u * uint(C) + c], x = F32(p.proj).v[c];
+            const uint64_t w = p.wc + uint64_t(c) * 8u;
+            const float acc = p0 * bf16f(u16_at(w)) + p1 * bf16f(u16_at(w + 2u)) + p2 * bf16f(u16_at(w + 4u)) + x * bf16f(u16_at(w + 6u));
+            F32(p.co).v[c] = silu(acc);
+            F32(p.prev).v[c] = p1;
+            F32(p.prev).v[uint(C) + c] = p2;
+            F32(p.prev).v[2u * uint(C) + c] = x;
+        }
+    } else if (mode == 1) {
+        const uint n = uint(T) * uint(C);
+        for (uint i = gid; i < n; i += nthr) {
+            const int t = int(i / uint(C)), c = int(i % uint(C));
+            float acc = 0.0;
+            [[unroll]] for (int j = 0; j < 4; ++j) {
+                const int r = t + j;
+                const float v = r < 3 ? F32(p.prev).v[uint(r) * uint(C) + uint(c)] : F32(p.proj).v[uint(r - 3) * uint(ps) + uint(c)];
+                acc += v * bf16f(u16_at(p.wc + uint64_t(c) * 8u + uint64_t(2 * j)));
+            }
+            F32(p.co).v[i] = silu(acc);
+        }
+    } else if (mode == 2) {
+        for (uint c = gid; c < uint(C); c += nthr) {
+            float nv[3];
+            for (int r = 0; r < 3; ++r) {
+                const int fr = T + r;
+                nv[r] = fr < 3 ? F32(p.prev).v[uint(fr) * uint(C) + c] : F32(p.proj).v[uint(fr - 3) * uint(ps) + c];
+            }
+            for (int r = 0; r < 3; ++r) F32(p.prev).v[uint(r) * uint(C) + c] = nv[r];
+        }
+    } else if (mode == 3) {
+        const uint v = gid >> 4;
+        if (v >= 96u + 6u) return;
+        if (v >= 96u) {
+            const int i = int(v - 96u) * 16 + l;
+            if (i < 72) F32(p.beta).v[i] = 1.0 / (1.0 + exp(-F32(p.proj).v[18456 + i]));
+            else {
+                const int r = i - 72;
+                const float a = F32(p.proj).v[18432 + r] + F32(p.dtb).v[r];
+                F32(p.decay).v[r] = exp(-exp(F32(p.Alog).v[r]) * softplus20(a));
+            }
+            return;
+        }
+        prep_vec(0, int(v), l, p.co);
+    } else if (mode == 4) {
+        const uint v = gid >> 4;
+        if (v >= uint(T) * 96u) return;
+        const int t = int(v / 96u), r = int(v % 96u);
+        prep_vec(t, r, l, p.co + uint64_t(t) * 16896u * 4u);
+    } else if (mode == 5) {
+        const uint n = uint(T) * 72u;
+        for (uint i = gid; i < n; i += nthr) {
+            const int t = int(i / 72u), r = int(i % 72u);
+            const float b = F32(p.proj).v[uint(t) * uint(ps) + 18456u + uint(r)];
+            F32(p.beta).v[i] = 1.0 / (1.0 + exp(-b));
+            if (r < 24) {
+                const float a = F32(p.proj).v[uint(t) * uint(ps) + 18432u + uint(r)] + F32(p.dtb).v[r];
+                F32(p.decay).v[uint(t) * 24u + uint(r)] = exp(-exp(F32(p.Alog).v[r]) * softplus20(a));
+            }
+        }
+    } else if (mode == 6) {
+        const int row = int(gid >> 4);
+        if (row >= 24 * 64) return;
+        const int hh = row >> 6, v = row & 63;
+        const uint64_t Sr = p.S + uint64_t(row) * 512u;
+        float s[8];
+        for (int e = 0; e < 8; ++e) s[e] = F32(Sr).v[l + 16 * e];
+        for (int t = 0; t < T; ++t) {
+            const float dc = F32(p.decay).v[t * 24 + hh];
+            for (int e = 0; e < 8; ++e) s[e] *= dc;
+            const uint64_t kt = p.kn + (uint64_t(t) * 72u + uint64_t(hh * 3)) * 512u;
+            [[unroll]] for (int pp = 0; pp < 3; ++pp) {
+                float pred = 0.0;
+                for (int e = 0; e < 8; ++e) pred += s[e] * F32(kt).v[pp * 128 + l + 16 * e];
+                pred = NC_RED16(pred);
+                const float vp = F32(p.co).v[uint(t) * 16896u + 12288u + uint((hh * 3 + pp) * 64 + v)];
+                const float bt = F32(p.beta).v[t * 72 + hh * 3 + pp];
+                const float dlt = (vp - pred) * bt;
+                for (int e = 0; e < 8; ++e) s[e] += dlt * F32(kt).v[pp * 128 + l + 16 * e];
+            }
+            const uint64_t qt = p.qn + (uint64_t(t) * 24u + uint64_t(hh)) * 512u;
+            float o = 0.0;
+            for (int e = 0; e < 8; ++e) o += s[e] * F32(qt).v[l + 16 * e];
+            o = NC_RED16(o);
+            if (l == 0) F32(p.out_).v[(t * 24 + hh) * 64 + v] = o;
+        }
+        for (int e = 0; e < 8; ++e) F32(Sr).v[l + 16 * e] = s[e];
+    } else {
+        const uint v = gid >> 4;
+        if (v >= uint(T) * 24u) return;
+        const int t = int(v / 24u), hh = int(v % 24u);
+        float x[4];
+        float ss = 0.0;
+        for (int e = 0; e < 4; ++e) {
+            const int d = l + 16 * e;
+            const float z = F32(p.proj).v[uint(t) * uint(ps) + 16896u + uint(hh * 64 + d)];
+            x[e] = F32(p.S).v[v * 64u + uint(d)] * (z / (1.0 + exp(-z)));   // S = the scan output here
+            ss += x[e] * x[e];
+        }
+        ss = NC_RED16(ss);
+        const float inv = inversesqrt(ss * (1.0 / 64.0) + 1e-5);
+        for (int e = 0; e < 4; ++e) {
+            const int d = l + 16 * e;
+            F32(p.out_).v[uint(t) * 1536u + uint(hh * 64 + d)] = x[e] * inv * F32(p.wc).v[hh * 64 + d];   // wc = o_norm here
+        }
+    }
+}

@@ -1,0 +1,117 @@
+// nc_multi.comp - the routed experts of one decode token: a batched one-row product over up to 20 items with their own weights / codec
+// (ncsy gemv_multi -> gemv_multi_lcr<4>): item i: y_i[n] = W_i[n] . x_i (N, K shared by the items of one launch, K % 256 == 0).
+// One 16-lane cluster per 4 consecutive rows of an item; E8P / S3_K / MXFP4 are read lane-contiguously (lane l owns weights
+// [16 l, 16 l + 16) of each 256-step: 16/64-bit loads, the 16 activations loaded once a step for the 4 rows); other codecs per element.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+struct Item { uint64_t W; uint64_t x; uint64_t y; int code; int pad; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer Items { Item it[]; };
+layout(push_constant) uniform P {
+    uint64_t items, e8p, d255;
+    int nitems, N, K, lc;   // lc 0: every codec per element (expert slabs whose w2_off is not 8-byte aligned)
+} p;
+
+float step_lc(int code, uint64_t W, int N, int K, int n, int i, float xv[16], int l) {
+    if (code == C_E8P) {
+        const uint64_t bp = W + (uint64_t(n) * uint64_t(K >> 8) + uint64_t(i)) * 70u;
+        const float eff = half_at(bp) * DIV255(p.d255, u8_at(bp + uint(2 + (l >> 2))));
+        const uint b0 = u16_at(bp + uint(6 + 4 * l)), b1 = u16_at(bp + uint(6 + 4 * l + 2));
+        const uvec2 m0 = U32x2(p.e8p + uint64_t((b0 & 255u) * 8u)).v[0], m1 = U32x2(p.e8p + uint64_t((b1 & 255u) * 8u)).v[0];
+        const uint s0 = b0 >> 8, s1 = b1 >> 8;
+        float s = 0.0;
+        [[unroll]] for (int k = 0; k < 8; ++k) {
+            const uint mm0 = ((k < 4 ? m0.x : m0.y) >> (8 * (k & 3))) & 255u;
+            const uint mm1 = ((k < 4 ? m1.x : m1.y) >> (8 * (k & 3))) & 255u;
+            s += float(mm0) * xsign(xv[k], (s0 >> k) & 1u);
+            s += float(mm1) * xsign(xv[8 + k], (s1 >> k) & 1u);
+        }
+        return s * eff;
+    }
+    if (code == C_S3K) {
+        const uint64_t bp = W + (uint64_t(n) * uint64_t(K >> 8) + uint64_t(i)) * 102u;
+        const float eff = half_at(bp) * DIV255(p.d255, u8_at(bp + uint(2 + (l >> 2))));
+        const uint64_t pl = bp + 6u;
+        const uint L = u16_at(pl + uint(4 * l)) | (u16_at(pl + uint(4 * l + 2)) << 16);
+        const uint H = u16_at(pl + uint(64 + 2 * l));
+        float s = 0.0, sx = 0.0;
+        [[unroll]] for (int m = 0; m < 16; ++m) {
+            const uint q = ((L >> (2 * m)) & 3u) | (((H >> m) & 1u) << 2);
+            s += float(q) * xv[m];
+            sx += xv[m];
+        }
+        return (s - 3.5 * sx) * eff;
+    }
+    // C_MXFP4
+    const uint64_t wr = W + uint64_t(n) * uint64_t(K >> 1);
+    const uint64_t sr = W + uint64_t(N) * uint64_t(K >> 1) + uint64_t(n) * uint64_t(K >> 5);
+    const int k = (i << 8) + 16 * l;
+    const uvec2 wv = U32x2(wr + uint64_t(k >> 1)).v[0];
+    const float sc = ue8m0(u8_at(sr + uint(k >> 5))) * 16384.0;
+    float s = 0.0;
+    [[unroll]] for (int j = 0; j < 16; ++j) {
+        const uint nb = ((j < 8 ? wv.x : wv.y) >> (4 * (j & 7))) & 15u;
+        s += mx_half(nb) * xv[j];
+    }
+    return s * sc;
+}
+
+// one row of the generic codecs (ncsy dot_row1, one part)
+float dot_row1(int code, uint64_t W, int N, int K, int n, uint64_t x, int l) {
+    float acc = 0.0;
+    if (code >= 2 && code <= 8) {
+        const int BS = sb_bytes(code);
+        const int nsb = K >> 8;
+        const uint64_t rp = W + uint64_t(n) * uint64_t(nsb * BS);
+        for (int i = 0; i < nsb; ++i) {
+            const uint64_t bp = rp + uint64_t(i * BS);
+            const float D = half_at(bp);
+            for (int j = 0; j < 16; ++j) {
+                const int t = l + 16 * j;
+                const float eff = D * DIV255(p.d255, u8_at(bp + uint(2 + (j >> 2))));
+                acc += sb_weight(code, bp + 6u, t, eff, p.e8p) * F32(x).v[(i << 8) + t];
+            }
+        }
+    } else if (code == C_MXFP4) {
+        const uint64_t wr = W + uint64_t(n) * uint64_t(K >> 1);
+        const uint64_t sr = W + uint64_t(N) * uint64_t(K >> 1) + uint64_t(n) * uint64_t(K >> 5);
+        for (int k0 = 0; k0 < K; k0 += 32) {
+            const int k = k0 + l * 2;
+            const uint byte = u8_at(wr + uint(k >> 1));
+            const float sc = ue8m0(u8_at(sr + uint(k0 >> 5)));
+            acc += (mx_lut(byte & 15u) * F32(x).v[k] + mx_lut(byte >> 4) * F32(x).v[k + 1]) * sc;
+        }
+    } else if (code == C_BF16) {
+        for (int k0 = 0; k0 < K; k0 += 16) acc += bf16f(u16_at(W + (uint64_t(n) * uint64_t(K) + uint64_t(k0 + l)) * 2u)) * F32(x).v[k0 + l];
+    } else {
+        for (int k0 = 0; k0 < K; k0 += 16) acc += F32(W + (uint64_t(n) * uint64_t(K)) * 4u).v[k0 + l] * F32(x).v[k0 + l];
+    }
+    return acc;
+}
+
+void main() {
+    const int l = NC_LANE;
+    const int N = p.N, K = p.K;
+    const uint gpi = uint(N / 4);
+    const uint g = gl_GlobalInvocationID.x >> 4;
+    if (g >= uint(p.nitems) * gpi) return;
+    const int idx = int(g / gpi);
+    const int n0 = int(g % gpi) * 4;
+    const Item m = Items(p.items).it[idx];
+    float acc[4] = float[4](0, 0, 0, 0);
+    if (p.lc != 0 && (m.code == C_E8P || m.code == C_S3K || m.code == C_MXFP4)) {
+        const int nsb = K >> 8;
+        for (int i = 0; i < nsb; ++i) {
+            const uint64_t xa = m.x + (uint64_t(i << 8) + uint64_t(16 * l)) * 4u;
+            const vec4 a = F32x4(xa).v[0], b = F32x4(xa).v[1], c = F32x4(xa).v[2], d = F32x4(xa).v[3];
+            const float xv[16] = float[16](a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w);
+            [[unroll]] for (int r = 0; r < 4; ++r) acc[r] += step_lc(m.code, m.W, N, K, n0 + r, i, xv, l);
+        }
+    } else {
+        for (int r = 0; r < 4; ++r) acc[r] = dot_row1(m.code, m.W, N, K, n0 + r, m.x, l);
+    }
+    [[unroll]] for (int r = 0; r < 4; ++r) {
+        const float s = NC_RED16(acc[r]);
+        if (l == 0) F32(m.y).v[n0 + r] = s;
+    }
+}

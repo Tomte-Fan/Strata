@@ -1,0 +1,29 @@
+// nc_embed.comp - embedding rows (ncsy embed_rows): out[t][k] = decode(W[ids[t]][k]) for the superblock codecs and BF16; the engine
+// applies the FWHT afterwards when the table stores rotated rows.  One thread per element, grid-stride.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t W, ids, out_, e8p, d255;
+    uint n;
+    int K, code, pad;
+} p;
+
+void main() {
+    const uint stride = gl_NumWorkGroups.x * 256u;
+    const int K = p.K, code = p.code;
+    for (uint i = gl_GlobalInvocationID.x; i < p.n; i += stride) {
+        const int t = int(i / uint(K)), k = int(i % uint(K));
+        const uint64_t row = uint64_t(uint(I32(p.ids).v[t]));
+        if (code >= 2 && code <= 8) {
+            const int BS = sb_bytes(code);
+            const int nsb = K >> 8;
+            const uint64_t bp = p.W + (row * uint64_t(nsb) + uint64_t(k >> 8)) * uint64_t(BS);
+            const int tt = k & 255;
+            const float eff = half_at(bp) * DIV255(p.d255, u8_at(bp + uint(2 + (tt >> 6))));
+            F32(p.out_).v[i] = sb_weight(code, bp + 6u, tt, eff, p.e8p);
+        } else {
+            F32(p.out_).v[i] = bf16f(u16_at(p.W + (row * uint64_t(K) + uint64_t(k)) * 2u));
+        }
+    }
+}
