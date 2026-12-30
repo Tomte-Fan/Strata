@@ -28,6 +28,8 @@ namespace ncvk {
 struct ServeOpts {
     bool prefix_cache = true;
     int max_ckpts = 8;
+    std::string vision;       // the Vision pack (--vision): the engine reads pictures
+    bool vision_cpu = false;  // --vision-mode cpu: on the processor, else on the card
 };
 
 // returns the process exit code

@@ -1,0 +1,81 @@
+// nc_vis_attn.comp - the picture encoder's attention (Pixtral: 16 heads of 128, every patch sees every patch):
+//   out[p][h] = sum_j softmax_j(scale * q[p][h] . k[j][h]) v[j][h]      q, k, v, out: FP32 [n][16 * 128], q and k already rotated
+// A work-group is 64 patches of one head.  The keys and values go through shared memory 32 at a time as FP16; the scores and the sums are
+// FP32.  The softmax runs along: the largest score so far is kept, and the sums are scaled down when a larger one comes.
+// D2 1: the scores with VK_VALVE_shader_mixed_float_dot_product (FP16 pairs summed in FP32), as nc_mm_d2.comp.
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#if D2
+#extension GL_EXT_spirv_intrinsics : require
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2_mix(f16vec2 a, f16vec2 b, float acc);
+#endif
+
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P { uint64_t q, k, v, o; int n; float scale; } p;
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v; };
+
+const uint NK = 32u;
+shared f16vec4 ks[NK][32], vs[NK][32];
+
+uint64_t at(uint64_t b, uint row, uint i) { return b + (uint64_t(row) * 2048ul + uint64_t(gl_WorkGroupID.y * 128u + i * 4u)) * 4ul; }
+
+void main() {
+    const uint n = uint(p.n), me = gl_LocalInvocationIndex, row = gl_WorkGroupID.x * 64u + me;
+    const bool live = row < n;
+    f16vec4 qv[32];
+    vec4 acc[32];
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+        qv[i] = live ? f16vec4(V4(at(p.q, row, i)).v) : f16vec4(0.0hf);
+        acc[i] = vec4(0.0);
+    }
+    float top = -1e30, sum = 0.0;
+    for (uint j0 = 0u; j0 < n; j0 += NK) {
+        for (uint l = me; l < NK * 32u; l += 64u) {
+            const uint j = l >> 5u, i = l & 31u;
+            if (j0 + j < n) {
+                ks[j][i] = f16vec4(V4(at(p.k, j0 + j, i)).v);
+                vs[j][i] = f16vec4(V4(at(p.v, j0 + j, i)).v);
+            }
+        }
+        barrier();
+        if (live) {
+            const uint nk = min(NK, n - j0);
+            float s[NK];
+            float big = top;
+            for (uint j = 0u; j < nk; ++j) {
+                float a = 0.0;
+                [[unroll]] for (uint i = 0u; i < 32u; ++i) {
+                    const f16vec4 kv = ks[j][i];
+#if D2
+                    a = fdot2_mix(qv[i].xy, kv.xy, a);
+                    a = fdot2_mix(qv[i].zw, kv.zw, a);
+#else
+                    a += dot(vec4(qv[i]), vec4(kv));
+#endif
+                }
+                s[j] = a * p.scale;
+                big = max(big, s[j]);
+            }
+            const float f = exp(top - big);
+            top = big;
+            sum *= f;
+            [[unroll]] for (uint i = 0u; i < 32u; ++i) acc[i] *= f;
+            for (uint j = 0u; j < nk; ++j) {
+                const float w = exp(s[j] - big);
+                sum += w;
+                [[unroll]] for (uint i = 0u; i < 32u; ++i) acc[i] += w * vec4(vs[j][i]);
+            }
+        }
+        barrier();
+    }
+    if (live) {
+        const float inv = 1.0 / sum;
+        [[unroll]] for (uint i = 0u; i < 32u; ++i) V4(at(p.o, row, i)).v = acc[i] * inv;
+    }
+}
