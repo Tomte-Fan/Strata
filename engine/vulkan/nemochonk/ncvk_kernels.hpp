@@ -84,7 +84,8 @@ bool mm_ok();
 // dense Y[T][N] = X[T][K] . W[N][K]^T for S8R / BF16 (K % 32 == 0); false: not taken (the caller uses gemv)
 bool mm_dense(Stream q, int code, const uint8_t* W, int N, int K, const float* X, float* Y, int T);
 // grouped: tiles of <= 64 rows sharing one codec (E8P, S3_K or MXFP4)
-void mm_grouped(Stream q, int code, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap);
+int mm_bucket(int nrows);  // the tile size of nrows rows: 0 (16), 1 (32), 2 (64)
+void mm_grouped(Stream q, int code, int bucket, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap);
 void gemm_grouped(Stream q, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap);
 void fwht128(Stream q, float* X, size_t nblocks, uint32_t row_mask = 0xFFFFFFFFu, int blocks_per_row = 1);
 void fwht128_flagged(Stream q, float* X, int nrows, int blocks_per_row, const uint8_t* flag);

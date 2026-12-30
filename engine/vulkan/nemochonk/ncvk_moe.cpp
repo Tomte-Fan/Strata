@@ -257,7 +257,7 @@ void Engine::moe_layer(int lid, int Tn) {
             r_re[r] = static_cast<int>(rows_all.size());
             r_t1e[r] = static_cast<int>(t1.size());
             if (use_mm) {  // one launch per codec: the round's tiles sorted by codec (stable: the rows keep their order)
-                auto by_code = [](const Tile& a, const Tile& b) { return a.code < b.code; };
+                auto by_code = [](const Tile& a, const Tile& b) { return a.code != b.code ? a.code < b.code : mm_bucket(a.nrows) > mm_bucket(b.nrows); };
                 std::stable_sort(t1.begin() + r_t1b[r], t1.end(), by_code);
                 std::stable_sort(t2.begin() + r_t1b[r], t2.end(), by_code);
             }
@@ -293,9 +293,9 @@ void Engine::moe_layer(int lid, int Tn) {
                 if (!use_mm) { gemm_grouped(q, dev + b, e - b, N, K, X, Y, ymap); return; }
                 for (int i = b; i < e;) {
                     int j = i;
-                    while (j < e && host[j].code == host[i].code) ++j;
+                    while (j < e && host[j].code == host[i].code && mm_bucket(host[j].nrows) == mm_bucket(host[i].nrows)) ++j;
                     const int c = host[i].code;
-                    if (c == C_E8P || c == C_S3K || c == C_MXFP4) mm_grouped(q, c, dev + i, j - i, N, K, X, Y, ymap);
+                    if (c == C_E8P || c == C_S3K || c == C_MXFP4) mm_grouped(q, c, mm_bucket(host[i].nrows), dev + i, j - i, N, K, X, Y, ymap);
                     else throw std::runtime_error("expert codec " + std::to_string(c) + " has no matrix-core prompt path (NCVK_NO_MM=1 runs it)");
                     i = j;
                 }
