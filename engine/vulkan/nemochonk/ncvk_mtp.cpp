@@ -282,6 +282,8 @@ bool mtp_load(Engine& E, const std::string& path) {
         const bool closed = gs >= 0 ? gs != 0 : m.cw0[2] / m.cw0[1] > m.gate_ratio;
         m.gain = m.gain_start = closed ? -1.0 : 0.0;
     }
+    if (const char* e = std::getenv("NCVK_MTP_REOPEN")) m.reopen = std::atof(e);
+    m.robust = envi("NCVK_MTP_ROBUST", 1) != 0;
     m.adapt = envi("NCVK_MTP_ADAPT", 1);
     m.times = envi("NCVK_MTP_TIMES", 0) != 0;
     m.max_depth = std::max(1, std::min(MtpState::kMaxDepth, envi("NCVK_MTP_DEPTH", m.max_depth)));
@@ -665,6 +667,14 @@ void mtp_card_table(MtpState& m, const char* dev_name, bool lossy) {
 
 bool MtpState::gate_closed() const { return gate_on && gain < 0.0 && win_ratio() > gate_ratio; }
 
+void MtpState::new_request() {
+    if (reopen <= 0.0 || !gate_closed() || closed_run < 64) return;
+    gain = reopen;
+    explore = 0;
+    for (int T = 2; T <= 8; ++T) cw[T] = 0.0;  // the window times too: the table's, scaled by the measured plain step
+    closed_run = 0;
+}
+
 int MtpState::choose_k(const float* prob, int n) const {
     // the measured times scale the ones not measured yet (another card, another context)
     double scale = 1.0;
@@ -706,6 +716,14 @@ double MtpState::win_ratio() const {
 
 void MtpState::note_window(int T, double ms, double w) {
     if (T < 1 || T > 8) return;
+    if (robust && T > 1) {
+        // the first window of a server start, or after the draft-step weights came back from their loan, misses most of its experts and can take
+        // several times its usual time.  Taken as it was, one such reading holds win_ratio() over gate_ratio for 28 to 44 windows (40 to 150 ms), and
+        // a closed gate measures few of them.  So a size starts from the card's table and one reading counts for at most 1.5 times the estimate
+        const double est = cw[T] > 0 ? cw[T] : cw0[T] * (cw[1] > 0 ? cw[1] / cw0[1] : 1.0);
+        cw[T] = (1.0 - w) * est + w * std::min(ms, 1.5 * est);
+        return;
+    }
     cw[T] = cw[T] > 0 ? (1.0 - w) * cw[T] + w * ms : ms;
 }
 

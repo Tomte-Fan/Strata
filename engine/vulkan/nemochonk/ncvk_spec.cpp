@@ -282,6 +282,7 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
                (E.lg[Engine::kLoanDraftStep].cache ? (++m->gated % m->loan_explore) != 0 : (++m->gated & ((8u << m->explore) - 1u)) != 0)) {
         k = 0;  // drafting has cost more than it saved lately: a plain step (every 8th, 16th or 32nd cycle still drafts: MtpState::explore)
         ++st.mtp_gated;
+        ++m->closed_run;
         gated_now = true;
     } else if (m && max_win > 0) {
         // DMTP-5: the chain on the card, cut on the host at the first draft below dcut (or EOS): the drafts of a step-by-step chain.
@@ -384,6 +385,7 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     if (used_mtp) {
         const double g = (n_acc + 1) * m->plain_ms() - 1e3 * (tp - td0);
         m->gain = 0.9 * m->gain + 0.1 * g;
+        if (!m->gate_closed()) m->closed_run = 0;
         if (exploring) m->explore = g < 0 ? std::min(2, m->explore + 1) : 0;
     }
     ++st.win_n[T];
