@@ -1,0 +1,909 @@
+// ncvk_engine.cpp - see ncvk_engine.hpp (a port of engine/src/nemochonk/sycl/ncsy/ncsy_engine.cpp)
+#include "ncvk_engine.hpp"
+
+#include "strata/gpu/vulkan.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <cmath>
+#include <numeric>
+
+#include "ncx_pack.hpp"
+
+namespace ncvk {
+
+static double sigm(double x) { return 1.0 / (1.0 + std::exp(-x)); }
+
+static float rd_half(const uint8_t* p) {
+    const uint16_t h = static_cast<uint16_t>(p[0] | (p[1] << 8));
+    const uint32_t s = (h >> 15) & 1u, e = (h >> 10) & 31u, m = h & 1023u;
+    float v;
+    if (e == 0) v = std::ldexp(static_cast<float>(m), -24);
+    else if (e == 31) v = m ? NAN : INFINITY;
+    else v = std::ldexp(static_cast<float>(m | 1024u), static_cast<int>(e) - 25);
+    return s ? -v : v;
+}
+static float div255(uint8_t u) { return static_cast<float>(static_cast<double>(u) / 255.0); }
+// round to nearest even fp16 bits (the sycl::half conversion of the SYCL engine)
+static uint16_t f32_to_f16(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t e = static_cast<int32_t>((x >> 23) & 255u) - 127 + 15;
+    uint32_t m = x & 0x7FFFFFu;
+    if (((x >> 23) & 255u) == 255u) return static_cast<uint16_t>(sign | 0x7C00u | (m ? 0x200u : 0u));
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return static_cast<uint16_t>(sign);
+        m |= 0x800000u;
+        const int shift = 14 - e;
+        uint32_t r = m >> shift;
+        const uint32_t rem = m & ((1u << shift) - 1u), half = 1u << (shift - 1);
+        if (rem > half || (rem == half && (r & 1u))) ++r;
+        return static_cast<uint16_t>(sign | r);
+    }
+    uint32_t r = (static_cast<uint32_t>(e) << 10) | (m >> 13);
+    const uint32_t rem = m & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (r & 1u))) ++r;
+    return static_cast<uint16_t>(sign | r);
+}
+
+Engine::Engine() {
+    if (gpu::stream_create(&q.s) != gpu::kSuccess || gpu::stream_create(&qc.s) != gpu::kSuccess)
+        throw std::runtime_error("no Vulkan device (stream creation failed)");
+    for (auto& e : ev_flush) if (gpu::event_create(&e) != gpu::kSuccess) throw std::runtime_error("event creation failed");
+    // expert copies on a copy (SDMA) queue of their own: 27 GB/s from pinned memory there, ~10 on the compute queue (RX 7900 XTX)
+    if (!std::getenv("NCVK_COPY_ON_COMPUTE")) gpu::vulkan::stream_own_queue(qc.s);
+    if (gpu::event_create(&ev_dec) != gpu::kSuccess || gpu::event_create(&ev_dec) != gpu::kSuccess) throw std::runtime_error("event creation failed");
+}
+
+// S8_K superblocks [fp16 D][4 x u8 group scale][256 x int8] -> int8 [N][K] followed by fp16 group scales [N][K/64] (D * scale / 255)
+static void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
+    const int nsb = K >> 8;
+    int8_t* wq = reinterpret_cast<int8_t*>(dst);
+    uint16_t* sc = reinterpret_cast<uint16_t*>(dst + static_cast<size_t>(N) * K);
+    const int nth = static_cast<int>(std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
+    std::vector<std::thread> th;
+    for (int ti = 0; ti < nth; ++ti) {
+        th.emplace_back([=]() {
+            for (int n = ti; n < N; n += nth) {
+                for (int i = 0; i < nsb; ++i) {
+                    const uint8_t* bp = src + (static_cast<size_t>(n) * nsb + i) * 262;
+                    const float D = rd_half(bp);
+                    std::memcpy(wq + static_cast<size_t>(n) * K + static_cast<size_t>(i) * 256, bp + 6, 256);
+                    for (int g = 0; g < 4; ++g) {
+                        const float eff = D * (div255(bp[2 + g]));
+                        sc[static_cast<size_t>(n) * (K >> 6) + i * 4 + g] = f32_to_f16(eff);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& t : th) t.join();
+}
+
+void Engine::load(const Opts& op) {
+    o = op;
+    CH = o.chunk;
+    if (!mf.open(o.pack)) throw std::runtime_error("cannot open pack " + o.pack);
+    if (std::memcmp(mf.p, "STRATA\0\1", 8) != 0) throw std::runtime_error("not a .strata pack");
+    for (int i = 0; i < 6; ++i) {
+        std::memcpy(&sec[i][0], mf.p + 0x20 + 64 * i, 8);
+        std::memcpy(&sec[i][1], mf.p + 0x20 + 64 * i + 8, 8);
+    }
+    // index: from the pack's own manifest (Section 0), or from a flat text index (dev: make_idx.py) when --idx is given
+    if (o.idx.empty()) {
+        ncx::Pack pk;
+        std::string err;
+        if (!pk.open(o.pack, err)) throw std::runtime_error("pack: " + err);
+        lids = pk.layer_ids;
+        moe_lids = pk.moe_ids;
+        for (auto& pt : pk.tensors) {
+            Tensor t;
+            t.name = pt.name;
+            t.code = code_of(pt.fmt);
+            t.rows = pt.shape.size() >= 2 ? static_cast<int>(pt.shape[0]) : 1;
+            t.cols = pt.shape.empty() ? 0 : static_cast<int>(pt.shape.back());
+            t.off = pt.off - sec[1][0];
+            t.bytes = pt.bytes;
+            t.fwht = pt.fwht;
+            t.host = mf.p + sec[1][0] + t.off;
+            tens[t.name] = t;
+        }
+        prior.resize(pk.experts.size());
+        for (size_t i = 0; i < pk.experts.size(); ++i) prior[i] = pk.experts[i].p_hit;
+        manifest_text = pk.manifest_text;
+        pk.close();
+    } else {
+        std::ifstream f(o.idx);
+        if (!f) throw std::runtime_error("cannot open idx " + o.idx);
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.size() < 3) continue;
+            std::istringstream ss(line.substr(2));
+            if (line[0] == 'L') { int l; ss >> l; lids.push_back(l); }
+            else if (line[0] == 'M') { int l; ss >> l; moe_lids.push_back(l); }
+            else if (line[0] == 'T') {
+                Tensor t;
+                std::string fmt;
+                int fw;
+                ss >> t.name >> fmt >> t.rows >> t.cols >> t.off >> t.bytes >> fw;
+                t.code = code_of(fmt);
+                t.fwht = fw != 0;
+                t.host = mf.p + sec[1][0] + t.off;
+                tens[t.name] = t;
+            }
+        }
+    }
+    sec4 = mf.p + sec[4][0];
+    if (sec[3][1] >= 14336 * 32) {
+        ents.resize(14336);
+        std::memcpy(ents.data(), mf.p + sec[3][0], 14336 * 32);
+    }
+    if (prior.size() != ents.size()) {  // dev idx path (or no manifest prior): the Section 2 strp_prior_f32 at the start of the section
+        prior.assign(ents.size(), 0.f);
+        if (sec[2][1] >= ents.size() * 4) std::memcpy(prior.data(), mf.p + sec[2][0], ents.size() * 4);
+    }
+    // upload the trunk (everything except what the host reads itself) into one device arena
+    const double t0 = now_s();
+    // S8_K trunk matrices are repacked while they are uploaded (int8 [N][K] + fp16 group scales: 16-byte aligned loads in the decode GEMV)
+    if (!std::getenv("NCVK_NO_S8R")) {
+        for (auto& kv : tens) {
+            Tensor& t = kv.second;
+            if (t.code == C_S8K && kv.first != "tok_embeddings.weight" && t.rows > 0 && t.cols % 256 == 0) {
+                t.repack = true;
+                t.code = C_S8R;
+                t.bytes = mat_bytes(C_S8R, static_cast<size_t>(t.rows), static_cast<size_t>(t.cols));
+            }
+        }
+    }
+    // the token embedding table stays in pinned RAM (a token reads one row of it: 4 KiB over PCIe); its VRAM goes to the expert pool.
+    // NCVK_EMBED_VRAM=1 keeps it on the card.
+    const bool embed_host = !std::getenv("NCVK_EMBED_VRAM") && tens.count("tok_embeddings.weight");
+    if (embed_host) {
+        Tensor& t = tens.at("tok_embeddings.weight");
+        uint8_t* h = halloc<uint8_t>(t.bytes);
+        if (!h) throw std::runtime_error("pinned allocation for the token embeddings failed");
+        std::memcpy(h, t.host, t.bytes);
+        t.dev = h;
+        std::fprintf(stderr, "[ncvk] token embeddings in pinned RAM (%.2f GiB)\n", t.bytes / 1073741824.0);
+    }
+    auto on_card = [&](const std::string& name, const Tensor& t) {
+        if (embed_host && name == "tok_embeddings.weight") return false;
+        return t.code != 21 || name == "sq.e8p_tables";
+    };
+    size_t total = 0;
+    for (auto& kv : tens) if (on_card(kv.first, kv.second)) total += (kv.second.bytes + 255) & ~size_t(255);
+    uint8_t* arena = dalloc<uint8_t>(total);
+    trunk_bytes = total;
+    size_t cur_off = 0;
+    for (auto& kv : tens) {
+        Tensor& t = kv.second;
+        if (!on_card(kv.first, t)) continue;
+        t.dev = arena + cur_off;
+        cur_off += (t.bytes + 255) & ~size_t(255);
+        std::vector<uint8_t> tmp;
+        const uint8_t* srcp = t.host;
+        if (t.repack) {
+            tmp.resize(t.bytes);
+            repack_s8k(t.host, t.rows, t.cols, tmp.data());
+            srcp = tmp.data();
+        }
+        // copy in <=256 MiB pieces
+        for (uint64_t c = 0; c < t.bytes; c += (256u << 20)) {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(256u << 20, t.bytes - c));
+            q.memcpy(t.dev + c, srcp + c, n);
+        }
+        q.wait();
+    }
+    e8p = tens.at("sq.e8p_tables").dev;
+    init(e8p);
+    std::fprintf(stderr, "[ncvk] trunk %.2f GiB uploaded in %.1fs (%zu tensors)\n", total / 1073741824.0, now_s() - t0, tens.size());
+
+    if (CH <= 0) {
+        // the prompt buffers grow with the chunk (~0.9 MiB a row), and what they take is taken from the expert pool.  A card with little
+        // VRAM (under 14 GiB free here: the 16 GB cards) reads the prompt 1024 rows at a time, every other card 2048.  --chunk / --tmax sets it.
+        //   RX 6900 XT, 2026-12-20, --ctx 32768: 2048 -> 1024 rows gives 3123 -> 3509 resident experts, decode 49.3 -> 51.1 tok/s
+        //     (4096 + 256), 8 chats x 200 50.2 -> 52.3, prompt 1200 -> 971 tok/s (HIP 0.1.85: 380 / 48.8)
+        //   RX 9070 XT, 2026-12-20, the resident experts computed beside the miss copy: 3084 -> 3472 resident experts, 8 chats x 200
+        //     63.3 -> 66.5 tok/s, 4096-token prompt ~1830 -> ~1390 tok/s (HIP from main, gfx1201: 64.2-65.1 / 576-608)
+        const double fgc = free_gib();
+        CH = (fgc > 0 && fgc < 14.0) ? 1024 : 2048;
+    }
+    alloc_state();
+
+    // expert pool
+    exp_dev.assign(28 * 512, nullptr);
+    size_t maxbody = 0;
+    for (auto& e : ents) maxbody = std::max<size_t>(maxbody, e.body_bytes);
+    scratch_bytes = (maxbody + 255) & ~static_cast<size_t>(255);
+    // one block: the decode step's miss ring addresses the slots as base + i * scratch_bytes
+    // a step on a 16 GiB card misses ~70 experts (RX 6900 XT, 8 GiB pool): past the ring's slots a miss is read over PCIe at half the
+    // copy's speed, so a smaller pool gets 128 slots (as HIP's scratch); NCVK_RING_SLOTS sets it.  With the pipelined admissions a step
+    // takes half of the ring: 192 slots there, 128 on a bigger card (RX 9070 XT, 8 chats x 200: 66.3-66.5 with 128 and no pipeline,
+    // 66.8 with 192 and the pipeline, 63.8 with 128 and the pipeline)
+    {
+        const char* rs = std::getenv("NCVK_RING_SLOTS");
+        const double fg0 = free_gib();
+        pipe_wanted = promo_pipe_wanted(fg0);
+        nring = rs ? std::max(kScratch, std::min(512, std::atoi(rs)))
+                   : (fg0 > 0 && fg0 < 14.0 ? (pipe_wanted ? 192 : 128) : (pipe_wanted ? 128 : kScratch));
+        std::fprintf(stderr, "[ncvk] decode miss ring: %d slots of %.2f MiB\n", nring, scratch_bytes / 1048576.0);
+    }
+    scratch[0] = dalloc<uint8_t>(scratch_bytes * static_cast<size_t>(nring));
+    for (int i = 1; i < kScratch; ++i) scratch[i] = scratch[0] + scratch_bytes * i;
+    for (int i = 0; i < kScratch; ++i) if (!(pin[i] = halloc<uint8_t>(scratch_bytes))) throw std::runtime_error("pinned staging allocation failed");
+    tiles_cap = 2 * (static_cast<size_t>(CH) * 10 / 8 + 1100);
+    tiles_d = dalloc<Tile>(tiles_cap);
+    tiles_h = halloc<Tile>(tiles_cap);
+    y1 = dalloc<float>(static_cast<size_t>(CH) * 10 * 4096);
+    xall = dalloc<float>(static_cast<size_t>(CH) * 10 * 768);
+    rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
+    rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
+    pool = new Pool(std::max(2u, std::min(12u, std::thread::hardware_concurrency() / 2)));
+    items_d = dalloc<MultiItem>(20);
+    items_h = halloc<MultiItem>(20);
+    xin10 = dalloc<float>(10 * 768);
+    h10 = dalloc<float>(10 * 4096);
+    {
+        size_t bad_al = 0;
+        for (auto& e : ents) if (e.w2_off % 8) ++bad_al;
+        g_multi_lc = bad_al == 0 && !std::getenv("NCVK_OLD_MULTI");
+        std::fprintf(stderr, "[ncvk] lane-contiguous expert GEMV: %s (slabs with w2_off %% 8 != 0: %zu)\n", g_multi_lc ? "on" : "off", bad_al);
+    }
+    uniform_flags = !ents.empty();
+    for (auto& e : ents) if (e.flags != 3) uniform_flags = false;
+    std::fprintf(stderr, "[ncvk] expert flags uniform (FWHT on w1 and w2): %d\n", uniform_flags ? 1 : 0);
+    double fg = free_gib();
+    double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
+    if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
+    if (o.vram_gib > 0) budget = std::min(budget, o.vram_gib - tracked_bytes / 1073741824.0);
+    std::fprintf(stderr, "[ncvk] VRAM free %.2f GiB after trunk+state+buffers (tracked %.2f GiB); expert pool budget %.2f GiB\n", fg, tracked_bytes / 1073741824.0, budget);
+    if (!ents.empty() && budget > 0.1) {
+        std::vector<int> order(ents.size());
+        std::iota(order.begin(), order.end(), 0);
+        // residency prior: Section 2 strp_prior_f32 [28][512] at the start of the section (Section 3 aux0/aux1 are the w1/w2 byte lengths)
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
+        const size_t chunk_sz = 1u << 30;
+        uint8_t* cur_chunk = nullptr;
+        size_t used = 0, cap = 0;
+        const size_t bud = static_cast<size_t>(budget * 1073741824.0);
+        constexpr size_t kAhead = 32;   // experts asked from the disk before their copy (about 80 MB)
+        for (size_t r = 0; r < std::min(kAhead, order.size()); ++r) map_willneed(sec4 + ents[order[r]].body_off, ents[order[r]].body_bytes);
+        for (size_t r = 0; r < order.size(); ++r) {
+            const int i = order[r];
+            const size_t bb = ents[i].body_bytes;
+            if (pool_bytes + bb > bud) continue;
+            if (r + kAhead < order.size() && pool_bytes + bb * kAhead < bud) map_willneed(sec4 + ents[order[r + kAhead]].body_off, ents[order[r + kAhead]].body_bytes);
+            if (!cur_chunk || used + bb > cap) {
+                cap = std::max(chunk_sz, bb);
+                try { cur_chunk = dalloc<uint8_t>(cap); } catch (...) { break; }
+                used = 0;
+            }
+            exp_dev[i] = cur_chunk + used;
+            used += (bb + 15) & ~static_cast<size_t>(15);  // 16-byte aligned slabs (vector loads in the expert GEMV)
+            pool_bytes += bb;
+            q.memcpy(exp_dev[i], sec4 + ents[i].body_off, bb);
+            ++n_resident;
+            if ((n_resident & 255) == 0) q.wait();
+        }
+        q.wait();
+    }
+    std::fprintf(stderr, "[ncvk] experts resident %d / %zu (%.2f GiB), load done %.1fs\n", n_resident, ents.size(), pool_bytes / 1073741824.0, now_s() - t0);
+    // RAM tier: the non-resident experts, hottest first, in pinned host memory (copied to VRAM straight from there on a miss)
+    exp_host.assign(ents.size(), nullptr);
+    if (!ents.empty()) {
+        double ram_budget = o.ram_gib;
+        if (ram_budget < 0) {
+            // MemAvailable less 8 GiB (the server passes --ram-gib, computed the same way as for the other engines)
+            double avail = 0;
+            if (FILE* f = std::fopen("/proc/meminfo", "r")) {
+                char line[256];
+                while (std::fgets(line, sizeof line, f)) {
+                    unsigned long long kb = 0;
+                    if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) avail = kb / 1048576.0;
+                }
+                std::fclose(f);
+            }
+            ram_budget = avail - 8.0;
+            std::fprintf(stderr, "[ncvk] available RAM %.2f GiB\n", avail);
+        }
+        std::fprintf(stderr, "[ncvk] RAM tier budget %.2f GiB\n", ram_budget);
+        if (ram_budget > 0.1) {
+            std::vector<int> order, res;
+            for (size_t i = 0; i < ents.size(); ++i) (exp_dev[i] ? res : order).push_back(static_cast<int>(i));
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return prior[a] > prior[b]; });
+            // then the VRAM-resident experts, coldest first: a copy in RAM is what lets the decode cache evict one (promote_step)
+            std::stable_sort(res.begin(), res.end(), [&](int a, int b) { return prior[a] < prior[b]; });
+            if (!std::getenv("NCVK_NO_PROMOTE")) order.insert(order.end(), res.begin(), res.end());
+            const size_t bud = static_cast<size_t>(ram_budget * 1073741824.0);
+            const size_t chunk_sz = 256u << 20;
+            uint8_t* cur = nullptr;
+            size_t used = 0, cap = 0;
+            std::vector<std::pair<uint8_t*, int>> todo;
+            for (int i : order) {
+                const size_t bb = ents[i].body_bytes;
+                if (ram_bytes + bb > bud) continue;
+                if (!cur || used + bb > cap) {
+                    cap = std::max(chunk_sz, bb);
+                    cur = halloc<uint8_t>(cap);
+                    if (!cur) break;
+                    used = 0;
+                }
+                exp_host[i] = cur + used;
+                used += (bb + 15) & ~static_cast<size_t>(15);  // 16-byte aligned slabs (vector loads in the expert GEMV)
+                ram_bytes += bb;
+                todo.push_back({exp_host[i], i});
+            }
+            pool->run(static_cast<int>(todo.size()), [&](int k) {
+                const ExpertEntry& e = ents[todo[k].second];
+                map_willneed(sec4 + e.body_off, e.body_bytes);
+                std::memcpy(todo[k].first, sec4 + e.body_off, e.body_bytes);
+            });
+            n_ram = static_cast<int>(todo.size());
+        }
+    }
+    std::fprintf(stderr, "[ncvk] RAM tier: %d experts (%.2f GiB pinned), total load %.1fs\n", n_ram, ram_bytes / 1073741824.0, now_s() - t0);
+    // no-sync decode: possible when every expert is in VRAM or in pinned host RAM (kernels read the pinned slabs over PCIe)
+    async_ok = uniform_flags && !ents.empty() && !std::getenv("NCVK_NO_ASYNC");
+    for (size_t i = 0; async_ok && i < ents.size(); ++i) if (!exp_dev[i] && !exp_host[i]) async_ok = false;
+    if (async_ok) {
+        std::vector<ExpDev> h(ents.size());
+        for (size_t i = 0; i < ents.size(); ++i) {
+            const ExpertEntry& e = ents[i];
+            ExpDev d{};
+            d.ptr = addr(exp_dev[i] ? exp_dev[i] : exp_host[i]);
+            static const int abl = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;
+            if ((abl & 8) && !exp_dev[i]) d.ptr = addr(scratch[0]);  // timing experiment only (wrong output): the pinned-RAM experts read from VRAM instead of over PCIe
+            d.w2_off = e.w2_off;
+            d.w1_code = e.w1_code;
+            d.w2_code = e.w2_code;
+            d.rot1 = ((e.flags & 1) && e.w1_code != C_MXFP4) ? 1 : 0;
+            d.rot2 = ((e.flags & 2) && e.w2_code != C_MXFP4) ? 1 : 0;
+            d.vram = exp_dev[i] ? 1 : 0;
+            d.bytes = e.body_bytes;
+            h[i] = d;
+        }
+        // the directory in pinned host memory: the host rewrites entries between decode steps (promote_step), the expert-prep kernel
+        // reads its 10 entries of a layer over PCIe; NCVK_NO_PROMOTE=1: a device copy, fixed residency
+        if (!std::getenv("NCVK_NO_PROMOTE")) ed_h = halloc<ExpDev>(h.size());
+        if (ed_h) {
+            std::memcpy(ed_h, h.data(), h.size() * sizeof(ExpDev));
+            ed_d = ed_h;
+            init_cache();
+        } else {
+            ed_d = dalloc<ExpDev>(h.size());
+            q.memcpy(ed_d, h.data(), h.size() * sizeof(ExpDev)).wait();
+        }
+        // the step's routed ids [moe layer][10], then the scratch slot each one was copied to (-1: none) [moe layer][10]
+        hist_d = dalloc<int32_t>(moe_lids.size() * 20);
+        hist_h = halloc<int32_t>(moe_lids.size() * 20);
+        q.memset(hist_d, 0xFF, moe_lids.size() * 20 * 4).wait();  // -1: no ring slot
+        ring_ents = dalloc<CopyEnt>(30);  // three an expert: its w1 part, then the two halves of the rest
+        ring_cnt = dalloc<uint32_t>(1);
+        f1_d = dalloc<uint8_t>(32);
+        f2_d = dalloc<uint8_t>(32);
+        promo_pipe = ed_h && nring >= 32 && pipe_wanted;
+        if (promo_pipe) promo_h = halloc<CopyEnt>(moe_lids.size() * 10);
+        ones_d = dalloc<uint8_t>(32);
+        q.memset(ones_d, 1, 32).wait();
+        cnt_d = dalloc<uint32_t>(2);
+        q.memset(cnt_d, 0, 8).wait();
+    }
+    std::fprintf(stderr, "[ncvk] no-sync decode MoE: %s\n", async_ok ? "on (all experts in VRAM or pinned RAM)" : "off");
+}
+
+void Engine::alloc_state() {
+    int gi = 0, di = 0;
+    for (int lid : lids) {
+        const std::string pf = "layers." + std::to_string(lid) + ".";
+        if (has(pf + "attention.w_gdp_in.weight")) gdp_idx[lid] = gi++;
+        else if (has(pf + "attention.wq.weight")) dsa_idx[lid] = di++;
+    }
+    for (int i = 0; i < gi; ++i) {
+        gdp_S.push_back(dalloc<float>(24 * 64 * 128));
+        gdp_prev.push_back(dalloc<float>(3 * 16896));
+    }
+    for (int i = 0; i < di; ++i) {
+        kc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 256));
+        vc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 256));
+        ikc.push_back(dalloc<float>(static_cast<size_t>(o.max_ctx) * 128));
+    }
+    const size_t C = CH;
+    st_a = dalloc<float>(C * 3 * D); st_b = dalloc<float>(C * 3 * D); st_m = dalloc<float>(C * 3 * D);
+    xa = dalloc<float>(C * D); xb = dalloc<float>(C * D); xt = dalloc<float>(C * 4096);
+    proj = dalloc<float>(C * 18528); co = dalloc<float>(C * 16896);
+    qn = dalloc<float>(C * 24 * 128); kn = dalloc<float>(C * 72 * 128); beta = dalloc<float>(C * 72); decay = dalloc<float>(C * 24);
+    gout = dalloc<float>(C * 24 * 64); gu = dalloc<float>(C * 1536);
+    qd = dalloc<float>(C * 4096); ikr = dalloc<float>(C * 128); ato = dalloc<float>(C * 4096);
+    glog = dalloc<float>(C * 512); wts = dalloc<float>(C * 10); zin = dalloc<float>(C * 768);
+    eo = dalloc<float>(C * 10 * 768); zr = dalloc<float>(C * 768); zn = dalloc<float>(C * 768);
+    ur = dalloc<float>(C * 3072); us = dalloc<float>(C * 3072); um = dalloc<float>(C * 3072); uf = dalloc<float>(C * 3072);
+    hbuf = dalloc<float>(C * 12288); xin = dalloc<float>(C * 768); obuf = dalloc<float>(C * 768);
+    emb = dalloc<float>(C * 3072); hfin = dalloc<float>(C * 3072);
+    logits = dalloc<float>(static_cast<size_t>(64) * V);
+    ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
+    am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
+    qin = dalloc<float>(C * 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
+    scores = dalloc<float>(C * static_cast<size_t>(o.max_ctx));
+    dpart = dalloc<float>(16 * 32 * 258);
+    dsc = dalloc<float>(16 * 2048);
+    cur = st_a; alt = st_b;
+    std::fprintf(stderr, "[ncvk] state buffers done, device bytes tracked %.2f GiB (ctx %d, chunk %d)\n", tracked_bytes / 1073741824.0, o.max_ctx, CH);
+    reset();
+}
+
+void Engine::reset() {
+    past = 0;
+    for (auto p : gdp_S) q.memset(p, 0, 24 * 64 * 128 * 4);
+    for (auto p : gdp_prev) q.memset(p, 0, 3 * 16896 * 4);
+    q.wait();
+}
+
+uint8_t* Engine::expert_slab(int slot, int e, const ExpertEntry*& en, int scratch_slot) {
+    const int i = slot * 512 + e;
+    en = &ents[i];
+    if (exp_dev[i]) { ++n_hit; return exp_dev[i]; }
+    ++n_miss;
+    if (scratch_slot < 0) { scratch_slot = scratch_next; scratch_next = (scratch_next + 1) % 2; }
+    uint8_t* d = scratch[scratch_slot];
+    map_willneed(sec4 + en->body_off, en->body_bytes);
+    q.memcpy(d, sec4 + en->body_off, en->body_bytes);
+    return d;
+}
+
+static void coeffs(const Engine& E, const std::string& pf_read, const std::string& pf_w, const std::string& pf_r, float a[3], float w[3], float g[3]) {
+    for (int s = 0; s < 3; ++s) {
+        a[s] = static_cast<float>(sigm(E.hostf(pf_read, s)));
+        w[s] = static_cast<float>(2.0 * sigm(E.hostf(pf_w, s)));
+        g[s] = static_cast<float>(1.0 - 0.1 * sigm(-E.hostf(pf_r, s)));
+    }
+}
+
+// GEMV on a trunk tensor, with the FWHT of the activations (done in place on X) when the tensor stores rotated weights
+#define GEMV_T(tn, X, Y, M)                                                                         \
+    do {                                                                                            \
+        const Tensor& _t = T(tn);                                                                   \
+        if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y))) {      \
+            if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128));                   \
+            mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M);                                         \
+        }                                                                                           \
+    } while (0)
+
+// relu2(X) and then GEMV_T: one product when the rotation is done inside it (X keeps its values then)
+#define GEMV_TR(tn, X, Y, M)                                                                        \
+    do {                                                                                            \
+        const Tensor& _t = T(tn);                                                                   \
+        if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y, true))) { \
+            relu2(q, X, static_cast<size_t>(M) * _t.cols);                                          \
+            GEMV_T(tn, X, Y, M);                                                                    \
+        }                                                                                           \
+    } while (0)
+
+
+void Engine::gdp_layer(int lid, int Tn) {
+    const std::string pf = "layers." + std::to_string(lid) + ".attention.";
+    const int gi = gdp_idx.at(lid);
+    GEMV_T(pf + "w_gdp_in.weight", xa, proj, Tn);
+    static const int abl = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;  // timing experiments only (wrong output)
+    if (!(Tn == 1 && (abl & 16))) {
+    gdp_conv(q, proj, 18528, gdp_prev[gi], reinterpret_cast<const uint16_t*>(T(pf + "w_conv1d.weight").dev), co, Tn, 16896);
+    gdp_prep(q, co, proj, 18528, reinterpret_cast<const float*>(T(pf + "decay.A_log").dev), reinterpret_cast<const float*>(T(pf + "decay.dt_bias").dev), qn, kn, beta, decay, Tn);
+    gdp_scan(q, gdp_S[gi], qn, kn, co, beta, decay, gout, Tn);
+    gdp_post(q, gout, proj, 18528, reinterpret_cast<const float*>(T(pf + "o_norm.weight").dev), gu, Tn);
+    }
+    GEMV_T(pf + "wo.weight", gu, um, Tn);
+}
+
+void Engine::dsa_layer(int lid, int Tn) {
+    const std::string pf = "layers." + std::to_string(lid) + ".attention.";
+    const int di = dsa_idx.at(lid);
+    double tt = now_s();
+    // xa holds the raw normalized input; wq needs the rotated copy
+    q.memcpy(xt, xa, sizeof(float) * static_cast<size_t>(Tn) * D);
+    {
+        const Tensor& t = T(pf + "wq.weight");
+        if (t.fwht) fwht128(q, xt, static_cast<size_t>(Tn) * (t.cols / 128));
+        mm(t.code, t.dev, t.rows, t.cols, xt, qd, Tn);
+    }
+    float* Kp = kc[di] + static_cast<size_t>(past) * 256;
+    float* Vp = vc[di] + static_cast<size_t>(past) * 256;
+    { const Tensor& t = T(pf + "wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, Kp, Tn); }
+    { const Tensor& t = T(pf + "wv.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, Vp, Tn); }
+    { const Tensor& t = T(pf + "indexer.wk.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, ikr, Tn); }
+    layernorm_rows(q, ikr, reinterpret_cast<const float*>(T(pf + "indexer.k_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.k_norm.bias").dev),
+                   ikc[di] + static_cast<size_t>(past) * 128, Tn, 128, 1e-6f);
+    tick("dsa_qkv", tt); tt = now_s();
+    const int kvlen = past + Tn;
+    const int32_t* sel = nullptr;
+    if (kvlen > 2048) {
+        layernorm_rows(q, xa, reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.weight").dev), reinterpret_cast<const float*>(T(pf + "indexer.q_input_norm.bias").dev), qin, Tn, D, 1e-6f);
+        { const Tensor& t = T(pf + "indexer.wq_b.weight"); mm(t.code, t.dev, t.rows, t.cols, qin, qi, Tn); }
+        { const Tensor& t = T(pf + "indexer.weights_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, wi, Tn); }
+        scale_inplace(q, wi, static_cast<size_t>(Tn) * 4, 0.04419417382415922f);  // 512^-0.5
+        dsa_scores(q, qi, wi, ikc[di], scores, static_cast<size_t>(o.max_ctx), Tn, past);
+        dsa_topk(q, scores, static_cast<size_t>(o.max_ctx), sel_d, Tn, past, 2048);
+        sel = sel_d;
+    }
+    tick("dsa_indexer", tt); tt = now_s();
+    static const int abl2 = std::getenv("NCVK_ABL") ? std::atoi(std::getenv("NCVK_ABL")) : 0;
+    if (Tn == 1 && (abl2 & 64)) {} else if (Tn == 1) dsa_attn_decode2(q, qd, kc[di], vc[di], sel, 2048, ato, past, dsc, dpart);
+    else dsa_attn(q, qd, kc[di], vc[di], sel, 2048, ato, Tn, past);
+    tick("dsa_attn", tt); tt = now_s();
+    GEMV_T(pf + "wo.weight", ato, um, Tn);
+    tick("dsa_wo", tt);
+}
+
+void Engine::dense_ffn(int lid, int Tn) {
+    const std::string pf = "layers." + std::to_string(lid) + ".ffn.ffn.";
+    GEMV_T(pf + "w1.weight", xb, hbuf, Tn);
+    GEMV_TR(pf + "w2.weight", hbuf, uf, Tn);
+}
+
+void Engine::moe_layer_simple(int lid, int Tn) {
+    // xa = routed-expert input (shortcut reader on the pre-mixer state), xb = shared-expert input
+    const std::string pf = "layers." + std::to_string(lid) + ".";
+    int slot = 0;
+    for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
+    double t0 = now_s();
+    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
+    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
+    std::vector<int32_t> idx(static_cast<size_t>(Tn) * 10);
+    q.memcpy(idx.data(), idx_d, idx.size() * 4).wait();
+    tick("moe_route", t0);
+    t0 = now_s();
+    if (Tn == 1 && uniform_flags) {
+        const ExpertEntry* en[10];
+        uint8_t* slab[10];
+        for (int j = 0; j < 10; ++j) slab[j] = expert_slab(slot, idx[j], en[j], j);
+        for (int j = 0; j < 10; ++j) {
+            items_h[j] = MultiItem{addr(slab[j]), addr(xin10 + j * 768), addr(h10 + j * 4096), en[j]->w1_code, 0};
+            items_h[10 + j] = MultiItem{addr(slab[j] + en[j]->w2_off), addr(h10 + j * 4096), addr(eo + j * 768), en[j]->w2_code, 0};
+        }
+        q.memcpy(items_d, items_h, 20 * sizeof(MultiItem));
+        replicate_row(q, zin, xin10, 10, 768);
+        uint32_t m1 = 0, m2 = 0;  // MXFP4 expert slabs are NOT rotated even though the pack sets flags=3 on every slab (found by nc-cuda)
+        for (int j = 0; j < 10; ++j) {
+            if ((en[j]->flags & 1) && en[j]->w1_code != C_MXFP4) m1 |= 1u << j;
+            if ((en[j]->flags & 2) && en[j]->w2_code != C_MXFP4) m2 |= 1u << j;
+        }
+        fwht128(q, xin10, 10 * 6, m1, 6);
+        gemv_multi(q, items_d, 10, 4096, 768);
+        relu2(q, h10, 10 * 4096);
+        fwht128(q, h10, 10 * 32, m2, 32);
+        gemv_multi(q, items_d + 10, 10, 768, 4096);
+    } else {
+    // group (t,j) by expert; one upload of all row/position lists, then no host waits between experts (in-order queue)
+    std::vector<std::vector<int32_t>> byexp(512);
+    for (int t = 0; t < Tn; ++t) for (int j = 0; j < 10; ++j) byexp[idx[static_cast<size_t>(t) * 10 + j]].push_back(t * 10 + j);
+    std::vector<int32_t> rows_all, pos_all;
+    rows_all.reserve(static_cast<size_t>(Tn) * 10);
+    pos_all.reserve(static_cast<size_t>(Tn) * 10);
+    std::vector<int> off(513, 0);
+    for (int e = 0; e < 512; ++e) {
+        off[e] = static_cast<int>(rows_all.size());
+        for (int p : byexp[e]) { rows_all.push_back(p / 10); pos_all.push_back(p); }
+    }
+    off[512] = static_cast<int>(rows_all.size());
+    q.memcpy(rows_d, rows_all.data(), rows_all.size() * 4);
+    q.memcpy(pos_d, pos_all.data(), pos_all.size() * 4);
+    int miss_slot = 0;
+    for (int e = 0; e < 512; ++e) {
+        const int R = off[e + 1] - off[e];
+        if (R == 0) continue;
+        const ExpertEntry* en;
+        const uint8_t* slab = expert_slab(slot, e, en, exp_dev[slot * 512 + e] ? -1 : (miss_slot++ % kScratch));
+        gather_rows(q, zin, rows_d + off[e], xin, R, 768);
+        if ((en->flags & 1) && en->w1_code != C_MXFP4) fwht128(q, xin, static_cast<size_t>(R) * 6);
+        mm(en->w1_code, slab, 4096, 768, xin, hbuf, R);
+        relu2(q, hbuf, static_cast<size_t>(R) * 4096);
+        if ((en->flags & 2) && en->w2_code != C_MXFP4) fwht128(q, hbuf, static_cast<size_t>(R) * 32);
+        mm(en->w2_code, slab + en->w2_off, 768, 4096, hbuf, obuf, R);
+        scatter_rows(q, obuf, pos_d + off[e], eo, R, 768);
+    }
+    q.wait();
+    }
+    tick("moe_experts", t0);
+    t0 = now_s();
+    moe_combine(q, eo, wts, zr, Tn);
+    rms_rows(q, zr, has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr, zn, Tn, 768, 1e-5f);
+    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
+    GEMV_T(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
+    relu2(q, hbuf, static_cast<size_t>(Tn) * T(pf + "shared_experts.w1.weight").rows);
+    GEMV_T(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+    add_inplace(q, ur, us, static_cast<size_t>(Tn) * D);
+    q.memcpy(uf, ur, sizeof(float) * static_cast<size_t>(Tn) * D);
+    tick("moe_shared", t0);
+}
+
+void Engine::state_flush() {
+    if (!pw.on) return;
+    pw.on = false;
+    wide_write(q, pw.pre, pw.upd, pw.out, pw.w[0], pw.w[1], pw.w[2], pw.g[0], pw.g[1], pw.g[2], 1, D);
+}
+
+void Engine::state_write(const float* pre, const float* upd, float* out, const float w[3], const float g[3], int Tn) {
+    static const bool fuse = !std::getenv("NCVK_NO_FUSED_STATE") && D <= 4096 && D % 256 == 0;
+    state_flush();
+    if (Tn == 1 && fuse) {
+        pw.pre = pre; pw.upd = upd; pw.out = out;
+        for (int s = 0; s < 3; ++s) { pw.w[s] = w[s]; pw.g[s] = g[s]; }
+        pw.on = true;
+        return;
+    }
+    wide_write(q, pre, upd, out, w[0], w[1], w[2], g[0], g[1], g[2], Tn, D);
+}
+
+void Engine::state_read_rms(const float* st, const float a[3], const float* nw, float* out, int Tn) {
+    if (pw.on && pw.out == st && Tn == 1) {
+        pw.on = false;
+        if (wide_write_rms(q, pw.pre, pw.upd, pw.out, pw.w, pw.g, a[0], a[1], a[2], nw, out, 1, D, 1e-5f)) return;
+        pw.on = true;
+    }
+    state_flush();
+    wide_read_rms(q, st, a[0], a[1], a[2], nw, out, Tn, D, 1e-5f);
+}
+
+void Engine::run_block(int bi, int Tn, int) {
+    const int lid = lids[bi];
+    const std::string pf = "layers." + std::to_string(lid) + ".";
+    float* pre = cur;
+    float* mid = pre;
+    double t0;
+    if (has(pf + "attention_norm.weight")) {
+        float a[3], w[3], g[3];
+        coeffs(*this, pf + "attention_connection.reader.read_logit", pf + "attention_connection.writer.write_logit", pf + "attention_connection.writer.discount.retention_logit", a, w, g);
+        t0 = now_s();
+        state_read_rms(pre, a, reinterpret_cast<const float*>(T(pf + "attention_norm.weight").dev), xa, Tn);
+        if (has(pf + "attention.w_gdp_in.weight")) { gdp_layer(lid, Tn); tick("gdp", t0); }
+        else { dsa_layer(lid, Tn); tick("dsa", t0); }
+        state_write(pre, um, st_m, w, g, Tn);
+        mid = st_m;
+    }
+    if (has(pf + "ffn_norm.weight")) {
+        float a[3], w[3], g[3];
+        coeffs(*this, pf + "ffn_connection.reader.read_logit", pf + "ffn_connection.writer.write_logit", pf + "ffn_connection.writer.discount.retention_logit", a, w, g);
+        t0 = now_s();
+        state_read_rms(mid, a, reinterpret_cast<const float*>(T(pf + "ffn_norm.weight").dev), xb, Tn);
+        if (has(pf + "ffn.ffn.w1.weight")) {
+            dense_ffn(lid, Tn);
+            tick("dense", t0);
+        } else {
+            float sa[3], sw[3], sg[3];
+            for (int s = 0; s < 3; ++s) sa[s] = static_cast<float>(sigm(hostf(pf + "shortcut_moe_reader.read_logit", s)));
+            (void)sw; (void)sg;
+            // the shortcut reader reads `pre` and writes xa: beside the norm before it in a decode step, when that one does not write
+            // `pre` (it writes the new state into `mid`: only a block with an attention sublayer has mid != pre)
+            static const bool ovl = !std::getenv("NCVK_NO_OVERLAP");
+            if (Tn == 1 && ovl && !pw.on && mid != pre) no_barrier_next(q.s);
+            state_read_rms(pre, sa, reinterpret_cast<const float*>(T(pf + "shortcut_moe_pre_norm.weight").dev), xa, Tn);
+            moe_layer(lid, Tn);
+        }
+        if (mid == cur) {  // dense-only block: write into the other buffer
+            state_write(mid, uf, alt, w, g, Tn);
+            std::swap(cur, alt);
+        } else {  // `pre` (= cur) is no longer needed once the shortcut reader ran
+            state_write(mid, uf, cur, w, g, Tn);
+        }
+    } else {
+        // M-only block: the new state is `mid`
+        if (mid == st_m) std::swap(cur, st_m);
+    }
+}
+
+static void trace_state(Engine& E, int lid, int Tn, const char* what) {
+    std::vector<float> h(static_cast<size_t>(Tn) * 3 * E.D);
+    E.q.memcpy(h.data(), E.cur, h.size() * 4).wait();
+    double s = 0;
+    for (float v : h) s += std::fabs(v);
+    const float* last = h.data() + static_cast<size_t>(Tn - 1) * 3 * E.D;
+    std::fprintf(stderr, "TRACE %s lid=%d meanabs=%.6f last_s0=[%.5f %.5f %.5f %.5f] last_s1=[%.5f %.5f]\n", what, lid, s / h.size(), last[0], last[1], last[2], last[3], last[E.D], last[E.D + 1]);
+}
+
+void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
+    q.memcpy(ids_d, ids, n * 4);
+    const Tensor& te = T("tok_embeddings.weight");
+    embed_rows(q, te.code, te.dev, ids_d, emb, n, D);
+    if (te.fwht) fwht128(q, emb, static_cast<size_t>(n) * (D / 128));
+    spread3(q, emb, cur, n, D);
+    static const bool trace = std::getenv("NCVK_TRACE") != nullptr;
+    if (trace) trace_state(*this, -1, n, "embed");
+    // a decode step is recorded on the host while the device runs its first blocks: the stream is submitted every few blocks (an event
+    // record submits it); otherwise the device waited for the whole step's recording (~2 ms on the rig's CPU)
+    static const int flush_every = std::getenv("NCVK_FLUSH_EVERY") ? std::atoi(std::getenv("NCVK_FLUSH_EVERY")) : 4;
+    for (size_t bi = 0; bi < lids.size(); ++bi) {
+        if (n == 1 && flush_every > 0 && bi > 0 && bi % flush_every == 0) gpu::event_record(ev_flush[(bi / flush_every) % kFlushEv], q.s);
+        run_block(static_cast<int>(bi), n, past);
+        if (trace) { state_flush(); trace_state(*this, lids[bi], n, "block"); }
+    }
+    past += n;
+    if (all_cb) {
+        state_flush();
+        // logits of every position of this chunk, 32 rows at a time (golden / KL runs)
+        float a[3];
+        for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
+        const Tensor& to = T("output.weight");
+        std::vector<float> host(static_cast<size_t>(32) * V);
+        for (int r0 = 0; r0 < n; r0 += 32) {
+            const int nr = std::min(32, n - r0);
+            wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nr, D, 1e-5f);
+            if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nr) * (D / 128));
+            mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nr);
+            q.memcpy(host.data(), logits, static_cast<size_t>(nr) * V * 4).wait();
+            all_cb(host.data(), past - n + r0, nr);
+        }
+        return;
+    }
+    if (want_logits) {
+        const double t0 = now_s();
+        float a[3];
+        for (int s = 0; s < 3; ++s) a[s] = static_cast<float>(sigm(hostf("wide_residual_readout.read_logit", s)));
+        const int r0 = n - nlog;
+        if (n == 1) state_read_rms(cur, a, reinterpret_cast<const float*>(T("norm.weight").dev), hfin, 1);
+        else wide_read_rms(q, cur + static_cast<size_t>(r0) * 3 * D, a[0], a[1], a[2], reinterpret_cast<const float*>(T("norm.weight").dev), hfin, nlog, D, 1e-5f);
+        const Tensor& to = T("output.weight");
+        if (!(to.fwht && nlog == 1 && gemv_fwht(q, to.code, to.dev, to.rows, to.cols, hfin, logits))) {
+            if (to.fwht) fwht128(q, hfin, static_cast<size_t>(nlog) * (D / 128));
+            mm(to.code, to.dev, to.rows, to.cols, hfin, logits, nlog);
+        }
+        tick("lm_head", t0);
+    }
+    state_flush();  // (a prompt chunk with no logits)
+}
+
+// The pipelined admissions: on by default where they were measured faster, a card with matrix cores and less than 14 GiB free after the
+// fixed part (a big share of misses: the RX 9070 XT); NCVK_PROMO_PIPE=1 / 0 turns them on / off anywhere.  Only with the hits-first order on
+// every decode layer, which issues them (moe_layer).  Compact, 2026-12-20, off -> on, the same tokens: RX 9070 XT 8 chats x 200 66.3 ->
+// 66.8-66.9 tok/s, decode after a 4096-token prompt 62.1 -> 62.8-62.9, server 65.1-65.9 -> 65.7-66.4; RX 7900 XTX server 96.2-98.2 ->
+// 95.3-97.0 (its bigger cache misses less: the larger ring costs more than it hides); RX 6900 XT chat 56.5-56.6 -> 56.5-56.6
+bool promo_pipe_wanted(double free_gib_after_fixed) {
+    auto env_is = [](const char* n, char c) { const char* e = std::getenv(n); return e && e[0] == c; };
+    if (env_is("NCVK_HITS_FIRST", '0') || std::getenv("NCVK_NO_RING") || std::getenv("NCVK_NO_OVERLAP") || std::getenv("NCVK_SIMPLE_MOE") ||
+        std::getenv("NCVK_NO_PROMOTE") || std::getenv("NCVK_NO_ASYNC"))
+        return false;
+    if (env_is("NCVK_PROMO_PIPE", '0')) return false;
+    if (env_is("NCVK_PROMO_PIPE", '1')) return true;
+    return strata::gpu::vulkan::device_has_coopmat(false, true) && free_gib_after_fixed > 0 && free_gib_after_fixed < 14.0;
+}
+
+void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlog) {
+    if (n == 1) {
+        if (promo_h) std::memset(promo_h, 0, moe_lids.size() * 10 * sizeof(CopyEnt));
+        promote_step();  // (reads the last step's half of the ring)
+        if (promo_pipe) {
+            ring_half ^= 1;
+            copy_slabs(q, promo_h, 10, static_cast<uint32_t>(scratch_bytes));  // MoE layer 0's admissions (the others: moe_layer)
+        }
+    } else {
+        hist_ready = false;  // a prompt chunk reuses the scratch slots: the last step's misses are gone from there
+    }
+    if (n == 1 && ring_cnt) q.memset(ring_cnt, 0, 4);
+    int done = 0;
+    while (done < n) {
+        const int c = std::min(CH, n - done);
+        const bool last = (done + c == n);
+        prefill_chunk(ids + done, c, last, last ? std::min(nlog, std::min(c, 64)) : 0);
+        done += c;
+    }
+    if (out) {
+        out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
+        q.memcpy(out->data(), logits, out->size() * 4).wait();
+    }
+    if (n == 1 && hist_h && ed_h && uniform_flags) {  // the step's routed ids, read by the next step's promote_step
+        q.memcpy(hist_h, hist_d, moe_lids.size() * 20 * 4);
+        gpu::event_record(ev_hist, q.s);
+        hist_ready = true;
+    }
+    if (!out && n > 1) q.wait();  // a single token is followed by the argmax / logits read (one wait per token); the counters of the no-sync MoE are folded by fold_counters()
+}
+
+// expert hit / lookup counters of the no-sync decode path (device side) into n_hit / n_miss
+void Engine::fold_counters() {
+    if (!async_ok) return;
+    uint32_t c[2] = {0, 0};
+    q.memcpy(c, cnt_d, 8).wait();
+    if (c[1] == 0) return;
+    q.memset(cnt_d, 0, 8).wait();
+    n_hit += static_cast<long>(c[0]);
+    n_miss += static_cast<long>(c[1] - c[0]);
+    n_ram_hit += static_cast<long>(c[1] - c[0]);
+}
+
+// THE DECODE EXPERT CACHE.  The VRAM pool's slots are exact-size; every expert also has a copy in pinned RAM.  In a decode step a missed
+// expert is copied from RAM into a slot of the step's VRAM scratch ring (nc_moe_prep + nc_copy) and computed from there.  After the step the
+// host reads the step's routed ids and ring slots (hist_h): a resident expert's slot is stamped with the step, a missed one is admitted into
+// the least recently used slot of its size that the step did not use, by a VRAM -> VRAM copy from its ring slot on the compute stream ahead
+// of the next step's kernels.  The directory (pinned host memory, read by nc_moe_prep) is rewritten while the device is idle.
+void Engine::init_cache() {
+    exp_slot.assign(ents.size(), -1);
+    for (size_t g = 0; g < ents.size(); ++g) {
+        if (!exp_dev[g]) continue;
+        const int s = static_cast<int>(slots.size());
+        slots.push_back(Slot{exp_dev[g], ents[g].body_bytes, static_cast<int>(g), 0});
+        exp_slot[g] = s;
+        lru[ents[g].body_bytes].insert({0, s});
+    }
+    if (gpu::event_create(&ev_hist) != gpu::kSuccess) throw std::runtime_error("event creation failed");
+    max_promote = std::getenv("NCVK_PROMOTE_MAX") ? std::atoi(std::getenv("NCVK_PROMOTE_MAX")) : nring;
+    std::fprintf(stderr, "[ncvk] decode expert cache: %zu slots in %zu size classes, up to %d admissions a step\n", slots.size(), lru.size(), max_promote);
+}
+
+void Engine::promote_step() {
+    if (!ed_h || !hist_ready) return;
+    const double t0 = now_s();
+    hist_ready = false;
+    gpu::event_synchronize(ev_hist);
+    ++tick_no;
+    // the last step's routing: stamp the hits, collect the misses that went through the scratch ring (their slab is in VRAM there now)
+    std::vector<std::pair<int, int>> miss;  // (expert, scratch slot)
+    const int nl = static_cast<int>(moe_lids.size());
+    for (int li = 0; li < nl; ++li)
+        for (int j = 0; j < 10; ++j) {
+            const int e = hist_h[li * 10 + j];
+            if (e < 0 || e >= 512) continue;
+            const int g = li * 512 + e;
+            const int s = exp_slot[g];
+            if (s >= 0) {
+                auto& cls = lru[slots[s].bytes];
+                cls.erase({slots[s].last, s});
+                slots[s].last = tick_no;
+                cls.insert({tick_no, s});
+            } else {
+                const int k = hist_h[nl * 10 + li * 10 + j];
+                if (k >= 0 && k < nring) miss.push_back({g, k});
+            }
+        }
+    // admit them: the LRU slot of the same size the step did not use; the copy runs on the compute stream ahead of the next step's kernels,
+    // so the directory can point to the slot at once (the device is idle now)
+    int admitted = 0;
+    for (const auto& mk : miss) {
+        if (admitted >= max_promote) break;
+        const int g = mk.first;
+        auto it = lru.find(ents[g].body_bytes);
+        if (it == lru.end() || it->second.empty()) continue;
+        const auto victim = *it->second.begin();
+        if (victim.first >= tick_no) continue;  // every slot of the class was used by the last step
+        const int s = victim.second;
+        Slot& sl = slots[s];
+        const int gv = sl.expert;
+        if (gv >= 0) {
+            if (!exp_host[gv]) { it->second.erase(victim); continue; }  // no RAM copy: it stays (and leaves the candidates)
+            exp_dev[gv] = nullptr;
+            exp_slot[gv] = -1;
+            ed_h[gv].ptr = addr(exp_host[gv]);
+            ed_h[gv].vram = 0;
+        }
+        it->second.erase(victim);
+        sl.expert = g;
+        sl.last = tick_no;
+        it->second.insert({tick_no, s});
+        exp_slot[g] = s;
+        exp_dev[g] = sl.ptr;
+        const uint8_t* src = scratch[0] + static_cast<size_t>(ring_base() + mk.second) * scratch_bytes;
+        if (promo_pipe) {
+            CopyEnt* row = promo_h + static_cast<size_t>(g / 512) * 10;
+            int c = 0;
+            while (c < 10 && row[c].bytes) ++c;
+            if (c < 10) row[c] = CopyEnt{addr(src), addr(sl.ptr), static_cast<uint32_t>((sl.bytes + 15) & ~static_cast<size_t>(15)), 0};
+            else q.memcpy(sl.ptr, src, sl.bytes);  // (a layer has at most 10 misses a step: not reached)
+        } else {
+            q.memcpy(sl.ptr, src, sl.bytes);
+        }
+        ed_h[g].ptr = addr(sl.ptr);
+        ed_h[g].vram = 1;
+        ++admitted;
+    }
+    n_promoted += admitted;
+    if (o.prof) { prof.t["promote_host"] += now_s() - t0; prof.n["promote_host"] += 1; }
+}
+
+int32_t Engine::next_token_greedy() {
+    // argmax of the last logits row (row index = number of rows computed - 1 is handled by the caller: nlog==1 -> row 0)
+    argmax_rows(q, logits, V, am_d, 1);
+    int32_t r;
+    q.memcpy(&r, am_d, 4).wait();
+    return r;
+}
+
+}  // namespace ncvk

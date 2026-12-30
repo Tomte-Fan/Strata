@@ -1,0 +1,369 @@
+#pragma once
+// =============================================================================
+// ncvk_engine.hpp - NemoChonk-Nano-95B-A7B forward pass on Vulkan (AMD Radeon, Mesa RADV), from .strata v3.1 packs.
+// A port of the Intel SYCL engine ncsy (engine/src/nemochonk/sycl/ncsy): same structure, same kernels (as GLSL, nemochonk/shaders), the
+// device runtime of the Vulkan engine (strata::gpu) in place of the SYCL queues.
+// Trunk weights live in VRAM; routed experts are VRAM-resident when they fit (hottest first by the pack's p_hit), the rest sit in a pinned
+// RAM tier (read by the decode kernels in place, copied to scratch slots for a prompt chunk) or are read from the mapped pack on a miss.
+// =============================================================================
+#include "ncvk_kernels.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <set>
+#include <mutex>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace ncvk {
+
+namespace gpu = strata::gpu;
+
+inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+inline int code_of(const std::string& f) {
+    if (f == "S8_K") return C_S8K;
+    if (f == "S6_K") return C_S6K;
+    if (f == "S5_K") return C_S5K;
+    if (f == "S4_K") return C_S4K;
+    if (f == "S3_K") return C_S3K;
+    if (f == "S2_K") return C_S2K;
+    if (f == "S2_E8P") return C_E8P;
+    if (f == "MXFP4") return C_MXFP4;
+    if (f == "BF16") return C_BF16;
+    if (f == "F32") return C_F32;
+    if (f == "U8") return 21;
+    return -1;
+}
+
+// the SYCL queue calls the engine and the serve loop make, on a gpu::Stream: q.memcpy(d, s, n)[.wait()], q.memset(p, v, n), q.wait()
+struct DevQueue {
+    gpu::Stream s = nullptr;
+    DevQueue& memcpy(void* d, const void* src, size_t n) {
+        if (n && gpu::memcpy_async(d, src, n, gpu::kCopyDefault, s) != gpu::kSuccess) throw std::runtime_error("copy failed");
+        return *this;
+    }
+    DevQueue& memset(void* p, int v, size_t n) {
+        if (n && gpu::memset_async(p, v, n, s) != gpu::kSuccess) throw std::runtime_error("memset failed");
+        return *this;
+    }
+    void wait() {
+        if (gpu::stream_synchronize(s) != gpu::kSuccess) throw std::runtime_error(std::string("device error: ") + gpu::error_string(gpu::get_last_error()));
+    }
+    operator gpu::Stream() const { return s; }
+};
+
+struct Tensor {
+    std::string name;
+    int code = -1, rows = 0, cols = 0;
+    uint64_t off = 0, bytes = 0;  // off: relative to section 1 start
+    bool fwht = false;
+    bool repack = false;  // S8_K repacked at load into C_S8R (t.code / t.bytes already describe the device layout)
+    const uint8_t* host = nullptr;
+    uint8_t* dev = nullptr;
+};
+
+struct ExpertEntry {  // 32 B, same as StrataExpertEntryV11
+    uint16_t expert_id;
+    uint8_t w1_code, w2_code;
+    uint16_t cluster, flags;
+    uint64_t body_off;
+    uint32_t body_bytes, w2_off, aux0, aux1;
+};
+static_assert(sizeof(ExpertEntry) == 32);
+
+struct MappedFile {
+    const uint8_t* p = nullptr;
+    uint64_t size = 0;
+    bool open(const std::string& path) {
+        int fd = ::open(path.c_str(), O_RDONLY);
+        if (fd < 0) return false;
+        struct stat st;
+        fstat(fd, &st);
+        size = static_cast<uint64_t>(st.st_size);
+        void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
+        ::close(fd);
+        if (m == MAP_FAILED) return false;
+        p = static_cast<const uint8_t*>(m);
+        return true;
+    }
+};
+
+// Ask the kernel for the pages of [p, p + n) of a mapped file now, before they are copied: the experts are copied hottest first, scattered
+// over the file, where a page fault reads at most its own 64-128 KiB.  Pages already in memory are only looked up.  NCVK_WILLNEED=0: off.
+// The model file out of every cache, RX 7900 XTX, up to "load done": 22.2 and 21.7 s -> 19.4 and 19.1 s (2026-12-29).
+inline void map_willneed(const uint8_t* p, size_t n) {
+    static const uintptr_t pg = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+    static const bool off = [] { const char* e = std::getenv("NCVK_WILLNEED"); return e && e[0] == '0'; }();
+    if (off || n == 0) return;
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p) & ~(pg - 1);
+    (void)madvise(reinterpret_cast<void*>(a), reinterpret_cast<uintptr_t>(p) + n - a, MADV_WILLNEED);
+}
+
+struct Opts {
+    std::string pack, idx;
+    int max_ctx = 32768;
+    int chunk = 0;                // prompt chunk (rows per pass); 0: chosen at load (Engine::load, after the trunk is on the card)
+    double ram_gib = -1;          // pinned RAM tier for non-resident experts (-1: available RAM - 8 GiB)
+    // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom.  0.6 GiB: through the server
+    // (four prompts, 256 tokens) the 6900 XT 49.2-49.3 -> 49.8 tok/s, the 7900 XTX 91.5-92.5 -> 92.2-92.8, the 9070 XT --speed decode
+    // 55.5 -> 56.3; at 0.4 the 6900 XT fell to 48.3 (the driver then places buffers outside VRAM).  --reserve-gib X sets it.
+    double reserve_gib = 0.6;
+    double pool_gib = -1;         // expert pool cap (-1: all that fits)
+    double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
+    bool prof = false;
+};
+
+struct Prof {
+    std::map<std::string, double> t;
+    std::map<std::string, long> n;
+};
+
+// small persistent thread pool: run(n, f) calls f(0..n-1) on the workers and the caller, returns when all are done
+struct Pool {
+    std::vector<std::thread> th;
+    std::mutex mu;
+    std::condition_variable cv, cv_done;
+    std::function<void(int)> fn;
+    std::atomic<int> next{0};
+    int n = 0, active = 0;
+    uint64_t gen = 0;
+    bool stop = false;
+    explicit Pool(int nthreads) {
+        for (int i = 0; i < nthreads; ++i) th.emplace_back([this] { loop(); });
+    }
+    ~Pool() {
+        { std::lock_guard<std::mutex> lk(mu); stop = true; ++gen; }
+        cv.notify_all();
+        for (auto& t : th) t.join();
+    }
+    void work() {
+        for (;;) {
+            const int i = next.fetch_add(1);
+            if (i >= n) break;
+            fn(i);
+        }
+    }
+    void loop() {
+        uint64_t seen = 0;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu);
+                cv.wait(lk, [&] { return stop || gen != seen; });
+                if (stop) return;
+                seen = gen;
+            }
+            work();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                --active;
+            }
+            cv_done.notify_all();
+        }
+    }
+    void run(int count, std::function<void(int)> f) {
+        if (count <= 0) return;
+        if (count == 1) { f(0); return; }
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            fn = std::move(f);
+            n = count;
+            next.store(0);
+            active = static_cast<int>(th.size());  // every worker acknowledges every run
+            ++gen;
+        }
+        cv.notify_all();
+        work();
+        std::unique_lock<std::mutex> lk(mu);
+        cv_done.wait(lk, [&] { return active == 0; });
+    }
+};
+
+bool promo_pipe_wanted(double free_gib_after_fixed);  // ncvk_engine.cpp: the pipelined admissions are wanted (Engine::promo_pipe)
+
+class Engine {
+public:
+    DevQueue q;   // compute stream (in order)
+    DevQueue qc;  // copy stream (host -> VRAM expert streaming)
+    Opts o;
+    MappedFile mf;
+    uint64_t sec[6][2]{};
+    std::vector<int> lids, moe_lids;
+    std::unordered_map<std::string, Tensor> tens;
+    std::vector<ExpertEntry> ents;  // [28*512]
+    std::vector<float> prior;       // residency prior per expert (STRP prior, Section 2)
+    std::string manifest_text;      // Section 0 JSON (manifest path only)
+    const uint8_t* sec4 = nullptr;
+    uint8_t* e8p = nullptr;
+    int D = 3072, V = 262144;
+    Prof prof;
+
+    // expert residency
+    std::vector<uint8_t*> exp_dev;  // per (slot*512+e): device pointer or null
+    static constexpr int kScratch = 64;  // two banks of 32 expert slots (prefill rounds) / the first 10 slots (decode)
+    uint8_t* scratch[kScratch] = {};
+    int nring = kScratch;                // the decode step's miss ring: slots of the scratch block (>= kScratch; the block holds nring)
+    uint8_t* pin[kScratch] = {};         // pinned host staging, one slot per scratch slot
+    Tile* tiles_d = nullptr;
+    Tile* tiles_h = nullptr;
+    float *y1 = nullptr, *xall = nullptr;
+    // matrix product Y[M][N] = X[M][K] . W[N][K]^T
+    void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (M >= 16 && mm_dense(q, code, W, N, K, X, Y, M)) return;
+        gemv(q, code, W, N, K, X, Y, M);
+    }
+    uint8_t *rf1_d = nullptr, *rf2_d = nullptr;
+    size_t tiles_cap = 0;
+    struct Pool* pool = nullptr;
+    void stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done);
+    std::vector<gpu::Event> ev_round, ev_copy_round;  // prefill MoE: per round, its kernels done / its expert copies done
+    gpu::Event ev_dec = nullptr;                      // decode MoE: the staged misses landed
+    size_t scratch_bytes = 0;
+    int scratch_next = 0;
+    bool uniform_flags = false;
+    MultiItem *items_d = nullptr, *items_h = nullptr;
+    float *xin10 = nullptr, *h10 = nullptr;
+    long n_hit = 0, n_miss = 0, n_ram_hit = 0, n_disk_hit = 0;
+    // no-sync decode (every non-resident expert is in pinned host RAM): device table, flags and hit counters
+    ExpDev* ed_d = nullptr;
+    uint8_t *f1_d = nullptr, *f2_d = nullptr;
+    uint8_t* ones_d = nullptr;  // 32 flags of 1 (rotate): the routed input rotated once before nc_moe_prep (hits-first order)
+    uint32_t* cnt_d = nullptr;
+    bool async_ok = false;
+    void fold_counters();
+    // decode expert cache (promote_step in ncvk_engine.cpp)
+    struct Slot { uint8_t* ptr; uint32_t bytes; int expert; uint64_t last; };
+    std::vector<Slot> slots;
+    std::vector<int> exp_slot;                                       // per expert: its slot, or -1
+    std::map<uint32_t, std::set<std::pair<uint64_t, int>>> lru;      // per slot size: (last step used, slot)
+    ExpDev* ed_h = nullptr;                                          // the directory in pinned host memory (null: device copy, no cache)
+    int32_t *hist_d = nullptr, *hist_h = nullptr;                    // the decode step's routed ids [moe layer][10], then their scratch slots
+    CopyEnt* ring_ents = nullptr;                                    // the miss ring (MissRing): the layer's copy entries and the step's counter
+    uint32_t* ring_cnt = nullptr;
+    bool hist_ready = false;
+    // PIPELINED ADMISSIONS (hits-first decode, NCVK_PROMO_PIPE=0: off): a step's misses take one half of the miss ring, alternating, and the
+    // copies that admit the last step's misses into the cache (from the other half) run in the step itself: MoE layer i's beside layer
+    // i - 1's PCIe copy (promo_h[i]), layer 0's before the step, instead of all of them before the step
+    bool pipe_wanted = false;           // promo_pipe_wanted() at the ring's setup
+    bool promo_pipe = false;
+    int ring_half = 0;                  // the half the current (or last) decode step took
+    CopyEnt* promo_h = nullptr;         // [moe layer][10] admission copies of the step (pinned; bytes 0: none)
+    int ring_base() const { return promo_pipe ? ring_half * (nring / 2) : 0; }
+    int ring_slots() const { return promo_pipe ? nring / 2 : nring; }
+    uint64_t tick_no = 0;
+    int max_promote = 32;
+    long n_promoted = 0;
+    gpu::Event ev_hist = nullptr;
+    static constexpr int kFlushEv = 48;
+    gpu::Event ev_flush[kFlushEv] = {};  // the decode step's mid-step submits (one event per submit point of the step)
+    void init_cache();
+    void promote_step();
+    size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
+    int n_ram = 0;
+    std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
+    int n_resident = 0;
+
+    // state
+    int past = 0;
+    std::vector<float*> gdp_S, gdp_prev;
+    std::vector<float*> kc, vc, ikc;  // per DSA layer (index by order of appearance)
+    std::unordered_map<int, int> gdp_idx, dsa_idx;
+
+    // activation buffers
+    int CH = 1024;
+    float *qin, *qi, *wi, *scores, *dpart, *dsc;
+    float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
+    int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
+
+    Engine();
+
+    template <class T>
+    T* dalloc(size_t n) {
+        T* p = nullptr;
+        if (gpu::malloc_device(&p, n * sizeof(T)) != gpu::kSuccess || !p)
+            throw std::runtime_error("device allocation failed (" + std::to_string(n * sizeof(T) / 1048576) + " MiB)");
+        tracked_bytes += n * sizeof(T);
+        return p;
+    }
+    template <class T>
+    T* halloc(size_t n) {  // pinned host memory the kernels can address
+        T* p = nullptr;
+        if (gpu::host_alloc(&p, n * sizeof(T), gpu::kHostAllocMapped) != gpu::kSuccess || !p) return nullptr;
+        return p;
+    }
+
+    size_t tracked_bytes = 0;  // device bytes allocated through dalloc
+    double free_gib() {
+        size_t fb = 0, tb = 0;
+        gpu::mem_get_info(&fb, &tb);
+        const double by_count = tb / 1073741824.0 - tracked_bytes / 1073741824.0 - 0.3;
+        const double d = fb / 1073741824.0;
+        return d > 0.5 ? std::min(d, by_count) : by_count;
+    }
+
+    const Tensor& T(const std::string& n) const {
+        auto it = tens.find(n);
+        if (it == tens.end()) throw std::runtime_error("missing tensor " + n);
+        return it->second;
+    }
+    bool has(const std::string& n) const { return tens.count(n) != 0; }
+
+    float hostf(const std::string& n, int i) const { return reinterpret_cast<const float*>(T(n).host)[i]; }
+
+    void load(const Opts& op);
+    void alloc_state();
+    void reset();
+    // returns logits of the last `nlog` positions (host, [nlog][V]) when out != nullptr
+    void forward(const int32_t* ids, int n, std::vector<float>* out, int nlog);
+    int32_t next_token_greedy();  // argmax of the last logits row (device)
+    int32_t next_token_greedy_from(const float* l) const {
+        int b = 0;
+        for (int i = 1; i < V; ++i) if (l[i] > l[b]) b = i;
+        return b;
+    }
+    void prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog);
+    std::function<void(const float* logits, int pos0, int nrows)> all_cb;  // when set, forward() returns the logits of every position through it
+
+    uint8_t* expert_slab(int slot, int e, const ExpertEntry*& en, int scratch_slot = -1);
+    void sync() { q.wait(); }
+
+    void run_block(int bi, int T, int pos0);
+    // a decode step's state update (wide_write) waits for the norm that reads the new state and runs inside it (nc_norm mode 4)
+    struct PendWrite { const float* pre = nullptr; const float* upd = nullptr; float* out = nullptr; float w[3] = {}, g[3] = {}; bool on = false; } pw;
+    void state_write(const float* pre, const float* upd, float* out, const float w[3], const float g[3], int T);
+    void state_read_rms(const float* st, const float a[3], const float* nw, float* out, int T);
+    void state_flush();
+    void gdp_layer(int lid, int T);
+    void dsa_layer(int lid, int T);
+    void moe_layer(int lid, int T);
+    void moe_layer_simple(int lid, int T);
+    void dense_ffn(int lid, int T);
+
+    float* cur;  // state buffer currently holding the residual streams
+    float* alt;
+    void tick(const char* name, double t0) {
+        if (!o.prof) return;
+        q.wait();
+        const double dt = now_s() - t0;
+        prof.t[name] += dt;
+        prof.n[name] += 1;
+    }
+};
+
+}  // namespace ncvk
