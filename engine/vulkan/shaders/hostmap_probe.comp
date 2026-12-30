@@ -1,0 +1,42 @@
+// hostmap_probe.comp - does a shader READ a live write to mapped host memory?  (the verify window's hand-off waits need
+// the device to see the CPU's word, and this is the measurement that decides whether they can be spinning
+// dispatches.)
+//
+//   mode 0  copy   out[0] = flag[0]: the same word, read by the GPU, written back where the CPU can see it
+//   mode 1  spin   poll flag[0] until it reaches `want`, at most `cap` reads; report the last value seen, the
+//                  number of reads, and whether the target was reached - BOUNDED, so a mapping that does not
+//                  alias cannot hang the queue
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    uint want;
+    uint cap;
+    uint pad;
+} pc;
+
+layout(binding = 1) buffer FLAG { volatile uint v[]; } bf;
+layout(binding = 2) buffer OUT { volatile uint v[]; } bo;
+
+void main() {
+    if (pc.mode == 0) {
+        bo.v[0] = bf.v[0];
+        return;
+    }
+    // an ATOMIC read: a plain (even volatile) load of the same host address in a loop is served from the L2 on
+    // RADV, so the CPU's write never shows (mode 0 sees it because each dispatch reads once)
+    uint last = 0u, it = 0u;
+    for (; it < pc.cap; ++it) {
+        last = atomicAdd(bf.v[0], 0u);
+        if (last >= pc.want) break;
+    }
+    bo.v[0] = last;
+    bo.v[1] = it;
+    // the disambiguation: 7 says `cap` arrived non-zero, 9 says the shader sees zero (a push problem, not a
+    // memory problem), independent of how the loop behaved
+    bo.v[2] = pc.cap != 0u ? 7u : 9u;
+    bo.v[3] = pc.cap;   // the value as the shader sees it
+    bo.v[4] = pc.want;  // and the second field, for the same question
+}

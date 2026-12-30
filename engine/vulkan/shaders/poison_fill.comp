@@ -1,0 +1,24 @@
+// shaders/poison_fill.comp - fill a buffer with quiet-NaN bit patterns (smoke kernel 1).
+//
+// The arena hands out uninitialised device memory; the engine's rule (device.cu, CUDA/HIP/Metal alike) is that
+// freed and fresh blocks read as NaN so an untouched tensor fails loudly instead of training on garbage.  On
+// CUDA/HIP the arena's poison is poison_kernel (device.cu:23); there is no fill-pattern command in the Vulkan
+// command model either, so the poison is a dispatch: this kernel.  It is the first kernel the runtime ever runs
+// (it fills the arena at init), so it doubles as the smoke test's "the queue works" probe (strata-device
+// allocates a block and reads NaN back).
+//
+// The pattern word is 0x7fc00000 - a positive quiet NaN, exactly what poison_kernel writes - so the CPU-side
+// expectations (std::isnan over a row) are shared between the backends.
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params { uint count; uint pattern; } params;   // count = u32 words
+layout(set = 0, binding = 1) buffer Dst { uint data[]; } dst;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < params.count) {
+        dst.data[i] = params.pattern;
+    }
+}
