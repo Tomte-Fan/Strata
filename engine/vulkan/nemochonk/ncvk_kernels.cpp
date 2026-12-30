@@ -236,13 +236,22 @@ bool mm_dense(Stream q, int code, const uint8_t* W, int N, int K, const float* X
     launch(q, code == C_S8R ? p30 : p16, pc, cdiv(static_cast<size_t>(N), 128), cdiv(static_cast<size_t>(T), 128));
     return true;
 }
-void mm_grouped(Stream q, int code, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap) {
+int mm_bucket(int nrows) {
+    // (rows of a grouped tile) 0: up to 16, 1: up to 32, 2: 64.  Matrix cores only; NCVK_MM_BUCKETS=0: always 64
+    static const bool on = mm_cm() && (!std::getenv("NCVK_MM_BUCKETS") || std::atoi(std::getenv("NCVK_MM_BUCKETS")) != 0);
+    return !on || nrows > 32 ? 2 : nrows > 16 ? 1 : 0;
+}
+void mm_grouped(Stream q, int code, int bucket, const Tile* tiles, int ntiles, int N, int K, const float* X, float* Y, const int32_t* ymap) {
     if (ntiles <= 0) return;
     MMPIPE(p3, "g3");
     MMPIPE(p7, "g7");
     MMPIPE(p9, "g9");
     PcMm pc{addr(X), 0, addr(Y), addr(tiles), ymap ? addr(ymap) : 0, g_e8p, g_d255, 0, N, K, ntiles};
-    const vk::Pipeline p = code == C_E8P ? p7 : code == C_S3K ? p3 : code == C_MXFP4 ? p9 : nullptr;
+    vk::Pipeline p = code == C_E8P ? p7 : code == C_S3K ? p3 : code == C_MXFP4 ? p9 : nullptr;
+    if (bucket < 2 && p) {
+        static const vk::Pipeline s[2][3] = {{pipe("nc_mm_g3_r16"), pipe("nc_mm_g7_r16"), pipe("nc_mm_g9_r16")}, {pipe("nc_mm_g3_r32"), pipe("nc_mm_g7_r32"), pipe("nc_mm_g9_r32")}};
+        p = s[bucket][code == C_S3K ? 0 : code == C_E8P ? 1 : 2];
+    }
     if (!p) { std::fprintf(stderr, "ncvk: mm_grouped of codec %d\n", code); std::exit(1); }
     for (int t0 = 0; t0 < ntiles; t0 += 65535) {
         pc.tiles = addr(tiles + t0);
@@ -489,8 +498,12 @@ void gdp_post(Stream q, const float* out, const float* proj, int proj_stride, co
 
 // ---- DSA ---------------------------------------------------------------------------------------------------------------------------------
 void dsa_attn(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int T, int past) {
-    PIPE(pa, "nc_dsa_attn");
     struct { uint64_t q, K, V, sel, out; int32_t topk, past, a, b; } pc{addr(qv), addr(K), addr(V), addr(sel), addr(out), topk, past, 0, 0};
+    // heads a work-group (the same bits): NCVK_DSA_HG=1 | 2 | 4
+    static const int hg = std::getenv("NCVK_DSA_HG") ? std::atoi(std::getenv("NCVK_DSA_HG")) : 2;
+    if (hg == 4) { PIPE(p4, "nc_dsa_attn_h4"); launch(q, p4, pc, static_cast<uint32_t>(T) * 4); return; }
+    if (hg == 2) { PIPE(p2, "nc_dsa_attn_h2"); launch(q, p2, pc, static_cast<uint32_t>(T) * 8); return; }
+    PIPE(pa, "nc_dsa_attn");
     launch(q, pa, pc, static_cast<uint32_t>(T) * 16);
 }
 void dsa_attn_decode2(Stream q, const float* qv, const float* K, const float* V, const int32_t* sel, int topk, float* out, int past, float* sc, float* part) {

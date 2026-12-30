@@ -29,8 +29,12 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 #define GROUPED 0
 #endif
 
+// GROUPED: ROWS_T = 64, 32 or 16 rows a tile (an expert's last rows go to the smallest tile that holds them: the same sums, less idle work)
+#ifndef ROWS_T
+#define ROWS_T 64
+#endif
 #if GROUPED
-const uint BM = 64u;
+const uint BM = uint(ROWS_T);
 #else
 const uint BM = 128u;
 #endif
@@ -38,10 +42,11 @@ const uint BN = 128u, BK = 32u;
 const uint RS = BK / 8u + 1u;
 const uint ROWS = BM + BN;
 const uint BUF = ROWS * RS;
-const uint SGM = BM / 64u, SGN = 8u / SGM;
+const uint SGM = BM > 64u ? BM / 64u : 1u, SGN = 8u / SGM;
 const uint WN = BN / SGN;
-const uint FM = 4u, FN = WN / 16u;
-const uint NL = ROWS * 4u / 256u;
+const uint FM = BM < 64u ? BM / 16u : 4u, FN = WN / 16u;
+const uint NF = ROWS * 4u;               // the loads of a step, NL of them an invocation (the last ones not by every invocation)
+const uint NL = (NF + 255u) / 256u;
 
 shared uvec4 sh[BUF];
 
@@ -75,22 +80,28 @@ void main() {
     uvec4 ra[NL], rb[NL];
     [[unroll]] for (uint l = 0u; l < NL; ++l) {
         const uint idx = tid + l * 256u;
-        ra[l] = fetch(idx >> 2u, idx & 3u, 0u);
-        rb[l] = fetch(idx >> 2u, idx & 3u, BK);
+        if (idx < NF) {
+            ra[l] = fetch(idx >> 2u, idx & 3u, 0u);
+            rb[l] = fetch(idx >> 2u, idx & 3u, BK);
+        }
     }
     for (uint s = 0u; s < ns; ++s) {
         if (s > 0u) barrier();
         if ((s & 1u) == 0u) {
             [[unroll]] for (uint l = 0u; l < NL; ++l) {
                 const uint idx = tid + l * 256u;
-                sh[(idx >> 2u) * RS + (idx & 3u)] = ra[l];
-                ra[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+                if (idx < NF) {
+                    sh[(idx >> 2u) * RS + (idx & 3u)] = ra[l];
+                    ra[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+                }
             }
         } else {
             [[unroll]] for (uint l = 0u; l < NL; ++l) {
                 const uint idx = tid + l * 256u;
-                sh[(idx >> 2u) * RS + (idx & 3u)] = rb[l];
-                rb[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+                if (idx < NF) {
+                    sh[(idx >> 2u) * RS + (idx & 3u)] = rb[l];
+                    rb[l] = fetch(idx >> 2u, idx & 3u, (s + 2u) * BK);
+                }
             }
         }
         barrier();
