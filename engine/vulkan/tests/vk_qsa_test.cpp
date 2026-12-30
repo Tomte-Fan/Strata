@@ -1413,19 +1413,26 @@ void test_prompt_attention(bool i8, bool cm) {
 }
 // VK_QSA_BENCH=1: the prompt attention at a 3,965-token prompt's shape (widths min(i + 1, 2048), int8 pools), the
 // vector and the matrix-core kernel, 5 timed calls each after a warm-up.  A measurement, not a check.
+// VK_QSA_BENCH_NQ=n (queries), VK_QSA_BENCH_POS0=p (the first query's position: a later chunk), VK_QSA_BENCH_CAP=c
+// (widths up to c) and VK_QSA_BENCH_FP16=1 (fp16 pools, the engine's default --kv) set the shape; STRATA_VK_PA_F16=0 / 1
+// picks the vector kernel for fp16 pools (qsa_prompt_attn.comp / qsa_prompt_attn_f16.comp).
 void bench_prompt_attention() {
     const QsaShapes s = qsa_real_shapes();
     const int nh = int(s.n_head), nhkv = int(s.head_dim) > 0 ? int(s.n_head_kv) : 0, sd = int(s.head_dim);
-    const int n_q = 3965, cap = 2048;
-    const int pages = (n_q + int(s.page_size) - 1) / int(s.page_size);
+    auto env_int = [](const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; };
+    const int n_q = env_int("VK_QSA_BENCH_NQ", 3965), cap = env_int("VK_QSA_BENCH_CAP", 2048);
+    const int pos0 = env_int("VK_QSA_BENCH_POS0", 0);
+    const bool fp16 = env_int("VK_QSA_BENCH_FP16", 0) != 0;
+    const int pages = (pos0 + n_q + int(s.page_size) - 1) / int(s.page_size);
     const int rows = pages * nhkv * int(s.page_size);
     std::vector<int32_t> table(static_cast<size_t>(pages));
     for (int i = 0; i < pages; ++i) table[size_t(i)] = i;
     std::vector<int32_t> ids(static_cast<size_t>(n_q) * cap, 0), steps(static_cast<size_t>(n_q * kStepCount), 0);
     std::mt19937 rng(5);
     for (int b = 0; b < n_q; ++b) {
-        const int w = std::min(b + 1, cap);
-        for (int j = 0; j < w; ++j) ids[size_t(b) * cap + j] = w == b + 1 ? j : int(rng() % uint32_t(b + 1));
+        const int pos = pos0 + b;
+        const int w = std::min(pos + 1, cap);
+        for (int j = 0; j < w; ++j) ids[size_t(b) * cap + j] = w == pos + 1 ? j : int(rng() % uint32_t(pos + 1));
         qsa_step_fill(steps.data() + b * kStepCount, w - 1, s);
     }
     std::vector<float> q = payload(size_t(n_q) * nh * sd, 81);
@@ -1454,10 +1461,26 @@ void bench_prompt_attention() {
     upload(dsteps, steps.data(), steps.size() * 4);
     upload(dq, q.data(), q.size() * 4);
     QsaAttnPools pools;
-    pools.k_q = static_cast<const int8_t*>(dk);
-    pools.v_q = static_cast<const int8_t*>(dv);
-    pools.k_scale = static_cast<const uint16_t*>(dks);
-    pools.v_scale = static_cast<const uint16_t*>(dvs);
+    void* dk16 = nullptr;
+    void* dv16 = nullptr;
+    if (fp16) {   // the same codes times their scales, as fp16 values
+        std::vector<uint16_t> k16(kq.size()), v16(vq.size());
+        for (size_t i = 0; i < kq.size(); ++i) {
+            k16[i] = f16_from_f32(float(kq[i]) * 0.0025f * float(1 + i % 8u));
+            v16[i] = f16_from_f32(float(vq[i]) * 0.005f * float(1 + (i / 64u) % 8u));
+        }
+        dk16 = dev_alloc(k16.size() * 2);
+        dv16 = dev_alloc(v16.size() * 2);
+        upload(dk16, k16.data(), k16.size() * 2);
+        upload(dv16, v16.data(), v16.size() * 2);
+        pools.k_pool = static_cast<const uint16_t*>(dk16);
+        pools.v_pool = static_cast<const uint16_t*>(dv16);
+    } else {
+        pools.k_q = static_cast<const int8_t*>(dk);
+        pools.v_q = static_cast<const int8_t*>(dv);
+        pools.k_scale = static_cast<const uint16_t*>(dks);
+        pools.v_scale = static_cast<const uint16_t*>(dvs);
+    }
     pools.page_table = static_cast<const int32_t*>(dtab);
     std::vector<float> ref;   // the vector kernel's output: the matrix-core kernel against it (information)
     for (const char* mode : {"0", "1"}) {
@@ -1472,8 +1495,8 @@ void bench_prompt_attention() {
         for (int r = 0; r < 5; ++r) call();
         device_synchronize();
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
-        std::printf("vk_qsa_test: bench: %s kernel %.2f ms a call (%d queries, widths up to %d)\n",
-                    mode[0] == '1' ? "matrix-core" : "vector", ms, n_q, cap);
+        std::printf("vk_qsa_test: bench: %s kernel %.2f ms a call (%d queries from position %d, widths up to %d, %s pools)\n",
+                    mode[0] == '1' ? "matrix-core" : "vector", ms, n_q, pos0, cap, fp16 ? "fp16" : "int8");
         std::vector<float> got(q.size());
         download(got.data(), dout, got.size() * 4);
         if (mode[0] == '0') {
@@ -1492,6 +1515,8 @@ void bench_prompt_attention() {
     }
     unsetenv("STRATA_VK_PA_CM");
     for (void* p : {dk, dv, dks, dvs, dtab, dids, dsteps, dq, dout}) free_device(p);
+    if (dk16) free_device(dk16);
+    if (dv16) free_device(dv16);
 }
 }  // namespace
 
@@ -1521,6 +1546,12 @@ int main() {
     test_prompt_attention(true, false);
     test_prompt_attention(false, true);
     test_prompt_attention(true, true);
+    for (const char* f16 : {"0", "1"}) {   // fp16 pools on qsa_prompt_attn.comp (the way back) and on qsa_prompt_attn_f16.comp
+        setenv("STRATA_VK_PA_F16", f16, 1);
+        std::printf("vk_qsa_test: STRATA_VK_PA_F16=%s\n", f16);
+        test_prompt_attention(false, false);
+    }
+    unsetenv("STRATA_VK_PA_F16");
 
     std::printf("vk_qsa_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

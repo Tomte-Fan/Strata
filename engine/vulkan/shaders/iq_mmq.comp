@@ -75,14 +75,28 @@ const uint BN = 64u, BM = 64u, KB = 4u, RT = 4u, ET = 8u;   // rows, entries, bl
 #else
 const uint BN = 64u, BM = 32u, KB = 8u, RT = 2u, ET = 4u;
 #endif
-shared uvec4 ws[BN][KB * 2u + 1u];        // a row's 8 blocks as 16 uvec4 (+1: bank spread)
-shared vec2 wd[BN][KB];   // the block's two scales: values 0..15, 16..31
-shared float wm[BN][KB];  // the block's additive term (a min: Q4_K / Q5_K -dmin * m, Q5_1 +m; 0 for the others)
-shared uvec4 xs[BM][KB * 2u + 1u];
-shared float xd[BM][KB];
-shared float xsum[BM][KB];   // d * (sum of the block's 32 codes): what the additive term multiplies (Q2_K: of codes 0..15)
-shared float wm2[BN][KB];    // Q2_K: the min of values 16..31
-shared float xsum2[BM][KB];  // Q2_K: d * (sum of codes 16..31)
+#ifdef MMQ_BIG
+// Bank spread: a wave reads 8 weight rows 4 apart and 4 entries 8 apart, which at 36 words a row fell on 2 and 1 bank
+// positions (4-way conflicts on every read); a pad row after every 4th weight row and every 8th entry spreads them
+// (the same values in other places: the same bits).  With the prefetch below (w_fetch): RX 6900 XT, vk-bench-experts
+// BENCH_I8, IQ3_S / IQ4_NL, us: 16 experts x 256 entries 2,027 -> 1,871, 80 x 64 2,658 -> 2,486, 16 x 64 630 -> 600; the
+// padding alone 1,998 -> 1,871, the weight prefetch alone 1.5-2%.  vk-mmq's VK_MMQ_HASH: iq_mmq's bits, 27 cases.
+#define WP(r) ((r) + ((r) >> 2u))
+#define XP(e) ((e) + ((e) >> 3u))
+const uint WROWS = BN + BN / 4u, XROWS = BM + BM / 8u;
+#else
+#define WP(r) (r)
+#define XP(e) (e)
+const uint WROWS = BN, XROWS = BM;
+#endif
+shared uvec4 ws[WROWS][KB * 2u + 1u];        // a row's 8 blocks as 16 uvec4 (+1: bank spread)
+shared vec2 wd[WROWS][KB];   // the block's two scales: values 0..15, 16..31
+shared float wm[WROWS][KB];  // the block's additive term (a min: Q4_K / Q5_K -dmin * m, Q5_1 +m; 0 for the others)
+shared uvec4 xs[XROWS][KB * 2u + 1u];
+shared float xd[XROWS][KB];
+shared float xsum[XROWS][KB];   // d * (sum of the block's 32 codes): what the additive term multiplies (Q2_K: of codes 0..15)
+shared float wm2[WROWS][KB];    // Q2_K: the min of values 16..31
+shared float xsum2[XROWS][KB];  // Q2_K: d * (sum of codes 16..31)
 #ifdef MMQ_BIG
 // grid y is the list of (expert, entry tile) pairs (the host sizes it from the record's tiles), not experts x the most tiles:
 // most of that grid had no entries, and an empty workgroup still waited for two loads before it left
@@ -91,6 +105,80 @@ shared int s_sel[2];    // this workgroup's expert and entry tile
 #endif
 
 #include "iq_mmq_decode.glsl"
+
+#ifdef MMQ_BIG
+// The next k step's raw weight words (IQ3_S, IQ4_NL: the formats with a prefetch) are loaded into registers before this
+// step's dots and decoded after them, so the loads' latency hides under the dots (w_fetch / w_decode: decode_block2's
+// arithmetic on the same bytes, so the same values).  r[9] is the block's byte offset, or ~0 for a block past the rows.
+const uint WU = (BN * KB) / NT;   // weight units a thread
+bool w_pf() { return pc.fmt == 20 || pc.fmt == 21; }
+uint w_fun(uint lo, uint hi, uint sh) { return sh == 0u ? lo : (lo >> sh) | (hi << (32u - sh)); }   // iq_rd's select
+void w_fetch(IQ w, uint off, uint sb, bool live, out uint r[10]) {
+    for (uint i = 0u; i < 9u; ++i) r[i] = 0u;
+    r[9] = 0xFFFFFFFFu;
+    if (!live) return;
+    const uint64_t b = uint64_t(w);
+    if (pc.fmt == 21) {
+        const uint io = sb & 7u, wb = off + (sb >> 3u) * 110u;
+        const uvec2 dq = IQ2(b + uint64_t(wb & ~3u)).v;
+        const uint qa = (wb + 2u + 8u * io) & ~3u;
+        const uvec2 q01 = IQ2(b + uint64_t(qa)).v;
+        const uvec2 spv = IQ2(b + uint64_t((wb + 74u + 4u * io) & ~3u)).v;
+        r[0] = dq.x; r[1] = dq.y; r[2] = q01.x; r[3] = q01.y; r[4] = IQ1(b + uint64_t(qa + 8u)).v;
+        r[5] = spv.x; r[6] = spv.y;
+        r[7] = IQ1(b + uint64_t((wb + 66u + io) & ~3u)).v;
+        r[8] = IQ1(b + uint64_t((wb + 106u + (2u * io) / 4u) & ~3u)).v;
+        r[9] = wb;
+    } else {
+        const uint wb = off + sb * 18u, base = wb & ~3u;
+        const uvec4 a = IQ4V(b + uint64_t(base)).v;
+        const uvec2 c = IQ2(b + uint64_t(base + 16u)).v;
+        r[0] = a.x; r[1] = a.y; r[2] = a.z; r[3] = a.w; r[4] = c.x; r[5] = c.y;
+        r[9] = wb;
+    }
+}
+uint w_word(uint r[10], uint off) {   // iq_rd at byte `off` from the fetched span's aligned start
+    const uint i = off >> 2u;
+    return w_fun(r[i], r[min(i + 1u, 8u)], 8u * (off & 3u));
+}
+void w_decode(uint r[10], uint sb, out int v[8], out vec2 sc) {
+    for (uint t = 0u; t < 8u; ++t) v[t] = 0;
+    sc = vec2(0.0);
+    if (r[9] == 0xFFFFFFFFu) return;
+    const uint wb = r[9];
+    float scale;
+    if (pc.fmt == 21) {
+        const uint io = sb & 7u, iqs = 2u * io;
+        const uint aq = wb + 2u + 8u * io, sq = 8u * (aq & 3u);
+        const uint q0 = w_fun(r[2], r[3], sq), q1 = w_fun(r[3], r[4], sq);
+        const uint qh = (r[7] >> (8u * ((wb + 66u + io) & 3u))) & 0xFFu;
+        const uint sp = w_fun(r[5], r[6], 8u * ((wb + 74u + 4u * io) & 3u));
+        for (int l0 = 0; l0 < 8; l0 += 2) {
+            const uint qs_l0 = l0 < 4 ? byteat(q0, uint(l0)) : byteat(q1, uint(l0 - 4));
+            const uint qs_l1 = (l0 + 1) < 4 ? byteat(q0, uint(l0 + 1)) : byteat(q1, uint(l0 + 1 - 4));
+            const uint g0 = IQ_IQ3S_GRID[qs_l0 | ((qh << uint(8 - l0)) & 0x100u)];
+            const uint g1 = IQ_IQ3S_GRID[qs_l1 | ((qh << uint(7 - l0)) & 0x100u)];
+            const uint sbt = byteat(sp, uint(l0 / 2));
+            const int signs0 = vcmpne4(((sbt & 3u) << 7u) | ((sbt & 0x0Cu) << 21u));
+            const int signs1 = vcmpne4(((sbt & 0x30u) << 3u) | ((sbt & 0xC0u) << 17u));
+            v[l0] = vsub4(int(g0) ^ signs0, signs0);
+            v[l0 + 1] = vsub4(int(g1) ^ signs1, signs1);
+        }
+        const uint sbyte = (r[8] >> (8u * ((wb + 106u + iqs / 4u) & 3u))) & 0xFFu;
+        const int scl = 1 + 2 * int((sbyte >> ((iqs << 1u) & 4u)) & 0xFu);
+        scale = unpack_f16(w_fun(r[0], r[1], 8u * (wb & 3u)) & 0xFFFFu) * float(scl);
+    } else {
+        const uint o = wb & 3u;
+        for (uint j = 0u; j < 4u; ++j) {
+            const ivec2 t = table16(w_word(r, o + 2u + 4u * j));
+            v[j] = t.x;
+            v[4u + j] = t.y;
+        }
+        scale = unpack_f16(w_word(r, o) & 0xFFFFu);
+    }
+    sc = vec2(scale);
+}
+#endif
 
 void main() {
     const uint tid = gl_LocalInvocationIndex;
@@ -124,6 +212,8 @@ void main() {
     IQ x = IQ(pc.x_addr);
     const bool down = pc.mode == 1;
     const bool min2 = pc.fmt == 10;   // Q2_K: a min a 16 values, so two activation sums a block
+    // one scale for all 32 values and no min (Q8_0, IQ3_XXS, IQ4_NL, IQ3_S, IQ4_XS, Q2_0): the dots take the short form
+    const bool one = pc.fmt == 8 || pc.fmt == 18 || pc.fmt == 20 || pc.fmt == 21 || pc.fmt == 23 || pc.fmt == 42;
 
     // staging roles: X - entry (tid + u NT) / KB, block (tid + u NT) % KB; W - (row, block) tid, tid + NT, ...
     const uint XU = (BM * KB + NT - 1u) / NT;   // X units a thread
@@ -147,6 +237,30 @@ void main() {
     float acc[RT][ET];
     for (uint j = 0u; j < RT; ++j)
         for (uint c = 0u; c < ET; ++c) acc[j][c] = 0.0;
+#ifdef MMQ_BIG
+    // the raw words of the next k step (X: every format; W: w_pf's), loaded before this step's dots
+    uvec4 xa_n[XU], xb_n[XU];
+    uint xd_n[XU];
+    uint wr_n[WU][10];
+    const bool pf = w_pf();
+    // a W unit's byte offset (row) and block; the same roles as the staging loop below
+    #define W_OFF(r) (down ? pc.up_off + (r) * pc.row_bytes : int(r) < pc.n_ff ? (r) * pc.row_bytes : pc.up_off + ((r) - uint(pc.n_ff)) * pc.row_bytes)
+    #define PREFETCH(S0) \
+        for (uint u = 0u; u < XU; ++u) { \
+            const uint xi = (tid + u * NT) / KB, sb = (S0) + (tid + u * NT) % KB; \
+            xa_n[u] = uvec4(0u); xb_n[u] = uvec4(0u); xd_n[u] = 0u; \
+            if (xi < BM && xrows[u] != 0xFFFFFFFFu && sb < uint(pc.nsb)) { \
+                const uint yb = xrows[u] + sb * 36u; \
+                xd_n[u] = iq_w1(x, yb); xa_n[u] = iq_g4(x, yb + 4u); xb_n[u] = iq_g4(x, yb + 20u); \
+            } \
+        } \
+        if (pf) \
+            for (uint u = 0u; u < WU; ++u) { \
+                const uint t = tid + u * NT, r = n0 + t / KB, sb = (S0) + t % KB; \
+                w_fetch(blob, int(r) < pc.rows ? W_OFF(r) : 0u, sb, int(r) < pc.rows && sb < uint(pc.nsb), wr_n[u]); \
+            }
+    PREFETCH(0u)
+#endif
     for (uint sb0 = 0u; sb0 < uint(pc.nsb); sb0 += KB) {
         for (uint u = 0u; u < XU; ++u) {   // X: block sb0 + xb of entry xi
             const uint xi = (tid + u * NT) / KB, xb = (tid + u * NT) % KB;
@@ -157,65 +271,102 @@ void main() {
             uvec4 a = uvec4(0u), b = uvec4(0u);
             float d = 0.0;
             int qsum = 0, qlo = 0, qhi = 0;
+#ifdef MMQ_BIG
+            {   // prefetched (zeros for a dead entry or block: the same zeros below)
+                d = unpack_f16(xd_n[u] & 0xFFFFu);
+                a = xa_n[u];
+                b = xb_n[u];
+#else
             if (x_live && sb < uint(pc.nsb)) {
-                const uint yb = xrow + sb * 36u;
-                d = unpack_f16(iq_rd(x, yb) & 0xFFFFu);
-                a = uvec4(iq_rd(x, yb + 4u), iq_rd(x, yb + 8u), iq_rd(x, yb + 12u), iq_rd(x, yb + 16u));
-                b = uvec4(iq_rd(x, yb + 20u), iq_rd(x, yb + 24u), iq_rd(x, yb + 28u), iq_rd(x, yb + 32u));
+                const uint yb = xrow + sb * 36u;   // 4-byte aligned: one word and two 16-byte reads
+                d = unpack_f16(iq_w1(x, yb) & 0xFFFFu);
+                a = iq_g4(x, yb + 4u);
+                b = iq_g4(x, yb + 20u);
+#endif
                 if (min2) {
                     for (uint i = 0u; i < 4u; ++i) { qlo = dp4a(0x01010101, int(a[i]), qlo); qhi = dp4a(0x01010101, int(b[i]), qhi); }
                 } else {
                     for (uint i = 0u; i < 4u; ++i) qsum = dp4a(0x01010101, int(b[i]), dp4a(0x01010101, int(a[i]), qsum));
                 }
             }
-            xs[xi][2u * xb] = a;
-            xs[xi][2u * xb + 1u] = b;
-            xd[xi][xb] = d;
-            xsum[xi][xb] = d * float(min2 ? qlo : qsum);
-            xsum2[xi][xb] = d * float(qhi);
+            xs[XP(xi)][2u * xb] = a;
+            xs[XP(xi)][2u * xb + 1u] = b;
+            xd[XP(xi)][xb] = d;
+            xsum[XP(xi)][xb] = d * float(min2 ? qlo : qsum);
+            xsum2[XP(xi)][xb] = d * float(qhi);
         }
         for (uint t = tid; t < BN * KB; t += NT) {   // W: block sb0 + (t % 8) of row n0 + t / 8, decoded
             const uint wr = t / KB, wbk = t % KB, sb = sb0 + wbk, r = n0 + wr;
             int v[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
             vec2 sc = vec2(0.0);
             float mn = 0.0, mn2 = 0.0;
+#ifdef MMQ_BIG
+            if (pf) w_decode(wr_n[t / NT], sb, v, sc);
+            else
+#endif
             if (int(r) < pc.rows && sb < uint(pc.nsb)) {
                 uint off;
                 if (down) off = pc.up_off + r * pc.row_bytes;
                 else off = int(r) < pc.n_ff ? r * pc.row_bytes : pc.up_off + (r - uint(pc.n_ff)) * pc.row_bytes;
                 decode_block2(blob, off, sb, v, sc, mn, mn2);
             }
-            ws[wr][2u * wbk] = uvec4(v[0], v[1], v[2], v[3]);
-            ws[wr][2u * wbk + 1u] = uvec4(v[4], v[5], v[6], v[7]);
-            wd[wr][wbk] = sc;
-            wm[wr][wbk] = mn;
-            wm2[wr][wbk] = mn2;
+            ws[WP(wr)][2u * wbk] = uvec4(v[0], v[1], v[2], v[3]);
+            ws[WP(wr)][2u * wbk + 1u] = uvec4(v[4], v[5], v[6], v[7]);
+            wd[WP(wr)][wbk] = sc;
+            wm[WP(wr)][wbk] = mn;
+            wm2[WP(wr)][wbk] = mn2;
         }
         barrier();
+#ifdef MMQ_BIG
+        if (sb0 + KB < uint(pc.nsb)) { PREFETCH(sb0 + KB) }
+#endif
         // Q2_K's second min outside the loop: a branch per output split the loop into one basic block per entry, and
         // each waited for its shared-memory reads there (the same terms in the same order either way)
         if (!w_live) {
+        } else if (one) {   // one scale a block and no min: the block's 8 dots summed as integers, one float step (the two
+            // halves' cvt / mul / fma each were as many float instructions as dots: RX 6900 XT, vk-bench-experts BENCH_I8,
+            // IQ3_S / IQ4_NL, 16 experts x 256 entries 2,257 -> 2,047 us)
+            for (uint b = 0u; b < KB; ++b) {
+                uvec4 wa[RT], wb[RT];
+                float d1[RT];
+                for (uint j = 0u; j < RT; ++j) {
+                    wa[j] = ws[WP(RT * ty + j)][2u * b];
+                    wb[j] = ws[WP(RT * ty + j)][2u * b + 1u];
+                    d1[j] = wd[WP(RT * ty + j)][b].x;
+                }
+                for (uint c = 0u; c < ET; ++c) {
+                    const uint e = ET * tx + c;
+                    const uvec4 xa = xs[XP(e)][2u * b], xb2 = xs[XP(e)][2u * b + 1u];
+                    const float dy = xd[XP(e)][b];
+                    for (uint j = 0u; j < RT; ++j) {
+                        int sa = 0;
+                        for (uint i = 0u; i < 4u; ++i) sa = dp4a(int(wa[j][i]), int(xa[i]), sa);
+                        for (uint i = 0u; i < 4u; ++i) sa = dp4a(int(wb[j][i]), int(xb2[i]), sa);
+                        acc[j][c] = fma(d1[j] * dy, float(sa), acc[j][c]);
+                    }
+                }
+            }
         } else if (min2) {
             for (uint b = 0u; b < KB; ++b) {
                 uvec4 wa[RT], wb[RT];
                 vec2 dd[RT];
                 float mm[RT];
                 for (uint j = 0u; j < RT; ++j) {
-                    wa[j] = ws[RT * ty + j][2u * b];
-                    wb[j] = ws[RT * ty + j][2u * b + 1u];
-                    dd[j] = wd[RT * ty + j][b];
-                    mm[j] = wm[RT * ty + j][b];
+                    wa[j] = ws[WP(RT * ty + j)][2u * b];
+                    wb[j] = ws[WP(RT * ty + j)][2u * b + 1u];
+                    dd[j] = wd[WP(RT * ty + j)][b];
+                    mm[j] = wm[WP(RT * ty + j)][b];
                 }
                 for (uint c = 0u; c < ET; ++c) {
                     const uint e = ET * tx + c;
-                    const uvec4 xa = xs[e][2u * b], xb2 = xs[e][2u * b + 1u];
-                    const float dy = xd[e][b];
+                    const uvec4 xa = xs[XP(e)][2u * b], xb2 = xs[XP(e)][2u * b + 1u];
+                    const float dy = xd[XP(e)][b];
                     for (uint j = 0u; j < RT; ++j) {
                         int sa = 0, sbb = 0;   // values 0..15 / 16..31
                         for (uint i = 0u; i < 4u; ++i) sa = dp4a(int(wa[j][i]), int(xa[i]), sa);
                         for (uint i = 0u; i < 4u; ++i) sbb = dp4a(int(wb[j][i]), int(xb2[i]), sbb);
-                        acc[j][c] += (dd[j].x * dy) * float(sa) + (dd[j].y * dy) * float(sbb) + mm[j] * xsum[e][b];
-                        acc[j][c] += wm2[RT * ty + j][b] * xsum2[e][b];   // Q2_K: values 16..31's min
+                        acc[j][c] += (dd[j].x * dy) * float(sa) + (dd[j].y * dy) * float(sbb) + mm[j] * xsum[XP(e)][b];
+                        acc[j][c] += wm2[WP(RT * ty + j)][b] * xsum2[XP(e)][b];   // Q2_K: values 16..31's min
                     }
                 }
             }
@@ -225,20 +376,20 @@ void main() {
                 vec2 dd[RT];
                 float mm[RT];
                 for (uint j = 0u; j < RT; ++j) {
-                    wa[j] = ws[RT * ty + j][2u * b];
-                    wb[j] = ws[RT * ty + j][2u * b + 1u];
-                    dd[j] = wd[RT * ty + j][b];
-                    mm[j] = wm[RT * ty + j][b];
+                    wa[j] = ws[WP(RT * ty + j)][2u * b];
+                    wb[j] = ws[WP(RT * ty + j)][2u * b + 1u];
+                    dd[j] = wd[WP(RT * ty + j)][b];
+                    mm[j] = wm[WP(RT * ty + j)][b];
                 }
                 for (uint c = 0u; c < ET; ++c) {
                     const uint e = ET * tx + c;
-                    const uvec4 xa = xs[e][2u * b], xb2 = xs[e][2u * b + 1u];
-                    const float dy = xd[e][b];
+                    const uvec4 xa = xs[XP(e)][2u * b], xb2 = xs[XP(e)][2u * b + 1u];
+                    const float dy = xd[XP(e)][b];
                     for (uint j = 0u; j < RT; ++j) {
                         int sa = 0, sbb = 0;   // values 0..15 / 16..31
                         for (uint i = 0u; i < 4u; ++i) sa = dp4a(int(wa[j][i]), int(xa[i]), sa);
                         for (uint i = 0u; i < 4u; ++i) sbb = dp4a(int(wb[j][i]), int(xb2[i]), sbb);
-                        acc[j][c] += (dd[j].x * dy) * float(sa) + (dd[j].y * dy) * float(sbb) + mm[j] * xsum[e][b];
+                        acc[j][c] += (dd[j].x * dy) * float(sa) + (dd[j].y * dy) * float(sbb) + mm[j] * xsum[XP(e)][b];
                     }
                 }
             }

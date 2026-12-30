@@ -173,6 +173,32 @@ struct PcRed {
 };
 static_assert(sizeof(PcRed) == 40, "pf_gemm_red.comp's push block");
 
+// pf_gemm_big_d2 for BF16 products too (the hyper-connection read's down and up, the router, the QSA indexer): their
+// operands are turned to FP16 as they go to shared memory - exact for the magnitudes FP16 holds as normal numbers, which
+// the normed activations and the weights are in, as on the RX 7000 / 9000 matrix cores (STRATA_VK_GEMM_CM_BF16).
+// RX 6900 XT, vk-gemm's VK_GEMM_BENCH_T 8192 with VK_GEMM_BENCH_BF16, ms FP32 -> dot2: N 320 K 10,240 (3 slices) 4.72 ->
+// 3.55, N 512 K 2,560 1.80 -> 1.44; a 16K Flash-Next prompt 14.66-14.67 -> 14.18-14.20 s, 4K 3.77 -> 3.67 s.
+// STRATA_VK_BF16_DOT2=0 keeps them on pf_gemm_big's FP32 form.
+bool bf16_dot2() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_VK_BF16_DOT2"); return !(e && e[0] == '0'); }();
+    return on;
+}
+
+// pf_gemm_big's split k (flags bits 8-15, grid z = the slice, pf_gemm_red adds the partials in slice order): a product
+// of fewer than 320 tiles (two rounds of an RX 6900 XT's 160 workgroup slots) over a long k leaves most of the card idle,
+// so its k is cut into S = min(8, 640 / tiles rounded up, k steps / 8) slices.  The prompt's hyper-connection down
+// (N 320 K 10,240) on an RX 6900 XT, vk-gemm's VK_GEMM_BENCH_T with VK_GEMM_BENCH_BF16, ms: 8,192 tokens (192 tiles)
+// 5.46 -> 4.62 at S 4, 4,017 tokens (96 tiles) 3.33 -> 2.27 at S 6; the router (N 512 K 2,560) 1.90 -> 1.75; N 48 and
+// N 128 (64 tiles) 0.60 -> 0.47-0.55.  In the engine, a 16K Flash-Next prompt's down+silu 1,382-1,446 -> 1,144-1,146 ms.
+// STRATA_VK_BIG_SPLIT=0 keeps one slice, =<S> takes S slices for every such product.
+uint64_t big_split(uint64_t tiles, uint64_t nst, uint64_t tn) {
+    static const int sw = [] { const char* e = std::getenv("STRATA_VK_BIG_SPLIT"); return e && *e ? std::atoi(e) : -1; }();
+    if (sw == 0 || sw == 1 || tiles >= 320) return 1;
+    uint64_t S = std::min<uint64_t>({sw > 1 ? uint64_t(sw) : std::min<uint64_t>(8, (640 + tiles - 1) / tiles), 32, nst / 8});
+    while (S > 1 && S * tn * 4 > kSplitScratch) --S;
+    return S < 1 ? 1 : S;
+}
+
 void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
               float beta, int64_t ldx, void* stream) {
     if (T <= 0 || N <= 0 || K <= 0) return;
@@ -227,7 +253,17 @@ void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int6
     // XT, ms dot -> split: N 256 K 8,192 at 63 tokens 0.103 -> 0.043, 127 0.181 -> 0.047, 383 0.486 -> 0.087; N 256 K 2,048
     // at 127 0.057 -> 0.028, 383 0.163 -> 0.033; at 15 tokens the dot shape is as fast or faster (0.016 -> 0.023).
     const bool narrow_cm = N >= cm_dot_min_n && (T >= 384 || (cm_split_on() && T >= 32));
-    const bool dot = sw == 1 || (sw == -1 && tiles < 160 && K >= 512 && !(cm_dev && (narrow_cm || N >= cm_wide_n)));
+    // A product of at most 8 columns (the hyper-connection mix's 4, the 1-column gates) takes the dot shape at any length:
+    // a tile spends nearly all its columns on nothing.  8,192 tokens, vk-gemm's VK_GEMM_BENCH_T with VK_GEMM_BENCH_BF16,
+    // ms tile -> dot: RX 6900 XT N 4 K 10,240 2.06 -> 0.33, N 1 K 2,560 0.59 -> 0.065; RX 7900 XTX (matrix cores) 1.16 ->
+    // 0.38, 0.32 -> 0.06.  N 48 stays on the tiles (0.60 -> 0.66 and 0.33 -> 0.58 as dot).  STRATA_VK_GEMM_THIN_N=<n>
+    // moves the width (0: the old rule).
+    static const int thin_n = [] {
+        const char* e = std::getenv("STRATA_VK_GEMM_THIN_N");
+        return e != nullptr && e[0] != '\0' ? std::atoi(e) : 8;
+    }();
+    const bool thin = N <= thin_n && K >= 512;
+    const bool dot = sw == 1 || (sw == -1 && (thin || (tiles < 160 && K >= 512 && !(cm_dev && (narrow_cm || N >= cm_wide_n)))));
     const PcGemm pc{mode, int32_t(T), int32_t(N), int32_t(K), int32_t(ldy), int32_t(ldx), beta,
                     (vec ? 1 : 0) | (dot ? 2 : 0), xa, wa, addr(Y, "prefill gemm")};
     // The matrix cores take a product of the tile shape with the vector loads' alignment (their 16-byte loads need it):
@@ -266,11 +302,30 @@ void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int6
                 return;
             }
         }
-    } else if (const bool d2 = mode == 1 && strata::gpu::vulkan::device_has_mixed_dot2(); !dot && big_on(T, N, d2)) {
-        // FP16 operands take the dot2 form where the device has it (STRATA_VK_MIXDOT=0: never)
+    } else if (const bool d2 = (mode == 1 || (mode == 0 && bf16_dot2())) && strata::gpu::vulkan::device_has_mixed_dot2();
+               !dot && big_on(T, N, d2)) {
+        // FP16 operands take the dot2 form where the device has it (STRATA_VK_MIXDOT=0: never), and so do BF16 ones
         g.x = uint32_t((uint64_t(N) + 127) / 128);
         g.y = uint32_t((uint64_t(T) + 127) / 128);
-        const Error e = dispatch((Stream) stream, module_pipe(d2 ? "pf_gemm_big_d2" : "pf_gemm_big"), &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
+        const uint64_t S = big_split(uint64_t(g.x) * g.y, (uint64_t(K) + 31) / 32, uint64_t(T) * uint64_t(N));
+        Error e;
+        if (S > 1) {
+            PcGemm ps = pc;
+            ps.ldy = int32_t(N);
+            ps.beta = 0.0f;
+            ps.flags |= int32_t(S) << 8;
+            ps.y = addr(split_scratch(stream), "prefill gemm split");
+            g.z = uint32_t(S);
+            e = dispatch((Stream) stream, module_pipe(d2 ? "pf_gemm_big_d2" : "pf_gemm_big"), &ps, sizeof ps, nullptr, 0, g, Grid{256, 1, 1});
+            if (e == kSuccess) {
+                const PcRed pr{int32_t(T), int32_t(N), int32_t(ldy), int32_t(S), beta, 0, ps.y, pc.y};
+                Grid gr;
+                gr.x = uint32_t((uint64_t(T) * uint64_t(N) + 255) / 256);
+                e = dispatch((Stream) stream, module_pipe("pf_gemm_red"), &pr, sizeof pr, nullptr, 0, gr, Grid{256, 1, 1});
+            }
+        } else {
+            e = dispatch((Stream) stream, module_pipe(d2 ? "pf_gemm_big_d2" : "pf_gemm_big"), &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
+        }
         if (e != kSuccess) {
             std::fprintf(stderr, "prefill gemm: dispatch failed (%d)\n", int(e));
             std::exit(1);
