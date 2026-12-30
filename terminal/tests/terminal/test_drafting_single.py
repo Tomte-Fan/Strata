@@ -141,6 +141,42 @@ class EveryChoiceOnEveryBackend(Base):
         self.assertTrue(drafting.blocked_by(["--batch", "3"], named=True, backend="Metal"))
         self.assertFalse(drafting.blocked_by([], slots=4, named=True, backend="cuda"))
 
+    def test_vulkan_has_no_per_request_dflash2_drafters(self):
+        """The AMD Vulkan engine, like Metal, has no per-request DFlash2 drafters (generate.cpp batch_df2_wanted is off there): DFlash2 named with several requests
+        would run the slots with no drafts at all, so it is the MTP with the usual reason; one request at a time stays DFlash2."""
+        for slots in (2, 4):
+            self.assertTrue(drafting.blocked_by([], slots=slots, named=True, backend="vulkan"))
+            self.assertTrue(drafting.blocked_by(["--batch", str(slots)], named=True, backend="Vulkan"))
+            self.assertTrue(drafting.blocked_by([], slots=slots, backend="vulkan", slot_drafts=True))
+        self.assertFalse(drafting.blocked_by([], slots=1, named=True, backend="vulkan"))
+        self.assertFalse(drafting.blocked_by([], named=True, backend="vulkan"))
+        for slots in (2, 4):
+            d, args = self.apply(self.cfg(drafting="dflash2"), "qwen", "vulkan", ["gfx1100"], slots=slots)
+            self.assertEqual((d.drafter, d.note, loaded(args)), ("mtp", drafting.NOT_HERE, {"mtp"}), slots)
+            self.assertFalse([a for a in args if a.startswith("--draft")])
+        d, args = self.apply(self.cfg(drafting="dflash2"), "qwen", "vulkan", ["gfx1100"], slots=1)
+        self.assertEqual((d.drafter, d.note), ("dflash2", ""), "one request on the Vulkan engine is DFlash2")
+
+    def test_the_vulkan_engine_is_told_by_its_folder_when_the_config_says_hip(self):
+        """A real start: the run config's "backend" is the card's make ("hip") for the Vulkan engine too, so the engine's own folder (engine-component.json, BUILD.json)
+        decides the slot rule. A HIP engine on the same card keeps DFlash2 with a drafter per request."""
+        for family, want in (("vulkan", "mtp"), ("hip", "dflash2")):
+            folder = Path(self.tmp.name) / f"engine-{family}"
+            folder.mkdir()
+            exe = folder / "strata"
+            exe.write_bytes(self.exe.read_bytes())
+            (folder / "engine-component.json").write_text('{"backend": "%s"}' % family, encoding="utf-8")
+            self.assertEqual(drafting.engine_family_of(exe), family)
+            cfg = self.cfg(drafting="dflash2")
+            d = drafting.apply(cfg, data_dir=self.data, family="qwen", backend="hip", archs=["gfx1100"], engine=exe, slots=2)
+            self.assertEqual((d.drafter, loaded(cfg["args"])), (want, {want}), family)
+        bare = Path(self.tmp.name) / "engine-build"
+        bare.mkdir()
+        (bare / "BUILD.json").write_text('{"version": "0.1.77", "backend": "vulkan"}', encoding="utf-8")
+        self.assertEqual(drafting.engine_family_of(bare / "strata"), "vulkan", "a build folder's BUILD.json")
+        self.assertIsNone(drafting.engine_family_of(self.exe), "a folder that says nothing")
+        self.assertIsNone(drafting.engine_family_of(None))
+
     def test_a_layer_split_runs_dflash2_alone_like_one_card(self):
         """Owner 2026-11-02: Auto is DFlash2 on a layer split over several cards too (the 0.1.56 engine runs it; paired decode 1.014 against the MTP)."""
         for backend, archs in (("cuda", ["sm_120"]), ("cuda", ["sm_86"]), ("hip", ["gfx1151"]), ("hip", ["gfx1100"])):      # (gfx1201: Auto is the MTP for now, drafting.AUTO_MTP; test_drafting_auto_mtp.py)

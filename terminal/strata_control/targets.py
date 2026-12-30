@@ -27,6 +27,7 @@ BACKEND_MATRIX: dict[str, tuple[str, ...]] = {
     "cuda": ("windows-x86_64", "linux-x86_64", "linux-aarch64"),   # linux-aarch64: the NVIDIA DGX Spark (GB10, sm_121) only
     "hip": ("windows-x86_64", "linux-x86_64"),
     "sycl": ("linux-x86_64",),
+    "vulkan": ("linux-x86_64",),   # the AMD Vulkan engine (engine/vulkan, Mesa RADV): a local build on Linux (`strata components add-build`)
     "cpu": ("macos-arm64", "macos-x86_64", "windows-x86_64", "linux-x86_64"),
 }
 
