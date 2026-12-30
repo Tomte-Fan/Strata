@@ -1,0 +1,63 @@
+// nc_gemv.comp - gemv / small-M product of a trunk matrix, generic codecs (ncsy_kernels.hpp gemv_launch<CODE, MB>):
+//   Y[m][n] = sum_k W[n][k] * X[m][k]  (X [M,K] f32, Y [M,N] f32), one 16-lane cluster per output row, up to 8 activation rows a pass
+//   (the weights of a row are decoded once for the pass).  CODE is a build define: one module per codec.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uint64_t W, X, Y, e8p, d255;
+    int N, K, M0, Mcnt;
+} p;
+
+void main() {
+    const int n = int(gl_GlobalInvocationID.x) >> 4;
+    const int l = NC_LANE;
+    if (n >= p.N) return;
+    const int K = p.K;
+    float acc[8] = float[8](0, 0, 0, 0, 0, 0, 0, 0);
+    uint64_t xp[8];
+    for (int m = 0; m < 8; ++m) xp[m] = p.X + uint64_t(p.M0 + (m < p.Mcnt ? m : p.Mcnt - 1)) * uint64_t(K) * 4u;
+#if CODE >= 2 && CODE <= 8
+    const int BS = sb_bytes(CODE);
+    const int nsb = K >> 8;
+    const uint64_t rp = p.W + uint64_t(n) * uint64_t(nsb * BS);
+    for (int i = 0; i < nsb; ++i) {
+        const uint64_t bp = rp + uint64_t(i * BS);
+        const float D = half_at(bp);
+        const uint64_t pl = bp + 6u;
+        [[unroll]] for (int j = 0; j < 16; ++j) {
+            const int t = l + 16 * j;
+            const float eff = D * DIV255(p.d255, u8_at(bp + uint(2 + (j >> 2))));
+            const float w = sb_weight(CODE, pl, t, eff, p.e8p);
+            [[unroll]] for (int m = 0; m < 8; ++m) if (m < p.Mcnt) acc[m] += w * F32(xp[m]).v[(i << 8) + t];
+        }
+    }
+#elif CODE == 9
+    const uint64_t wr = p.W + uint64_t(n) * uint64_t(K >> 1);
+    const uint64_t sr = p.W + uint64_t(p.N) * uint64_t(K >> 1) + uint64_t(n) * uint64_t(K >> 5);
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const int k = k0 + l;
+        const uint nib = (u8_at(wr + uint(k >> 1)) >> (4 * (k & 1))) & 15u;
+        const float w = mx_lut(nib) * ue8m0(u8_at(sr + uint(k >> 5)));
+        [[unroll]] for (int m = 0; m < 8; ++m) if (m < p.Mcnt) acc[m] += w * F32(xp[m]).v[k];
+    }
+#elif CODE == 16
+    const uint64_t wr = p.W + uint64_t(n) * uint64_t(K) * 2u;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const int k = k0 + l;
+        const float w = bf16f(uint(U16(wr).v[k]));
+        [[unroll]] for (int m = 0; m < 8; ++m) if (m < p.Mcnt) acc[m] += w * F32(xp[m]).v[k];
+    }
+#else
+    const uint64_t wr = p.W + uint64_t(n) * uint64_t(K) * 4u;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const int k = k0 + l;
+        const float w = F32(wr).v[k];
+        [[unroll]] for (int m = 0; m < 8; ++m) if (m < p.Mcnt) acc[m] += w * F32(xp[m]).v[k];
+    }
+#endif
+    [[unroll]] for (int m = 0; m < 8; ++m) {
+        const float s = NC_RED16(acc[m]);
+        if (l == 0 && m < p.Mcnt) F32(p.Y).v[uint(p.M0 + m) * uint(p.N) + uint(n)] = s;
+    }
+}

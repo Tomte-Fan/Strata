@@ -1,0 +1,130 @@
+// nc_mm_d2.comp - nc_mm.comp's prompt products for a card without float16 matrices (RDNA2): the same tiles, codecs and push block
+// (nc_mm_fetch.glsl), the products in FP16 pairs summed in FP32 with VK_VALVE_shader_mixed_float_dot_product (RDNA2's v_dot2c_f32_f16,
+// two products an instruction).  The shape is pf_gemm_big_d2.comp's: 256 invocations, a 128-column tile, k in steps of 32 staged in
+// shared memory k-pair-major (FP16 (k, k + 1) in one word), each invocation an 8 x 8 block of outputs (rows 4 ty + i and 64 + 4 ty + i,
+// columns 4 tx + j and 64 + 4 tx + j); the grouped form (64-row tiles) takes rows 4 ty + i only.  The next step's loads are in
+// registers while this step computes.
+//
+//   dense   (GROUPED 0): Y[T][N] = X[T][K] . W[N][K]^T                       (trunk: S8R, BF16)
+//   grouped (GROUPED 1): per tile i: Y[ymap(row0 + r)][n] = X[row0 + r] . W_i[n]   r < nrows   (routed experts: E8P, S3_K, MXFP4)
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_spirv_intrinsics : require
+// OpFDot2MixAcc32VALVE (SPV_VALVE_mixed_float_dot_product): a.x * b.x + a.y * b.y + acc, FP16 in, FP32 sum
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2_mix(f16vec2 a, f16vec2 b, float acc);
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef WCODE
+#define WCODE 30
+#endif
+#ifndef GROUPED
+#define GROUPED 0
+#endif
+
+#if GROUPED
+const uint BM = 64u;
+const uint TMI = 4u;    // row quads an invocation: 4 ty + i
+#else
+const uint BM = 128u;
+const uint TMI = 8u;    // 4 ty + i and 64 + 4 ty + i
+#endif
+const uint BN = 128u, BK = 32u;
+const uint ROWS = BM + BN;
+const uint NL = ROWS * 4u / 256u;   // 8-value chunks an invocation loads a step
+
+shared uvec4 xs[BK / 2u][BM / 4u];   // [k pair][row quad]
+shared uvec4 ws[BK / 2u][BN / 4u];   // [k pair][column quad]
+
+#include "nc_mm_fetch.glsl"
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint K = uint(pc.K);
+    const uint ty = tid >> 4u, tx = tid & 15u;
+#if GROUPED
+    const Tile tl = Tiles(pc.tiles).t[gl_WorkGroupID.y];
+    g_W = tl.W;
+    g_row0 = uint(tl.row0);
+    g_nrows = uint(tl.nrows);
+#else
+    g_W = pc.w;
+    g_row0 = gl_WorkGroupID.y * BM;
+    g_nrows = uint(min(int(BM), pc.T - int(g_row0)));
+#endif
+
+    vec4 acc[TMI][2];
+    [[unroll]] for (uint i = 0u; i < TMI; ++i) { acc[i][0] = vec4(0.0); acc[i][1] = vec4(0.0); }
+
+    const uint ns = (K + BK - 1u) / BK;
+    uvec4 rg[NL];
+    [[unroll]] for (uint l = 0u; l < NL; ++l) {
+        const uint idx = tid + l * 256u;
+        rg[l] = fetch(idx >> 2u, idx & 3u, 0u);
+    }
+    for (uint s = 0u; s < ns; ++s) {
+        [[unroll]] for (uint l = 0u; l < NL; ++l) {
+            const uint idx = tid + l * 256u;
+            const uint r = idx >> 2u, c = idx & 3u;
+            [[unroll]] for (uint w = 0u; w < 4u; ++w) {
+                if (r < BM) xs[c * 4u + w][r >> 2u][r & 3u] = rg[l][w];
+                else ws[c * 4u + w][(r - BM) >> 2u][(r - BM) & 3u] = rg[l][w];
+            }
+        }
+        barrier();
+        if (s + 1u < ns) {
+            [[unroll]] for (uint l = 0u; l < NL; ++l) {
+                const uint idx = tid + l * 256u;
+                rg[l] = fetch(idx >> 2u, idx & 3u, (s + 1u) * BK);
+            }
+        }
+        [[unroll]] for (uint kp = 0u; kp < BK / 2u; ++kp) {
+            const uvec4 b0 = ws[kp][tx], b1 = ws[kp][16u + tx];
+            f16vec2 hb0[4], hb1[4];
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) { hb0[j] = unpackFloat2x16(b0[j]); hb1[j] = unpackFloat2x16(b1[j]); }
+            const uvec4 a0 = xs[kp][ty];
+#if !GROUPED
+            const uvec4 a1 = xs[kp][16u + ty];
+#endif
+            [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+                const f16vec2 h0 = unpackFloat2x16(a0[i]);
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][0][j] = fdot2_mix(h0, hb0[j], acc[i][0][j]);
+                    acc[i][1][j] = fdot2_mix(h0, hb1[j], acc[i][1][j]);
+                }
+#if !GROUPED
+                const f16vec2 h1 = unpackFloat2x16(a1[i]);
+                [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                    acc[4u + i][0][j] = fdot2_mix(h1, hb0[j], acc[4u + i][0][j]);
+                    acc[4u + i][1][j] = fdot2_mix(h1, hb1[j], acc[4u + i][1][j]);
+                }
+#endif
+            }
+        }
+        barrier();
+    }
+
+    const uint N = uint(pc.N);
+    [[unroll]] for (uint i = 0u; i < TMI; ++i) {
+        const uint r = (i < 4u) ? 4u * ty + i : 64u + 4u * ty + (i - 4u);
+        if (r >= g_nrows) continue;
+        uint orow = g_row0 + r;
+#if GROUPED
+        if (pc.ymap != 0ul) orow = uint(I32s(pc.ymap + uint64_t(orow) * 4u).v);
+#endif
+        [[unroll]] for (uint h = 0u; h < 2u; ++h)
+            [[unroll]] for (uint j = 0u; j < 4u; ++j) {
+                const uint n = gl_WorkGroupID.x * BN + h * 64u + 4u * tx + j;
+                if (n < N) F32s(pc.y + (uint64_t(orow) * uint64_t(N) + uint64_t(n)) * 4u).f = acc[i][h][j];
+            }
+    }
+}

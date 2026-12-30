@@ -1,0 +1,41 @@
+// nc_bf16m1.comp - one-row product of a BF16 matrix (ncsy gemv_bf16_m1_launch<R>): one 16-lane cluster per R output rows (R = 4, or 1 when
+// N % 4 != 0), every lane reads 8 weights (16 bytes) a row and step.  K % 128 == 0.
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 64) in;
+layout(push_constant) uniform P {
+    uint64_t W, X, Y;
+    int N, K, R, pad;
+} p;
+
+void main() {
+    const int l = NC_LANE;
+    const int K = p.K, R = p.R;
+    const int sgi = int(gl_GlobalInvocationID.x) >> 4;
+    if (sgi >= p.N / R) return;
+    const int n0 = sgi * R;
+    const uint64_t wq = p.W + uint64_t(n0) * uint64_t(K) * 2u;
+    float acc[4] = float[4](0, 0, 0, 0);
+    const int ns = K >> 7;
+    for (int s = 0; s < ns; ++s) {
+        const int k = (s << 7) + l * 8;
+        const uint64_t xa = p.X + uint64_t(k) * 4u;
+        const vec4 xa4 = F32x4(xa).v[0], xb4 = F32x4(xa).v[1];
+        const float xv[8] = float[8](xa4.x, xa4.y, xa4.z, xa4.w, xb4.x, xb4.y, xb4.z, xb4.w);
+        [[unroll]] for (int r = 0; r < 4; ++r) {
+            if (r < R) {
+                const uvec4 wv = U32x4(wq + (uint64_t(r) * uint64_t(K) + uint64_t(k)) * 2u).v[0];
+                float pr = 0.0;
+                [[unroll]] for (int j = 0; j < 4; ++j) {
+                    const uint u = wv[j];
+                    pr += uintBitsToFloat(u << 16) * xv[2 * j] + uintBitsToFloat(u & 0xFFFF0000u) * xv[2 * j + 1];
+                }
+                acc[r] += pr;
+            }
+        }
+    }
+    [[unroll]] for (int r = 0; r < 4; ++r) {
+        const float s = NC_RED16(acc[r]);
+        if (l == 0 && r < R) F32(p.Y).v[n0 + r] = s;
+    }
+}
