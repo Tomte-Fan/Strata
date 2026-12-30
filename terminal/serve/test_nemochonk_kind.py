@@ -246,6 +246,152 @@ class MockProtocolTest(unittest.TestCase):
         self.assertEqual(done.returncode, 2)
 
 
+class VulkanEngine(unittest.TestCase):
+    """The AMD Vulkan engine (a folder whose engine-component.json says backend vulkan; the run config says "hip" for it too): no pictures, and DMTP-5 drafting by its own rule
+    (nemochonk_family.vulkan_default_dmtp5).  A start keeps --dmtp5 on every card (also one the HIP engine does not draft on, an RX 6900 XT), holds no room for the drafter (the engine
+    loads it before it sizes its expert pool) or the GPU picture reader, and says the "would draft by default" line only on the RX 7900 XTX.  The same config on the HIP engine is unchanged."""
+
+    PACK_ARGS = ["--model", "C:/m/NemoChonk-Nano-95B-A7B-Ultra.strata", "--ctx", "131072"]
+    R9700 = {"vendor": "amd", "name": "AMD Radeon AI PRO R9700"}
+    RX6900 = {"vendor": "amd", "name": "AMD Radeon RX 6900 XT"}
+    XTX = {"vendor": "amd", "name": "AMD Radeon RX 7900 XTX"}
+
+    def engine(self, td: str, backend: str) -> str:
+        import json
+        folder = Path(td) / backend
+        folder.mkdir()
+        (folder / "strata-nemochonk").write_bytes(b"x")
+        (folder / "engine-component.json").write_text(json.dumps({"backend": backend}), encoding="utf-8")
+        return str(folder / "strata-nemochonk")
+
+    def run_args(self, cfg, exe, card=None, gib=31.9):
+        from unittest import mock
+        with mock.patch.object(K, "_lead_card", return_value=card or self.R9700), mock.patch.object(K, "_card_gib", return_value=gib), mock.patch.object(K, "_ram_now", return_value=(0.0, 0.0)), \
+                mock.patch.object(K, "_amd_apu", return_value=False), mock.patch("builtins.print") as said:
+            return K.engine_args(cfg, exe), said
+
+    def test_the_vulkan_engine_drafts_with_no_drafter_or_picture_room(self):
+        import tempfile
+        from strata_control import nemochonk_family as F
+        cfg = {"args": list(self.PACK_ARGS), "backend": "hip", "nemochonk_dmtp5": "C:/m/D.strata", "nemochonk_vision": "C:/m/V.strata", "nemochonk_vision_device": "gpu"}
+        with tempfile.TemporaryDirectory() as td:
+            vk, hip = self.engine(td, "vulkan"), self.engine(td, "hip")
+            self.assertTrue(K.vulkan_engine(vk))
+            self.assertFalse(K.vulkan_engine(hip))
+            self.assertFalse(K.vulkan_engine(None))
+            for card, gib in ((self.R9700, 31.9), (self.RX6900, 16.0), (self.XTX, 24.0)):
+                with self.subTest(card=card["name"]):
+                    got, said = self.run_args(cfg, vk, card, gib)
+                    if card is self.XTX:
+                        self.assertEqual(got[got.index("--dmtp5") + 1], "C:/m/D.strata")            # nothing said: DMTP-5 follows the card of the start (vulkan_card_drafting)
+                    else:
+                        self.assertNotIn("--dmtp5", got)
+                    mine = self.run_args({**cfg, F.VULKAN_DRAFTING_SAID_KEY: "on"}, vk, card, gib)[0]
+                    self.assertEqual(mine[mine.index("--dmtp5") + 1], "C:/m/D.strata")              # the person's --mtp on: kept on every card, also where HIP does not draft
+                    self.assertNotIn("--vram-gib", got)                                            # no drafter room, no picture reader: all the card
+                    self.assertFalse([c for c in said.call_args_list if "draft" in str(c).lower() and "DMTP-5" not in str(c)])
+            got, _ = self.run_args(cfg, hip)
+            self.assertIn("--dmtp5", got)
+            self.assertEqual(got[got.index("--vram-gib") + 1], "29.65")                     # 31.9 - 0.35 - 1.9 on the HIP engine, as before
+            got, said = self.run_args(cfg, hip, self.RX6900, 16.0)
+            self.assertNotIn("--dmtp5", got)                                                # the HIP engine does not draft on an RX 6900 XT: as before
+            said.assert_any_call(f"[strata] {F.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
+
+    def test_the_vulkan_engines_drafting_follows_the_card_of_the_start(self):
+        """Two cards, one run config: setup on an RX 7900 XTX writes the DMTP5 shard (its default), setup on an RX 6900 XT writes LOOK (its default).  With nothing said, a start drafts by the
+        card it runs on, not the card setup ran on (rig 2026-12-24: a home set up on the XTX started the 6900 with --dmtp5).  The person's --mtp on|off and the app's switch keep their word;
+        the HIP engine and an unknown card keep the config as it is."""
+        import tempfile
+        from unittest import mock
+        from strata_control import nemochonk_family as F
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "NemoChonk-Nano-95B-A7B-Compact.strata"
+            pack.write_bytes(b"")
+            shard = pack.parent / F.DMTP5_FILE
+            args = ["--model", str(pack), "--ctx", "32768"]
+            on_xtx = {"args": [*args, "--dmtp5", str(shard)], "backend": "hip", F.DMTP5_CONFIG_KEY: str(shard)}
+            on_6900 = {"args": list(args), "backend": "hip", F.LOOK_CONFIG_KEY: True}
+            vk, hip = self.engine(td, "vulkan"), self.engine(td, "hip")
+            with mock.patch.object(F, "companion_of", return_value=shard):
+                for cfg in (on_xtx, on_6900):
+                    with self.subTest(set_up_on="xtx" if F.DMTP5_CONFIG_KEY in cfg else "6900"):
+                        self.assertEqual(self.run_args(cfg, vk, self.RX6900, 16.0)[0], [*args, "--spec", "1"])            # the 6900: LOOK alone
+                        self.assertEqual(self.run_args(cfg, vk, self.XTX, 23.98)[0], [*args, "--dmtp5", str(shard)])      # the XTX: DMTP-5 (with LOOK)
+                        self.assertEqual(self.run_args(cfg, vk, self.R9700, 31.9)[0], args)                               # not measured: plain
+                        self.assertEqual(self.run_args(cfg, vk, {"vendor": "amd", "name": "AMD GPU"}, None)[0],
+                                         [*args, "--dmtp5", str(shard)] if F.DMTP5_CONFIG_KEY in cfg else [*args, "--spec", "1"])   # an unknown card: the config as it is
+                self.assertEqual(self.run_args({**on_xtx, F.VULKAN_DRAFTING_SAID_KEY: "on"}, vk, self.RX6900, 16.0)[0], [*args, "--dmtp5", str(shard)])   # --mtp on
+                for card, gib in ((self.RX6900, 16.0), (self.XTX, 23.98)):
+                    with self.subTest(said="off", card=card["name"]):
+                        self.assertEqual(self.run_args({**on_6900, F.VULKAN_DRAFTING_SAID_KEY: "off"}, vk, card, gib)[0], args)        # --mtp off: nothing drafts
+                self.assertEqual(self.run_args({**on_xtx, "mtp": True}, vk, self.RX6900, 16.0)[0], [*args, "--dmtp5", str(shard)])   # the app's Draft layer On
+                got = self.run_args({**on_xtx, "user_args": ["--spec", "2"], "args": [*on_xtx["args"], "--spec", "2"]}, vk, self.RX6900, 16.0)[0]
+                self.assertEqual((got[got.index("--spec") + 1], got.count("--spec"), "--dmtp5" in got), ("2", 1, True))            # the person's own --spec: as they wrote it
+            self.assertNotIn("--spec", self.run_args(on_6900, hip, self.RX6900, 16.0)[0])                                    # the HIP engine reads no LOOK key
+
+    def test_a_dmtp5_card_drafts_with_look_while_its_file_is_not_here(self):
+        """The RX 9070 XT and the RX 7900 XTX draft with DMTP-5 by default; a pack set up before that has no DMTP5 file: LOOK alone (--spec 1), never plain, until the file is beside the pack."""
+        import tempfile
+        from unittest import mock
+        from strata_control import nemochonk_family as F
+        rx9070 = {"vendor": "amd", "name": "AMD Radeon RX 9070 XT", "arch": "gfx1201"}
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "NemoChonk-Nano-95B-A7B-Compact.strata"
+            pack.write_bytes(b"")
+            shard = pack.parent / F.DMTP5_FILE
+            args = ["--model", str(pack), "--ctx", "32768"]
+            vk = self.engine(td, "vulkan")
+            for cfg in ({"args": list(args), "backend": "hip", F.LOOK_CONFIG_KEY: True}, {"args": list(args), "backend": "hip"}):
+                for card, gib in ((rx9070, 15.98), (self.XTX, 23.98)):
+                    with self.subTest(card=card["name"], key=F.LOOK_CONFIG_KEY in cfg):
+                        with mock.patch.object(F, "companion_of", return_value=None):
+                            self.assertEqual(self.run_args(cfg, vk, card, gib)[0], [*args, "--spec", "1"])
+                            self.assertEqual(self.run_args({**cfg, "mtp": False}, vk, card, gib)[0], args)                       # the app's Off
+                        with mock.patch.object(F, "companion_of", return_value=shard):
+                            self.assertEqual(self.run_args(cfg, vk, card, gib)[0], [*args, "--dmtp5", str(shard)])
+
+    def test_the_would_draft_line_follows_the_vulkan_engines_default(self):
+        """A pack set up before the Vulkan engine drafted (no DMTP5 key): the RX 7900 XTX, where it drafts by default, says so; an RX 9070 / R9700 (not measured faster on this engine)
+        and an RX 6900 XT do not.  The HIP engine says it on the R9700, as before."""
+        import tempfile
+        from unittest import mock
+        from strata_control import nemochonk_family as F
+        plain = {"args": list(self.PACK_ARGS), "backend": "hip"}
+        with tempfile.TemporaryDirectory() as td:
+            vk, hip = self.engine(td, "vulkan"), self.engine(td, "hip")
+            for exe, card, gib, want in ((vk, self.XTX, 23.98, F.DRAFT_NOT_DOWNLOADED_WORDS), (vk, self.R9700, 31.9, ""), (vk, self.RX6900, 16.0, ""),
+                                         (hip, self.R9700, 31.9, F.DRAFT_NOT_DOWNLOADED_WORDS)):
+                with self.subTest(exe=Path(exe).parent.name, card=card["name"]), mock.patch.object(K, "_lead_card", return_value=card), mock.patch.object(K, "_card_gib", return_value=gib):
+                    self.assertEqual(K.drafting_default_note(plain, list(self.PACK_ARGS), exe=exe), want)
+            self.assertEqual(K.drafting_default_note({**plain, "mtp": False}, list(self.PACK_ARGS), exe=vk), "")        # the app's Off
+
+    def test_the_look_key_is_spec_1_on_the_vulkan_engine_only(self):
+        """LOOK drafting alone (nemochonk_family.LOOK_CONFIG_KEY, setup writes it on an RX 9070 XT / RX 6900 XT): `--spec 1` at every start on the Vulkan engine.  The app's Off ("mtp": false)
+        and the DMTP5 shard (which turns LOOK on with it) leave it out; a `--spec` the person wrote stays as it is; a stale one with no key goes.  The HIP engine never reads the key."""
+        import tempfile
+        from strata_control import nemochonk_family as F
+        look = {"args": list(self.PACK_ARGS), "backend": "hip", F.LOOK_CONFIG_KEY: True}
+        with tempfile.TemporaryDirectory() as td:
+            vk, hip = self.engine(td, "vulkan"), self.engine(td, "hip")
+            got, said = self.run_args(look, vk, self.RX6900, 16.0)
+            self.assertEqual(got, [*self.PACK_ARGS, "--spec", "1"])
+            self.assertFalse([c for c in said.call_args_list if "draft" in str(c).lower()])
+            self.assertEqual(self.run_args({**look, "mtp": False}, vk, self.RX6900, 16.0)[0], self.PACK_ARGS)                  # the app's Drafting Off: nothing drafts
+            got, _ = self.run_args({**look, "nemochonk_dmtp5": "C:/m/D.strata", F.VULKAN_DRAFTING_SAID_KEY: "on"}, vk, self.RX6900, 16.0)
+            self.assertEqual(got, [*self.PACK_ARGS, "--dmtp5", "C:/m/D.strata"])                                               # --mtp on: DMTP-5 drafts (with LOOK): no --spec
+            self.assertEqual(self.run_args({"args": [*self.PACK_ARGS, "--spec", "1"], "backend": "hip"}, vk, self.R9700, 31.9)[0], self.PACK_ARGS)    # no key, not a LOOK card: no LOOK
+            mine = {**look, "mtp": False, "args": [*self.PACK_ARGS, "--spec", "0"], "user_args": ["--spec", "0"]}
+            self.assertEqual(self.run_args(mine, vk, self.RX6900, 16.0)[0], [*self.PACK_ARGS, "--spec", "0"])                  # the person's own word stays
+            for cfg in (look, {**look, "args": [*self.PACK_ARGS, "--spec", "1"]}):
+                with self.subTest(hip=cfg["args"]):
+                    got, _ = self.run_args(cfg, hip, self.RX6900, 16.0)
+                    plain, _ = self.run_args({k: v for k, v in cfg.items() if k != F.LOOK_CONFIG_KEY}, hip, self.RX6900, 16.0)
+                    self.assertEqual(got, plain)                                                                               # the HIP engine: the same start as without the key
+                    self.assertEqual(got[:len(cfg["args"])], cfg["args"])                                                      # and the args as they are (its own --kv-resident may follow)
+            gguf = {"args": ["--model", "C:/m/NemoChonk.gguf", "--ctx", "8192"], "backend": "hip", F.LOOK_CONFIG_KEY: True}
+            self.assertEqual(self.run_args(gguf, vk, self.RX6900, 16.0)[0], gguf["args"])                                      # a community GGUF: untouched
+
+
 class DraftingDefaultNote(unittest.TestCase):
     """0.2.35.1: a pack installed by 0.2.35 (no nemochonk_dmtp5 key) on a card that drafts by default (RTX 5090 / RTX PRO 6000 Blackwell / R9700) starts plain with one line; a drafting start keeps
     DMTP-5's room (1.25 GiB, + 1.9 GiB for the GPU picture reader) out of the engine's budget (`--vram-gib`); a 0.2.35 opt-in on a card that does not draft is not loaded."""

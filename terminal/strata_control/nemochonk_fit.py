@@ -444,6 +444,15 @@ def dmtp5_wanted(choice, vram_gib: float | None = None, unified: bool = False, b
     return F.default_dmtp5(backend, card, unified, vram_gib=vram_gib)
 
 
+def dmtp5_wanted_vulkan(choice, card: dict | None = None, vram_gib: float | None = None) -> bool:
+    """The same on the AMD Vulkan engine (nemochonk_family.VULKAN_DRAFTING_WORDS): `off` always wins; `on` drafts on any card with this engine (its drafting is lossless everywhere it runs);
+    nothing said (or `auto`) is on only where it was measured faster (nemochonk_family.vulkan_default_dmtp5: the RX 7900 XTX and the RX 9070 XT)."""
+    word = dmtp5_word(choice)
+    if word in ("on", "off"):
+        return word == "on"
+    return F.vulkan_default_dmtp5(card, vram_gib)
+
+
 def vision_device(choice=None, vram_gib: float | None = None, unified: bool = False, env=None, *, build: str | None = None) -> str:
     """"cpu" or "gpu": where the picture encoder (the Vision shard) runs.  The person's word wins (`--vision gpu|cpu`, `--vision-mode gpu|cpu`, then STRATA_NEMOCHONK_VISION_DEVICE);
     with none: unified-memory PCs (Strix Halo, DGX Spark, Mac) and >=24 GiB cards (with VISION_SLACK_GIB=1.0 -> >=23 GiB) default to gpu;
@@ -495,8 +504,9 @@ def tier_flag(word) -> str:
 def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slots: int = 1, vision: bool = True, dmtp5=None, kv: str = F.DEFAULT_KV,
          tier: str = "auto", unified: bool = False, mac: bool = False, disk_free_gib: float | None = None, vram_budget_gib: float | None = None, vision_device_choice=None,
          backend: str = "cuda", profile=None, ram_reserve_gib: float | None = None, ram_available_gib: float | None = None, vram_reserve_gib: float | None = None,
-         card: dict | None = None, vision_hold: bool = False, kv_resident: int | None = None, kv_grow: bool | None = None) -> dict:
-    """`card`: the lead card's dict (name, arch: its engine class decides the drafting default, nemochonk_family.draft_arch).  The placement of one start under the Computer use rule (nemochonk_family.RAM_RESERVE_*): `profile` "performance" (the default: all video memory to experts, the system keeps 2 GiB of RAM) or
+         card: dict | None = None, vision_hold: bool = False, kv_resident: int | None = None, kv_grow: bool | None = None, vulkan: bool = False) -> dict:
+    """`vulkan`: the start is on the AMD Vulkan engine (its own drafting rule, dmtp5_wanted_vulkan; it sizes its expert pool after loading the drafter, so no drafter room is held).
+    `card`: the lead card's dict (name, arch: its engine class decides the drafting default, nemochonk_family.draft_arch).  The placement of one start under the Computer use rule (nemochonk_family.RAM_RESERVE_*): `profile` "performance" (the default: all video memory to experts, the system keeps 2 GiB of RAM) or
     "work" (a fifth of the RAM stays free, no video memory held back); `ram_reserve_gib` the person's own RAM reserve (wins over both); `ram_available_gib` the free RAM now (default: the RAM less what an
     idle PC uses); `vram_reserve_gib` the person's "GPU memory for other apps" (the only video memory held back).  The placement of one start.  `cards`: the usable cards' video memory in GiB (empty: no card, the processor runs everything); `ram_gib`: the PC's RAM; `unified`: one memory pool (Strix Halo,
     DGX Spark, a Mac; `mac` for the Metal share).  Returns a dict: tier (vram | hybrid | nvme), tier_mode (A | B | C), ctx, kv, slots (always 1 while the engine has no slot flag), dmtp5, vision,
@@ -542,11 +552,11 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
     card_gib = (float(vram_budget_gib) if vram_budget_gib else used_cards[0]) if discrete else None          # the CARD decides the drafting default (as the picture rule), not what the person keeps back
     draft_gib = (max(card_gib or 0.0, _total_vram_gib(card) or 0.0) or None) if (discrete and not vram_budget_gib) else card_gib   # P04: total VRAM (not desktop-reduced free VRAM) decides drafter eligibility
     word = dmtp5_word(dmtp5) if backend != "metal" else ("on" if str(dmtp5) == "on" else "off")
-    use_dmtp5 = dmtp5_wanted(dmtp5, draft_gib, unified, backend, card)
+    use_dmtp5 = dmtp5_wanted_vulkan(dmtp5, card, draft_gib) if vulkan else dmtp5_wanted(dmtp5, draft_gib, unified, backend, card)
     refused = word == "on" and not use_dmtp5                              # `--mtp on` on a card whose engine does not draft with DMTP-5: said, not loaded
     auto_on = word is None and use_dmtp5
     vdev = vision_device(vision_device_choice, card_gib, unified, build=build)       # the CARD decides, not what the person keeps back of it
-    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete) else (F.DRAFT_HOLD_VISION_GIB if (vision_hold and discrete and vision and vdev == "gpu") else 0.0)
+    hold = F.drafting_hold_gib(bool(vision and vdev == "gpu")) if (use_dmtp5 and discrete and not vulkan) else (F.DRAFT_HOLD_VISION_GIB if (vision_hold and discrete and vision and vdev == "gpu") else 0.0)
     if hold:
         vram = max(0.0, vram - hold)                  # a drafting start keeps DMTP-5's room (and the GPU picture reader's) free of experts: serve passes `--vram-gib` = the card less this
     want_ctx = max(MIN_CONTEXT, min(int(ctx or F.DEFAULT_CONTEXT), F.MAX_CONTEXT))
@@ -605,7 +615,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         # auto-drafting must never prevent a requested context from fitting when plain mode fits
         return plan(build, cards, ram_gib, ctx=ctx, slots=slots, vision=vision, dmtp5="off", kv=kv, tier=tier, unified=unified, mac=mac, disk_free_gib=disk_free_gib,
                     vram_budget_gib=vram_budget_gib, vision_device_choice=vision_device_choice, backend=backend, profile=profile, ram_reserve_gib=ram_reserve_gib,
-                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, kv_resident=kv_resident, kv_grow=kv_grow)
+                    ram_available_gib=ram_available_gib, vram_reserve_gib=vram_reserve_gib, card=card, kv_resident=kv_resident, kv_grow=kv_grow, vulkan=vulkan)
     if (not use_dmtp5 and not vision_hold and discrete and vision and vdev == "gpu" and backend != "metal"
             and resident_pct * ENGINE_RESIDENT_FACTOR >= 100.0 * F.DRAFT_MIN_RESIDENT):
         # a plain start that keeps 40 % of the experts in VRAM turns the engine's speculative decoding on, whose state history is allocated after READY; with pictures on the card the engine's
@@ -639,7 +649,7 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
         warnings.append(f"The engine uses two cards at most: the {MAX_GPUS} biggest are used.")
     if refused:
         warnings.append(F.DRAFT_NOT_ON_THIS_CARD_WORDS)
-    return {"build": build, "format": "gguf" if is_gsq else "strata", "trunk_gib": round(trunk_gib(build), 2), "embd_ram_gib": round(embd_ram, 2),
+    out = {"build": build, "format": "gguf" if is_gsq else "strata", "trunk_gib": round(trunk_gib(build), 2), "embd_ram_gib": round(embd_ram, 2),
             "tier": chosen, "tier_mode": MODE_OF[chosen], "tier_flag": tier, "ctx": want_ctx, "kv": kv, "slots": slots, "elastic": elastic,
             "kv_resident": kv_res_explicit, "kv_resident_auto": kv_res_auto, "kv_grow": kv_grow,
             "dmtp5": use_dmtp5, "dmtp5_refused": refused, "vram_hold_gib": round(hold, 2), "vision": bool(vision), "vision_device": vdev if vision else None, "vision_ram_gib": round(vision_ram, 2),
@@ -648,6 +658,10 @@ def plan(build: str, cards, ram_gib: float, *, ctx: int = F.DEFAULT_CONTEXT, slo
             "ram_budget_gib": F.pinned_ram_gib(experts, ram, ram_available_gib, profile=profile, user_reserve_gib=ram_reserve_gib, extra_gib=vision_ram + embd_ram) if not unified else 0.0,
             "experts_vram_gib": round(exp_vram, 2), "experts_ram_gib": round(exp_ram, 2), "resident_pct": round(resident_pct, 1), "fits": fits, "need_more_gib": round(need_more, 2),
             "words": words, "warnings": warnings, "unified": bool(unified), "cards": used_cards, "source": "table"}
+    if vulkan:                                        # the AMD Vulkan engine: LOOK drafting alone (`--spec 1`, no file) where it is the card's default and DMTP-5 does not draft
+        out["look_default"] = bool(discrete and F.vulkan_default_look(card, _total_vram_gib(card) or used_cards[0]))      # (the card itself: not the person's budget of it, nor what a desktop leaves free)
+        out["look"] = bool(out["look_default"] and not use_dmtp5 and word != "off")
+    return out
 
 
 def describe(tier: str, vram_use: float, ram_use: float, ssd: float, exp_vram: float, experts: float, fits: bool, need_more: float, *, discrete: bool, unified: bool, cards: int = 1) -> str:
@@ -699,8 +713,8 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
                 vision: bool = True, vision_device_choice=None, dmtp5=None, dmtp5_path=None, vision_path=None, lookup: int = 0, expert_profile: str | None = None, vram_budget_gib: float | None = None,
                 ram_budget_gib: float | None = None, cpu_threads: int | None = None, promote: int = 3, disk_free_gib: float | None = None,
                 profile=None, ram_reserve_gib: float | None = None, ram_available_gib: float | None = None, vram_reserve_mib: float | None = None, card: dict | None = None,
-                kv_resident: int | None = None, kv_grow: bool | None = None) -> dict:
-    """The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
+                kv_resident: int | None = None, kv_grow: bool | None = None, vulkan: bool = False) -> dict:
+    """`vulkan`: the AMD Vulkan engine (plan's word).  The whole plan of a start: our placement words and numbers (`plan`) with the engine arguments of a pack start (`pack_args`: ncx's flags, PACK_ENGINE_FLAGS).  `gpus`: dicts with index,
     vram_gb, compute_cap ... (empty for a unified-memory PC or no card).  The DMTP5 / Vision paths are written only when they are given (a file that is not there is no flag).
     Keys of `plan`, plus args, mode (single_gpu | peer_direct | split_pipeline), note, ram_needed_gb, ram_ok."""
     if backend == "metal":                               # a Mac: `--ctx N [--spec-pack DMTP5]` (METAL_ENGINE_FLAGS); no pictures, one pool; drafting on by default when the shard is there
@@ -713,7 +727,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     reserve_gib = (float(vram_reserve_mib) / 1024.0) if vram_reserve_mib not in (None, "") and float(vram_reserve_mib) > 0 else None          # the person's "GPU memory for other apps"
     lead = card if isinstance(card, dict) else max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)      # `card`: the lead card (also carries UMA dedicated_gb / vram_gb)
     p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib, vision_device_choice=vision_device_choice,
-             profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead, kv_resident=kv_resident, kv_grow=kv_grow)
+             profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead, kv_resident=kv_resident, kv_grow=kv_grow, vulkan=vulkan)
     chosen_gpus = list(gpus or [])
     if len(chosen_gpus) > MAX_GPUS:
         chosen_gpus = sorted(chosen_gpus, key=_vram_gib, reverse=True)[:MAX_GPUS]
@@ -739,7 +753,7 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
         cards = [_vram_gib(lead_gpu)]
         p = plan(build, cards, ram_gib, ctx=ctx, vision=vision, dmtp5=dmtp5, kv=kv, backend=backend, tier=tier, unified=unified, mac=mac, vram_budget_gib=vram_budget_gib, disk_free_gib=disk_free_gib,
                  vision_device_choice=vision_device_choice, profile=profile, ram_reserve_gib=ram_reserve_gib, ram_available_gib=ram_available_gib, vram_reserve_gib=reserve_gib, card=lead_gpu,
-                 kv_resident=kv_resident, kv_grow=kv_grow)
+                 kv_resident=kv_resident, kv_grow=kv_grow, vulkan=vulkan)
         p["warnings"] = list(p["warnings"]) + [
             "Multi-GPU peer mode is CUDA-only; using the lead card with RAM offload instead."
             if str(backend or "cuda").lower() != "cuda" else
@@ -771,15 +785,33 @@ def launch_plan(build: str, gpus: list[dict], ram_gib: float, *, backend: str = 
     memory_args = [x for pair in ((f["vram_gib"], f"{cap:g}") if cap and not vram_budget_gib else (), (f["vram_gib1"], f"{cap1:g}") if cap1 else (), (f["ram_gib"], f"{float(ram_arg):g}") if ram_arg is not None else ()) for x in pair]
     out = {**p, "args": args, "memory_args": memory_args, "mode": pn["mode"], "note": pn["note"], "ram_needed_gb": pn["ram_needed_gb"], "ram_ok": pn["ram_ok"], "dmtp5": use_dmtp5, "mtp": use_dmtp5, "promote": promote}
     out["dmtp5_planned"] = p["dmtp5"]                 # the plan wanted the drafter; `dmtp5` says whether the shard is there to write the flag for
+    if vulkan:                                        # LOOK drafting alone on the AMD Vulkan engine (the config key nemochonk_family.LOOK_CONFIG_KEY; serve writes `--spec 1` from it): the card's
+        out["look"] = bool(p.get("look") or (p.get("look_default") and p["dmtp5"] and not use_dmtp5))      # default, or `--mtp on` there without the shard
     out["engine"] = "ncx"
     return out
 
 
-def default_drafting(build: str, gpus: list[dict], ram_gib: float, *, backend: str = "cuda", unified: bool = False, vision: bool = True, ctx: int = F.DEFAULT_CONTEXT) -> bool:
-    """Would a start with nothing said draft (the whole default: the card's engine class and VRAM floor, nemochonk_family.default_dmtp5), for the launcher and its plan line."""
+def default_look(gpus: list[dict], *, unified: bool = False) -> bool:
+    """On the AMD Vulkan engine: would a start with nothing said draft with LOOK alone (`--spec 1`, no file): the lead card is one where it was measured best
+    (nemochonk_family.vulkan_default_look: the RX 9070 XT and RX 6900 XT class).  Never on a unified-memory PC or with no card."""
+    lead = max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)
+    return bool(not unified and lead is not None and F.vulkan_default_look(lead, _total_vram_gib(lead) or _vram_gib(lead)))
+
+
+def default_drafting(build: str, gpus: list[dict], ram_gib: float, *, backend: str = "cuda", unified: bool = False, vision: bool = True, ctx: int = F.DEFAULT_CONTEXT,
+                     vulkan: bool = False) -> bool:
+    """Would a start with nothing said draft (the whole default: the card's engine class and VRAM floor, nemochonk_family.default_dmtp5; on the AMD Vulkan engine (`vulkan`)
+    nemochonk_family.vulkan_default_dmtp5), for the launcher and its plan line."""
     if str(backend).lower() == "metal":
         return bool(F.DEFAULT_DMTP5_METAL)
     lead = max((g for g in (gpus or []) if isinstance(g, dict)), key=_vram_gib, default=None)
+    if vulkan:
+        if unified or not gpus or lead is None or not F.vulkan_default_dmtp5(lead, _total_vram_gib(lead) or _vram_gib(lead)):
+            return False
+        try:
+            return bool(plan(build if build in F.MODEL_FILES else F.DEFAULT_BUILD, [_vram_gib(g) for g in gpus], ram_gib, ctx=ctx, vision=vision, backend=backend, card=lead, vulkan=True)["dmtp5"])
+        except Exception:                                 # noqa: BLE001 - a plan that cannot be worked out: the plain start
+            return False
     if unified:
         if not F.default_dmtp5(backend, lead, unified=True):
             return False
