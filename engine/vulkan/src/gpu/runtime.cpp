@@ -92,10 +92,15 @@
 #include "q4s_gemv_dn_spv.h"
 #include "q4s_act_spv.h"
 #include "q4s_fwht_spv.h"
+#include "q4s_act_t_spv.h"
 #include "q4s_mm_spv.h"
 #include "q4s_mm_dn_spv.h"
 #include "q4s_mm_d2_spv.h"
 #include "q4s_mm_d2_dn_spv.h"
+#include "q4s_mm2_spv.h"
+#include "q4s_mm2_dn_spv.h"
+#include "q4s_mm2f_spv.h"
+#include "q4s_mm2f_dn_spv.h"
 #endif
 #include "rdna_gr_spv.h"
 #include "rdna_gr_up_spv.h"
@@ -692,11 +697,18 @@ constexpr ShaderEntry kShaders[] = {
     {"q4s_gemv_dn", "q4s_gemv_dn", q4s_gemv_dn_spv, sizeof(q4s_gemv_dn_spv), false, 32, 256},   // q4s_gemv.comp -DQ4S_DN=1
     {"q4s_act", "q4s_act", q4s_act_spv, sizeof(q4s_act_spv), false, 32, 256},
     {"q4s_fwht", "q4s_fwht", q4s_fwht_spv, sizeof(q4s_fwht_spv), false, 32, 256},   // q4s_act.comp -DQ4S_FWHT=1
+    {"q4s_act_t", "q4s_act_t", q4s_act_t_spv, sizeof(q4s_act_t_spv), false, 32, 256},   // q4s_act.comp -DQ4S_ACT_TILES=1
     // the prompt's Q4S experts on the FP16 matrix cores (nc_mm.comp's tile)
     {"q4s_mm", "q4s_mm", q4s_mm_spv, sizeof(q4s_mm_spv), false, 32, 256, kNeedCmF16},
     {"q4s_mm_dn", "q4s_mm_dn", q4s_mm_dn_spv, sizeof(q4s_mm_dn_spv), false, 32, 256, kNeedCmF16},   // q4s_mm.comp -DQ4S_DN=1
     {"q4s_mm_d2", "q4s_mm_d2", q4s_mm_d2_spv, sizeof(q4s_mm_d2_spv), false, 32, 256},   // FP16 dot2 (VALVE): RDNA2
     {"q4s_mm_d2_dn", "q4s_mm_d2_dn", q4s_mm_d2_dn_spv, sizeof(q4s_mm_d2_dn_spv), false, 32, 256},   // q4s_mm_d2.comp -DQ4S_DN=1
+    // HIP's k_q4s_hw arithmetic (exact integer weights, a row scale per 64-value group) on iq_mmq_h11's tile
+    {"q4s_mm2", "q4s_mm2", q4s_mm2_spv, sizeof(q4s_mm2_spv), false, 32, 256, kNeedCmF16},
+    {"q4s_mm2_dn", "q4s_mm2_dn", q4s_mm2_dn_spv, sizeof(q4s_mm2_dn_spv), false, 32, 256, kNeedCmF16},   // q4s_mm2.comp -DQ4S_DN=1
+    // the same with each weight times its row scale in FP16 (iq_mmq_h11's arithmetic) and 128-entry tiles
+    {"q4s_mm2f", "q4s_mm2f", q4s_mm2f_spv, sizeof(q4s_mm2f_spv), false, 32, 256, kNeedCmF16},   // q4s_mm2.comp -DQ4S_FOLD=1
+    {"q4s_mm2f_dn", "q4s_mm2f_dn", q4s_mm2f_dn_spv, sizeof(q4s_mm2f_dn_spv), false, 32, 256, kNeedCmF16},   // -DQ4S_CFG=3
 #endif
     // HIP's RDNA hyper-connection read (rdna_gr.cu): its butterflies are 32-lane xor trees, so both PIN 32
     {"rdna_gr", "rdna_gr", rdna_gr_spv, sizeof(rdna_gr_spv), false, 32, 256},
