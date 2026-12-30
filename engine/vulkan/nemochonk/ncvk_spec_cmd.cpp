@@ -347,7 +347,7 @@ int cmd_bench_window(Engine& E, const Prompt& pr, int reps) {
         for (size_t g = 0; g < E.ents.size() && cand.size() < 512; ++g) if (!E.exp_dev[g] && E.exp_host[g]) cand.push_back(static_cast<int>(g));
         CopyEnt* ce = E.halloc<CopyEnt>(3 * 80);
         for (int n : {1, 4, 8, 16, 32, 64, 80}) {
-            if (n > static_cast<int>(cand.size()) || n > E.nring) break;
+            if (n > static_cast<int>(cand.size()) || n > E.nstep) break;
             for (int pass = 0; pass < 2; ++pass) {
                 const int reps2 = pass == 0 ? 2 : 10;
                 double bytes = 0;

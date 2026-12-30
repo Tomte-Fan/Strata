@@ -55,6 +55,7 @@ static int selftest_topk() {
     float* d = dev_alloc<float>(sc.size());
     int32_t* sel = dev_alloc<int32_t>(static_cast<size_t>(T) * k);
     q.memcpy(d, sc.data(), sc.size() * 4).wait();
+    ncvk::g_pp_cm = std::getenv("NCVK_PP_CM") ? std::atoi(std::getenv("NCVK_PP_CM")) : 0;
     ncvk::dsa_topk(q, d, stride, sel, T, past, k);
     std::vector<int32_t> hs(static_cast<size_t>(T) * k);
     q.memcpy(hs.data(), sel, hs.size() * 4).wait();
@@ -81,6 +82,159 @@ static int selftest_topk() {
         bad += !ok;
     }
     return bad;
+}
+
+// --bench-attn <T> <past>: the prompt attention on made-up rows, the plain kernel against the matrix cores': time and how far apart
+static int bench_attn(int T, int past) {
+    DevQueue q = make_queue();
+    const int n = past + T, k = 2048;
+    std::vector<float> hq(static_cast<size_t>(T) * 4096), hk(static_cast<size_t>(n) * 256), hv(hk.size());
+    uint32_t s = 7;
+    auto rnd = [&] { s = s * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(s)) / 2147483648.0f; };
+    for (auto& x : hq) x = 2.0f * rnd();
+    for (auto& x : hk) x = 2.0f * rnd();
+    for (auto& x : hv) x = 1.0f * rnd() + 0.2f;
+    std::vector<int32_t> hs(static_cast<size_t>(T) * k, 0);
+    for (int t = 0; t < T; ++t) {
+        const int m = past + t + 1;
+        if (m > k) for (int j = 0; j < k; ++j) hs[static_cast<size_t>(t) * k + j] = static_cast<int32_t>(static_cast<int64_t>(j) * m / k);
+    }
+    float* dq = dev_alloc<float>(hq.size()); float* dk = dev_alloc<float>(hk.size()); float* dv = dev_alloc<float>(hv.size());
+    float* o = dev_alloc<float>(hq.size()); int32_t* sel = dev_alloc<int32_t>(hs.size());
+    q.memcpy(dq, hq.data(), hq.size() * 4).wait(); q.memcpy(dk, hk.data(), hk.size() * 4).wait(); q.memcpy(dv, hv.data(), hv.size() * 4).wait();
+    q.memcpy(sel, hs.data(), hs.size() * 4).wait();
+    std::vector<float> r[2];
+    for (int round = 0; round < 2; ++round) for (int m = 0; m < 2; ++m) {
+        ncvk::g_pp_cm = m;
+        for (int i = 0; i < 3; ++i) ncvk::dsa_attn(q, dq, dk, dv, sel, k, o, T, past);
+        q.wait();
+        const double t0 = now_s();
+        for (int i = 0; i < 20; ++i) ncvk::dsa_attn(q, dq, dk, dv, sel, k, o, T, past);
+        q.wait();
+        std::printf("attn T %d past %d %s: %.3f ms\n", T, past, m ? "matrix" : "plain ", (now_s() - t0) / 20 * 1e3);
+        r[m].resize(hq.size());
+        q.memcpy(r[m].data(), o, hq.size() * 4).wait();
+    }
+    double mx = 0, e2 = 0, a2 = 0;
+    for (size_t i = 0; i < r[0].size(); ++i) { const double d = r[1][i] - r[0][i]; mx = std::max(mx, std::fabs(d)); e2 += d * d; a2 += static_cast<double>(r[0][i]) * r[0][i]; }
+    std::printf("difference: rms %.2e of the output's rms, largest %.2e (output rms %.3f)\n", std::sqrt(e2 / a2), mx, std::sqrt(a2 / r[0].size()));
+    return !(e2 / a2 < 1e-4);
+}
+
+// --bench-idx <T> <past>: the indexer's scores and its top 2048 on made-up rows, the plain scores against the matrix cores'
+static int bench_idx(int T, int past) {
+    DevQueue q = make_queue();
+    const size_t n = static_cast<size_t>(past) + T, t = static_cast<size_t>(T);
+    std::vector<float> hq(t * 512), hw(t * 4), hk(n * 128);
+    uint32_t s = 7;
+    auto rnd = [&] { s = s * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(s)) / 2147483648.0f; };
+    for (auto& x : hq) x = 2.0f * rnd();
+    for (auto& x : hw) x = 0.05f * rnd() + 0.05f;
+    for (auto& x : hk) x = 1.5f * rnd();
+    if (std::getenv("NCVK_BENCH_TIES")) for (auto& x : hw) x = 0.f;   // every score the same
+    float *dq = dev_alloc<float>(hq.size()), *dw = dev_alloc<float>(hw.size()), *dk = dev_alloc<float>(hk.size()), *sc = dev_alloc<float>(t * n);
+    int32_t* sel = dev_alloc<int32_t>(t * 2048);
+    q.memcpy(dq, hq.data(), hq.size() * 4).wait(); q.memcpy(dw, hw.data(), hw.size() * 4).wait(); q.memcpy(dk, hk.data(), hk.size() * 4).wait();
+    auto timed = [&](const char* name, auto&& f) {
+        for (int i = 0; i < 2; ++i) f();
+        q.wait();
+        const double t0 = now_s();
+        for (int i = 0; i < 10; ++i) f();
+        q.wait();
+        std::printf("idx T %d past %d %-14s %.3f ms\n", T, past, name, (now_s() - t0) / 10 * 1e3);
+    };
+    std::vector<float> r[2];
+    std::vector<int32_t> p[2];
+    for (int m = 0; m < 2; ++m) {
+        ncvk::g_pp_cm = m * 8;
+        timed(m ? "scores matrix" : "scores plain", [&] { ncvk::dsa_scores(q, dq, dw, dk, sc, n, T, past); });
+        if (m == 0) {   // the short top-k takes the same keys of the same scores
+            ncvk::g_pp_cm = 16;
+            timed("top 2048 new", [&] { ncvk::dsa_topk(q, sc, n, sel, T, past, 2048); });
+            std::vector<int32_t> a(t * 2048), b(t * 2048);
+            q.memcpy(a.data(), sel, a.size() * 4).wait();
+            ncvk::g_pp_cm = 0;
+            ncvk::dsa_topk(q, sc, n, sel, T, past, 2048);
+            q.memcpy(b.data(), sel, b.size() * 4).wait();
+            size_t bad = 0;
+            for (size_t i = 0; i < t; ++i) {
+                if (past + i + 1 <= 2048) continue;
+                std::sort(a.begin() + i * 2048, a.begin() + (i + 1) * 2048);
+                std::sort(b.begin() + i * 2048, b.begin() + (i + 1) * 2048);
+                for (int k = 0; k < 2048; ++k) bad += a[i * 2048 + k] != b[i * 2048 + k];
+            }
+            std::printf("new top 2048 against the old: %zu keys differ\n", bad);
+        }
+        timed("top 2048", [&] { ncvk::dsa_topk(q, sc, n, sel, T, past, 2048); });
+        r[m].resize(t * n);
+        p[m].resize(t * 2048);
+        q.memcpy(r[m].data(), sc, r[m].size() * 4).wait();
+        q.memcpy(p[m].data(), sel, p[m].size() * 4).wait();
+    }
+    double e2 = 0, a2 = 0;
+    size_t same = 0, all = 0;
+    for (size_t i = 0; i < t; ++i) {
+        const size_t len = past + i + 1;
+        for (size_t j = 0; j < len; ++j) { const double a = r[0][i * n + j], d = r[1][i * n + j] - a; e2 += d * d; a2 += a * a; }
+        if (len <= 2048) continue;
+        std::vector<char> in(n, 0);
+        for (int k = 0; k < 2048; ++k) in[p[0][i * 2048 + k]] = 1;
+        for (int k = 0; k < 2048; ++k) same += in[p[1][i * 2048 + k]];
+        all += 2048;
+    }
+    std::printf("scores: rms difference %.2e of the rms; the same keys chosen: %.4f%%\n", std::sqrt(e2 / a2), all ? 100.0 * same / all : 100.0);
+    return !(e2 / a2 < 1e-4);
+}
+
+// --bench-gdp <T>: the prompt mixer's passes on made-up rows, each timed; the matrix cores' scan against the plain one
+static int bench_gdp(int T) {
+    DevQueue q = make_queue();
+    const int ps = 18528, C = 16896;
+    std::vector<float> hp(static_cast<size_t>(T) * ps), hA(24), hb(24);
+    uint32_t s = 7;
+    auto rnd = [&] { s = s * 1664525u + 1013904223u; return static_cast<float>(static_cast<int32_t>(s)) / 2147483648.0f; };
+    for (auto& x : hp) x = 2.0f * rnd();
+    for (int i = 0; i < 24; ++i) { hA[i] = -4.f + 0.15f * i; hb[i] = -1.f + 0.05f * i; }
+    std::vector<uint16_t> hw(static_cast<size_t>(C) * 4, 0x3F00);  // BF16 0.5
+    auto up = [&](const auto& v) { auto* d = dev_alloc<std::decay_t<decltype(v[0])>>(v.size()); q.memcpy(d, v.data(), v.size() * sizeof(v[0])).wait(); return d; };
+    float *proj = up(hp), *A = up(hA), *b = up(hb);
+    uint16_t* wc = up(hw);
+    const size_t t = static_cast<size_t>(T), nS = 24 * 64 * 128;
+    float *prev = dev_alloc<float>(3 * C), *co = dev_alloc<float>(t * C), *qn = dev_alloc<float>(t * 3072), *kn = dev_alloc<float>(t * 9216), *beta = dev_alloc<float>(t * 72);
+    float *decay = dev_alloc<float>(t * 24), *S = dev_alloc<float>(nS), *out = dev_alloc<float>(t * 1536);
+    auto timed = [&](const char* name, auto&& f) {
+        for (int i = 0; i < 3; ++i) f();
+        q.wait();
+        const double t0 = now_s();
+        for (int i = 0; i < 20; ++i) f();
+        q.wait();
+        std::printf("gdp T %d %-6s %.3f ms\n", T, name, (now_s() - t0) / 20 * 1e3);
+    };
+    std::vector<float> r[2], st[2], cv[2];
+    for (int m = 0; m < 2; ++m) {
+        ncvk::g_pp_cm = m * 4;
+        q.memset(prev, 0, 3 * C * 4);
+        timed("conv", [&] { ncvk::gdp_conv(q, proj, ps, prev, wc, co, T, C); });
+        cv[m].resize(t * C);
+        q.memcpy(cv[m].data(), co, cv[m].size() * 4).wait();
+        ncvk::g_pp_cm = m * 6;
+        if (m) timed("conv16", [&] { ncvk::gdp_conv(q, proj, ps, prev, wc, co, T, C); });
+        timed("mix", [&] { ncvk::gdp_mix(q, S, co, proj, ps, A, b, qn, kn, beta, decay, out, T, C); });
+        q.memset(S, 0, nS * 4);
+        for (int i = 0; i < 2; ++i) ncvk::gdp_mix(q, S, co, proj, ps, A, b, qn, kn, beta, decay, out, T, C);  // the second starts from a real state
+        r[m].resize(t * 1536); st[m].resize(nS);
+        q.memcpy(r[m].data(), out, r[m].size() * 4).wait();
+        q.memcpy(st[m].data(), S, nS * 4).wait();
+    }
+    auto diff = [](const char* n, const std::vector<float>& a, const std::vector<float>& c) {
+        double e2 = 0, a2 = 0;
+        for (size_t i = 0; i < a.size(); ++i) { const double d = c[i] - a[i]; e2 += d * d; a2 += static_cast<double>(a[i]) * a[i]; }
+        std::printf("%s: rms difference %.2e of the rms (%.4f)\n", n, std::sqrt(e2 / a2), std::sqrt(a2 / a.size()));
+        return e2 / a2;
+    };
+    diff("conv", cv[0], cv[1]);
+    const double d1 = diff("output", r[0], r[1]), d2 = diff("state", st[0], st[1]);
+    return !(d1 < 1e-4 && d2 < 1e-4);
 }
 
 // gemv micro-benchmark on random weight bytes: --bench-gemv <code> <N> <K> <M>; the weights are copied until they pass 384 MB and the runs
@@ -257,6 +411,9 @@ int main(int argc, char** argv) {
     }
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
+    for (int i = 1; i + 1 < argc; ++i) if (std::string(argv[i]) == "--bench-gdp") return bench_gdp(std::atoi(argv[i + 1]));
+    for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--bench-idx") return bench_idx(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]));
+    for (int i = 1; i + 2 < argc; ++i) if (std::string(argv[i]) == "--bench-attn") return bench_attn(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]));
     for (int i = 1; i + 4 < argc; ++i) if (std::string(argv[i]) == "--bench-gemv") return bench_gemv(std::atoi(argv[i + 1]), std::atoi(argv[i + 2]), std::atoi(argv[i + 3]), std::atoi(argv[i + 4]));
     Opts o;
     o.chunk = 1024;  // the dev runs: 1024 rows unless --chunk (serve chooses at load)

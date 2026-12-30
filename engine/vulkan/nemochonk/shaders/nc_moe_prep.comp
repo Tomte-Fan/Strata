@@ -18,8 +18,16 @@ layout(push_constant) uniform P {
     uint64_t idx, dir, items, xin10, h10, eo, f1, f2, cnt;
     uint64_t ents, scr, scnt, miss;
     uint nscr, scr_bytes;
+    uint tag, pad;   // tag != 0: one entry a slab, for the copy queue
     uint64_t xraw;   // 0: item j's w1 input is row j of xin10 (rotated per expert after this); else xin10 row 0 (z rotated) or xraw (z) by rot1
 } p;
+
+// the entry of a slab for the planning thread (ncvk_dma.cpp), in pinned memory: pad is the step's tag mixed with the other words, so the host
+// knows a whole entry of this step from a half written or an old one
+Ent dma_ent(uint64_t src, uint64_t dst, uint bytes, uint tag) {
+    const uvec2 a = unpack32(src), b = unpack32(dst);
+    return Ent(src, dst, bytes, (tag * 2654435761u) ^ a.x ^ (a.y * 3u) ^ (b.x * 5u) ^ (b.y * 7u) ^ (bytes * 11u));
+}
 
 void main() {
     const int j = int(gl_LocalInvocationID.x);
@@ -41,9 +49,13 @@ void main() {
                 e3 = Ent(d.ptr + uint64_t(cut2), w + uint64_t(cut2), total - cut2, 0u);
             }
         }
-        Ents(p.ents).e[j] = e1;
-        Ents(p.ents).e[10 + j] = e2;
-        Ents(p.ents).e[20 + j] = e3;
+        if (p.tag != 0u) {
+            Ents(p.ents).e[j] = dma_ent(e1.src, e1.dst, e1.bytes + e2.bytes + e3.bytes, p.tag);
+        } else {
+            Ents(p.ents).e[j] = e1;
+            Ents(p.ents).e[10 + j] = e2;
+            Ents(p.ents).e[20 + j] = e3;
+        }
         I32(p.miss).v[j] = k;
     }
     const int ring = k >= 0 ? 1 : 0;

@@ -6,8 +6,10 @@
 // Trunk weights live in VRAM; routed experts are VRAM-resident when they fit (hottest first by the pack's p_hit), the rest sit in a pinned
 // RAM tier (read by the decode kernels in place, copied to scratch slots for a prompt chunk) or are read from the mapped pack on a miss.
 // =============================================================================
+#include "ncvk_dma.hpp"
 #include "ncvk_kernels.hpp"
 
+#include <memory>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -234,7 +236,8 @@ public:
     std::vector<uint8_t*> exp_dev;  // per (slot*512+e): device pointer or null
     static constexpr int kScratch = 64;  // two banks of 32 expert slots (prefill rounds) / the first 10 slots (decode)
     uint8_t* scratch[kScratch] = {};
-    int nring = kScratch;                // the decode step's miss ring: slots of the scratch block (>= kScratch; the block holds nring)
+    int nring = kScratch;                // slots of the scratch block (>= kScratch): a prompt chunk's streamed experts take all of them
+    int nstep = kScratch;                // the decode step's miss ring: its first nstep slots (kScratch <= nstep <= nring; the rest: kLoanRing)
     uint8_t* pin[kScratch] = {};         // pinned host staging, one slot per scratch slot
     Tile* tiles_d = nullptr;
     Tile* tiles_h = nullptr;
@@ -290,8 +293,8 @@ public:
     int promo_w = 10;                   // admissions a layer and step: 10, or 80 with Opts::spec (a verify window misses up to 80 a layer)
     int promo_fill = 10;                // with Opts::spec: the entries the fullest row of the step holds (the copy launches take that many)
     int promo_n() const { return o.spec ? promo_fill : 10; }
-    int ring_base() const { return promo_pipe ? ring_half * (nring / 2) : 0; }
-    int ring_slots() const { return promo_pipe ? nring / 2 : nring; }
+    int ring_base() const { return promo_pipe ? ring_half * (nstep / 2) : 0; }
+    int ring_slots() const { return promo_pipe ? nstep / 2 : nstep; }
     uint64_t tick_no = 0;
     int max_promote = 32;
     long n_promoted = 0;
@@ -407,7 +410,8 @@ public:
     //    kLoanPrompt and the KV bands: RX 9070 XT, 2026-12-22, plain server, every phase identical, decode tok/s off -> on: --ctx 32768
     //    chat 68.5 -> 70.3, sampled 68.4 -> 70.3, conversation 65.8 -> 67.9, regenerate 67.2 -> 69.2, a 8599-token prompt 66.5 -> 68.2;
     //    --ctx 65536 chat 66.1 -> 69.3, sampled 65.9 -> 69.2, conversation 63.3 -> 66.8, 8599-token prompt 64.0 -> 67.4.
-    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanPromptB = 4, kLoanPromptC = 5, kLoanKv0 = 6;
+    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanPromptB = 4, kLoanPromptC = 5, kLoanRing = 6, kLoanKv0 = 7;
+    //  kLoanRing (NCVK_RING_STEP=N: a decode step's misses land in N slots): the scratch slots past nstep, which only a prompt chunk uses
     //  kLoanPromptB / C: the prompt rows past kPromptB / kPromptC, taken back only by a chunk that long, so a short turn leaves them lent
     static constexpr int kPromptB = 512, kPromptC = 2048;
     void prompt_take(int rows);         // the prompt rows a chunk of `rows` uses, back from the cache
@@ -466,6 +470,10 @@ public:
 
     // activation buffers
     int CH = 1024;
+    // THE PROMPT IN SLICES.  A chunk of CH rows goes through the experts whole (each missed expert is copied once a chunk), but the mixers, the
+    // dense and the shared expert take SL rows at a time through scratch buffers of SL rows, and the experts' hidden rows (y1) go in rounds of
+    // at most Y1R * 10.  The results are the same bits; the buffers of a 4096-row chunk take about what a 2048-row chunk's took.  NCVK_PP_SLICE
+    int SL = 1024, HB = 1024, Y1R = 1024;
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
     float *dpart_r = nullptr, *dsc_r = nullptr;  // (Opts::spec) a verify window's attention scratch, kHistSlots rows
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
@@ -479,6 +487,7 @@ public:
         if (gpu::malloc_device(&p, n * sizeof(T)) != gpu::kSuccess || !p)
             throw std::runtime_error("device allocation failed (" + std::to_string(n * sizeof(T) / 1048576) + " MiB)");
         tracked_bytes += n * sizeof(T);
+        dev_blocks.push_back({reinterpret_cast<uint8_t*>(p), n * sizeof(T)});
         return p;
     }
     template <class T>
@@ -488,6 +497,7 @@ public:
         return p;
     }
 
+    std::vector<std::pair<uint8_t*, size_t>> dev_blocks;  // every dalloc
     size_t tracked_bytes = 0;  // device bytes allocated through dalloc
     double free_gib() {
         size_t fb = 0, tb = 0;
@@ -530,11 +540,36 @@ public:
     void state_read_rms(const float* st, const float a[3], const float* nw, float* out, int T);
     void state_flush();
     void gdp_layer(int lid, int T);
+    void gdp_rows(int lid, int T, float* xa, float* um);
+    // A PROMPT CHUNK ROUTED EARLY.  The routed experts' input is the block's state before the mixer, so a chunk is routed before the mixer
+    // too: the host reads the experts' ids, groups the rows and starts the copies of the missed experts while the card runs the mixer and the
+    // shared expert (HIP's run_moe_pool phases 1 and 3).  The copies take the whole miss ring
+    // (NCVK_PP_BANKS, banks of 32 slots).  NCVK_PP_EARLY=0 / 1: off / on; by default on the cards it was measured on (pp_fast)
+    bool pp_fast = false;
+    bool pp_early(int T) const;
+    void pp_route(int lid, int T);
+    bool pp_routed = false;              // this layer's chunk is routed (pp_route), its ids on the way to idx_h
+    gpu::Event ev_route = nullptr;
+    int32_t *idx_h = nullptr, *rows_h = nullptr, *pos_h = nullptr;  // pinned: the chunk's ids, and the lists of the layer's experts' rows
+    uint8_t *rf1_h = nullptr, *rf2_h = nullptr;
+    void dsa_rows(int lid, int T, int past, float* xa, float* um);
     void dsa_layer(int lid, int T);
     void moe_layer(int lid, int T);
     void moe_layer_simple(int lid, int T);
     void moe_layer_rows(int lid, int T);   // a verify window's routed experts (ncvk_moe.cpp)
     void dense_ffn(int lid, int T);
+    // the missed experts over the copy queue (ncvk_dma.hpp; NCVK_DMA: 0 off, 1 verify windows, 2 single steps, 3 both)
+    int dma_mode = 0;
+    std::unique_ptr<DmaPlanner> dma;
+    float* xr = nullptr;                // [kHistSlots][D] the routed experts' input, read before the mixer (xa is the mixer's then)
+    gpu::Event ev_dma[32] = {};
+    bool dma_submit = true;             // a submit behind every layer's list
+    size_t dma_n = 0;                   // layers routed so far
+    uint32_t dma_seq = 0;               // the current layer was routed before its mixer: the value its copies' word reaches (0: it was not)
+    void dma_init();
+    bool dma_ready(int T) const;        // this step's MoE layers route before the mixer
+    void dma_route(int lid, int T);     // xr -> the layer's routing, its items and its copies
+    int moe_slot(int lid) const { for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) return static_cast<int>(i); return 0; }
 
     float* cur;  // state buffer currently holding the residual streams
     float* alt;

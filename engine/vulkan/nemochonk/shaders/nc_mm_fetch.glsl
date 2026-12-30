@@ -83,6 +83,10 @@ uvec4 wfetch(uint64_t W, uint N, uint K, uint n, uint k) {
 }
 
 uvec4 xfetch(uint row, uint k, uint K) {
+#if GROUPED
+    // (pc.T = 1: nc_fwht left the rows as FP16, 128 halves at the head of every 512 bytes)
+    if (pc.T != 0) return V4(pc.x + (uint64_t(row) * uint64_t(K) + uint64_t(k & ~127u)) * 4u + uint64_t(k & 127u) * 2u).v;
+#endif
     const uint64_t a = pc.x + uint64_t(row) * uint64_t(K) * 4u + uint64_t(k) * 4u;
     const vec4 p = F4(a).v, q = F4(a + 16u).v;
     return pack8(p.x, p.y, p.z, p.w, q.x, q.y, q.z, q.w);

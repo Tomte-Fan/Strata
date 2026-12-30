@@ -1,0 +1,267 @@
+// nc_gdp_wy.comp - nc_gdp.comp's prompt scan 16 tokens at a time on the matrix cores.  A head's state S [64][128] takes 3 updates a token:
+//   S = d_t S;   u_i = beta_i (v_i - S k_i), S += u_i k_i^T  for i = 3t .. 3t + 2;   out_t = S q_t
+// Over 16 tokens that is linear in the state S0 the block starts from.  With G_ij = decay(i <- j) k_i.k_j the 48 updates solve a
+// triangular system once a block, and what is left for the state is three products:
+//   U = U0 - S0 W^T [64][48]    out = O0 + S0 Qe^T [64][16]    S = g S0 + U Ke [64][128]      (Ke = the keys decayed to the block's end)
+//   STAGE 1: W, Qe, Ke, U0, O0 and g of one (block, head), every block on its own        STAGE 2: the blocks in order, 16 rows of S a group
+// The products take FP16 matrices and 32-bit sums: close to nc_gdp.comp's results, not the same bits.
+// The workspace of a (block, head): [0] -W | Qe [64][128] halves, [16384] Ke turned round [128][48] halves, [28672] U0 | O0 [64][64] floats,
+// [45056] g.  T is a multiple of 16 here (the caller runs the rest through nc_gdp.comp).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#include "nc_common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P {
+    uint64_t proj, co, Alog, dtb, S, out_, ws;
+    int proj_stride, C, b0, nb;   // the first block of the call and its blocks
+} p;
+#define ACC coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define ACCH coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define MATA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MATB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+const uint WS = 45072u;
+const uint RS = 17u;       // 128 halves a row + 16 bytes, so that rows do not share LDS banks
+
+uvec2 h4(vec4 v) { return uvec2(packFloat2x16(f16vec2(v.xy)), packFloat2x16(f16vec2(v.zw))); }
+
+#if STAGE == 1
+// The triangle L = 1 + [beta_i G_ij] is inverted once, in 16 x 16 blocks: the three diagonal blocks by substitution, the rest by products.
+// N = L^-1 for the 48 keys and -(G N) for the 16 queries, so that with v and k the rows of the block
+//   U0 = N (beta v)    O0 = -N_q (beta v)    -W = -N (beta gp k)    Qe = gp q + N_q (beta gp k)
+const uint GS = 7u;        // 48 halves a row + 16 bytes
+const uint VS = 9u;        // 64 halves a row + 16 bytes
+shared uvec4 kq[64 * RS];  // the 48 keys and 16 queries, normalized
+shared uvec4 gv[64 * GS];  // -beta_i G_ij for the keys (j < i), -G_qj for the queries (j <= the token's last key), else 0; later beta v [48][VS]
+shared uvec4 nm[64 * GS];  // N
+shared uvec4 tm[3 * 48];   // products on the way
+shared float beta[48];
+shared float dc[16];
+shared float gp[16];       // decay from the block's start to token t
+shared float gr[256];      // [t][b]: decay from token b to token t
+// 4 numbers of the conv's output (halves: nc_gdp.comp's mode 10)
+vec4 co4(uint base, uint i) { const uvec2 v = U32x2(p.co + uint64_t(base) * 2u).v[i]; return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y)); }
+float softplus20(float a) { return a > 20.0 ? a : log(1.0 + exp(min(a, 20.0))); }
+float half_of(uvec4 v, uint i) { return unpackHalf2x16(v[(i >> 1u) & 3u])[i & 1u]; }
+#define BLK(m, n) ((m) * 16u * GS + (n) * 2u)
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID, lr = lane & 15u;
+    const uint h = gl_WorkGroupID.x, b = gl_WorkGroupID.y;
+    const uint t0 = (uint(p.b0) + b) * 16u, C = uint(p.C), ps = uint(p.proj_stride);
+    const uint64_t ws = p.ws + uint64_t(b * 24u + h) * uint64_t(WS);
+    if (tid < 16u) {
+        const float a = F32(p.proj).v[(t0 + tid) * ps + 18432u + h] + F32(p.dtb).v[h];
+        dc[tid] = exp(-exp(F32(p.Alog).v[h]) * softplus20(a));
+    }
+    if (tid < 48u) beta[tid] = 1.0 / (1.0 + exp(-F32(p.proj).v[(t0 + tid / 3u) * ps + 18456u + h * 3u + tid % 3u]));
+    // the values, 4 numbers a load, kept until their place in shared memory is free
+    vec4 vr[6];
+    [[unroll]] for (uint i = 0u; i < 6u; ++i) {
+        const uint e = tid + i * 128u, r = e >> 4u;
+        vr[i] = co4((t0 + r / 3u) * C + 12288u + (h * 3u + r % 3u) * 64u, e & 15u);
+    }
+    // keys and queries: a row a subgroup, 4 numbers a lane
+    for (uint r = sg; r < 64u; r += 4u) {
+        const uint src = r < 48u ? (t0 + r / 3u) * C + 3072u + (h * 3u + r % 3u) * 128u : (t0 + r - 48u) * C + h * 128u;
+        const vec4 x = co4(src, lane);
+        const float inv = inversesqrt(subgroupAdd(dot(x, x)) + 1e-6);
+        const uvec2 y = h4(x * (r < 48u ? inv : inv * 0.08838834764831845));
+        if ((lane & 1u) == 0u) kq[r * RS + (lane >> 1u)].xy = y; else kq[r * RS + (lane >> 1u)].zw = y;
+    }
+    barrier();
+    if (tid < 16u) {
+        float f = 1.0;
+        for (int j = int(tid); j >= 0; --j) { gr[tid * 16u + uint(j)] = f; f *= dc[j]; }
+        gp[tid] = f;
+    }
+    // the products of keys with keys and queries with keys: the lower triangle's 16 x 16 tiles
+    for (uint i = sg; i < 9u; i += 4u) {
+        const uint m = i < 1u ? 0u : i < 3u ? 1u : i < 6u ? 2u : 3u, n = i - (m * (m + 1u)) / 2u;
+        ACC z = ACC(0.0);
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            MATA a;
+            MATB c;
+            coopMatLoad(a, kq, m * 16u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(c, kq, n * 16u * RS + k * 2u, RS, gl_CooperativeMatrixLayoutColumnMajor);
+            z = coopMatMulAdd(a, c, z);
+        }
+        coopMatStore(ACCH(z), gv, BLK(m, n), GS, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {   // 64 rows of 6 x 8 numbers, 128 an invocation step
+        const uint e = tid + i * 128u, r = e / 6u, c8 = e % 6u, t = r < 48u ? r / 3u : r - 48u, end = r < 48u ? r : 3u * (t + 1u);
+        const float s = r < 48u ? -beta[r] : -1.0;
+        const uvec4 g = gv[r * GS + c8];
+        uvec4 o;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint j = c8 * 8u + k * 2u;
+            const vec2 v = unpackHalf2x16(g[k]);
+            o[k] = packFloat2x16(f16vec2(j < end ? v.x * s * gr[t * 16u + j / 3u] : 0.0, j + 1u < end ? v.y * s * gr[t * 16u + (j + 1u) / 3u] : 0.0));
+        }
+        gv[r * GS + c8] = o;
+    }
+    barrier();
+    // the diagonal blocks' inverses, a row a lane: when row j is done, the rows below it take their share (each lane reads its own row once)
+    if (sg < 3u) {
+        const uvec4 g0 = gv[BLK(sg, sg) + lr * GS], g1 = gv[BLK(sg, sg) + lr * GS + 1u];
+        float x[16];
+        [[unroll]] for (uint c = 0u; c < 16u; ++c) x[c] = c == lr ? 1.0 : 0.0;
+        [[unroll]] for (uint j = 0u; j < 15u; ++j) {
+            const float a = unpackHalf2x16(j < 8u ? g0[(j >> 1u) & 3u] : g1[(j >> 1u) & 3u])[j & 1u];   // 0 where j >= the lane's row
+            [[unroll]] for (uint c = 0u; c <= j; ++c) x[c] += a * subgroupBroadcast(x[c], j);
+        }
+        if (lane < 16u) {
+            const uint o = BLK(sg, sg) + lr * GS;
+            nm[o] = uvec4(h4(vec4(x[0], x[1], x[2], x[3])), h4(vec4(x[4], x[5], x[6], x[7])));
+            nm[o + 1u] = uvec4(h4(vec4(x[8], x[9], x[10], x[11])), h4(vec4(x[12], x[13], x[14], x[15])));
+        }
+    }
+    barrier();
+#define LDA(x, s, o, st) MATA x; coopMatLoad(x, s, o, st, gl_CooperativeMatrixLayoutRowMajor)
+#define LDB(x, s, o, st) MATB x; coopMatLoad(x, s, o, st, gl_CooperativeMatrixLayoutRowMajor)
+#define STH(z, s, o, st) coopMatStore(ACCH(z), s, o, st, gl_CooperativeMatrixLayoutRowMajor)
+    if (sg < 3u) {   // t0 = D1 (-G10)   t1 = D2 (-G21)   t2 = D2 (-G20)
+        const uint d = sg == 0u ? 1u : 2u, n = sg == 1u ? 1u : 0u;
+        LDA(a, nm, BLK(d, d), GS);
+        LDB(c, gv, BLK(d, n), GS);
+        STH(coopMatMulAdd(a, c, ACC(0.0)), tm, sg * 48u, 3u);
+    } else {         // -G32 N22
+        LDA(a, gv, BLK(3u, 2u), GS);
+        LDB(c, nm, BLK(2u, 2u), GS);
+        STH(coopMatMulAdd(a, c, ACC(0.0)), nm, BLK(3u, 2u), GS);
+    }
+    barrier();
+    if (sg < 2u) {   // N10 = t0 D0   N21 = t1 D1
+        LDA(a, tm, sg * 48u, 3u);
+        LDB(c, nm, BLK(sg, sg), GS);
+        STH(coopMatMulAdd(a, c, ACC(0.0)), nm, BLK(sg + 1u, sg), GS);
+    }
+    barrier();
+    if (sg == 0u) {  // N20 = t2 D0 + t1 N10
+        LDA(a, tm, 96u, 3u);
+        LDB(c, nm, BLK(0u, 0u), GS);
+        LDA(e, tm, 48u, 3u);
+        LDB(g, nm, BLK(1u, 0u), GS);
+        STH(coopMatMulAdd(e, g, coopMatMulAdd(a, c, ACC(0.0))), nm, BLK(2u, 0u), GS);
+    } else if (sg == 1u) {   // -G31 N11 - G32 N21
+        LDA(a, gv, BLK(3u, 1u), GS);
+        LDB(c, nm, BLK(1u, 1u), GS);
+        LDA(e, gv, BLK(3u, 2u), GS);
+        LDB(g, nm, BLK(2u, 1u), GS);
+        STH(coopMatMulAdd(e, g, coopMatMulAdd(a, c, ACC(0.0))), nm, BLK(3u, 1u), GS);
+    }
+    barrier();
+    if (sg == 0u) {  // -G30 N00 - G31 N10 - G32 N20
+        ACC z = ACC(0.0);
+        [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+            LDA(a, gv, BLK(3u, k), GS);
+            LDB(c, nm, BLK(k, 0u), GS);
+            z = coopMatMulAdd(a, c, z);
+        }
+        STH(z, nm, BLK(3u, 0u), GS);
+    }
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 6u; ++i) {
+        const uint e = tid + i * 128u, r = e >> 4u, c4 = e & 15u;
+        const uvec2 y = h4(vr[i] * beta[r]);
+        if ((c4 & 1u) == 0u) gv[r * VS + (c4 >> 1u)].xy = y; else gv[r * VS + (c4 >> 1u)].zw = y;
+    }
+    barrier();
+    {   // U0 | O0: 16 value dimensions a subgroup
+        MATB c[3];
+        [[unroll]] for (uint k = 0u; k < 3u; ++k) coopMatLoad(c[k], gv, k * 16u * VS + sg * 2u, VS, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+            ACC z = ACC(0.0);
+            [[unroll]] for (uint k = 0u; k < min(m + 1u, 3u); ++k) { LDA(a, nm, BLK(m, k), GS); z = coopMatMulAdd(a, c[k], z); }
+            if (m == 3u) z = -z;
+            coopMatStore(z, F32(ws + 28672ul).v, sg * 1024u + m * 16u, 64u, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+    }
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 3u; ++i) {   // N's columns by beta gp, its keys' rows negated; the queries by gp
+        const uint e = tid + i * 128u, r = e / 6u, c8 = e % 6u;
+        const float s = r < 48u ? -1.0 : 1.0;
+        uvec4 g = nm[r * GS + c8];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint j = c8 * 8u + k * 2u;
+            g[k] = packFloat2x16(f16vec2(unpackHalf2x16(g[k]) * s * vec2(beta[j] * gp[j / 3u], beta[j + 1u] * gp[(j + 1u) / 3u])));
+        }
+        nm[r * GS + c8] = g;
+    }
+    if (tid < 48u) tm[tid] = uvec4(0u);   // diag(gp)
+    barrier();
+    if (tid < 16u) tm[tid * 3u + (tid >> 3u)][(tid >> 1u) & 3u] = (tid & 1u) == 0u ? packFloat2x16(f16vec2(gp[tid], 0.0)) : packFloat2x16(f16vec2(0.0, gp[tid]));
+    barrier();
+    [[unroll]] for (uint n = 0u; n < 2u; ++n) {   // -W | Qe: 32 key dimensions a subgroup
+        const uint d8 = sg * 4u + n * 2u;
+        MATB c[3];
+        [[unroll]] for (uint k = 0u; k < 3u; ++k) coopMatLoad(c[k], kq, k * 16u * RS + d8, RS, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint m = 0u; m < 4u; ++m) {
+            ACC z = ACC(0.0);
+            if (m == 3u) {
+                LDA(a, tm, 0u, 3u);
+                LDB(q, kq, 48u * RS + d8, RS);
+                z = coopMatMulAdd(a, q, z);
+            }
+            [[unroll]] for (uint k = 0u; k < min(m + 1u, 3u); ++k) { LDA(a, nm, BLK(m, k), GS); z = coopMatMulAdd(a, c[k], z); }
+            coopMatStore(ACCH(z), U32x4(ws).v, m * 256u + d8, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+    }
+    // Ke turned round: dimension tid of the 48 keys
+    [[unroll]] for (uint c = 0u; c < 6u; ++c) {
+        uvec4 o;
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint i = c * 8u + k * 2u;
+            const float x = half_of(kq[i * RS + (tid >> 3u)], tid & 7u) * gr[240u + i / 3u];
+            const float y = half_of(kq[(i + 1u) * RS + (tid >> 3u)], tid & 7u) * gr[240u + (i + 1u) / 3u];
+            o[k] = packFloat2x16(f16vec2(x, y));
+        }
+        U32x4(ws + 16384ul + uint64_t(tid) * 96ul).v[c] = o;
+    }
+    if (tid == 0u) F32(ws + 45056ul).v[0] = gp[15];
+}
+#else
+shared uvec4 sS[16 * RS];  // the group's 16 rows of S in FP16
+shared uvec4 sU[16 * 7];   // U [16][48] in FP16
+
+void main() {
+    const uint sg = gl_SubgroupID;
+    const uint h = gl_WorkGroupID.x, v0 = gl_WorkGroupID.y * 16u;
+    const uint s0 = (h * 64u + v0) * 128u + sg * 32u;
+    ACC s[2];
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) coopMatLoad(s[i], F32(p.S).v, s0 + i * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+    for (uint b = 0u; b < uint(p.nb); ++b) {
+        const uint64_t ws = p.ws + uint64_t(b * 24u + h) * uint64_t(WS);
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) coopMatStore(ACCH(s[i]), sS, sg * 4u + i * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        // the first three subgroups U, the last the block's 16 outputs
+        ACC z;
+        coopMatLoad(z, F32(ws + 28672ul).v, v0 * 64u + sg * 16u, 64u, gl_CooperativeMatrixLayoutRowMajor);
+        [[unroll]] for (uint k = 0u; k < 8u; ++k) {
+            MATA a;
+            MATB c;
+            coopMatLoad(a, sS, k * 2u, RS, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(c, U32x4(ws).v, sg * 256u + k * 2u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            z = coopMatMulAdd(a, c, z);
+        }
+        if (sg < 3u) coopMatStore(ACCH(z), sU, sg * 2u, 7u, gl_CooperativeMatrixLayoutRowMajor);
+        else coopMatStore(z, F32(p.out_).v, ((uint(p.b0) + b) * 16u * 24u + h) * 64u + v0, 1536u, gl_CooperativeMatrixLayoutColumnMajor);
+        barrier();
+        const float g = F32(ws + 45056ul).v[0];
+        [[unroll]] for (uint i = 0u; i < 2u; ++i) {
+            s[i] = s[i] * g;
+            [[unroll]] for (uint k = 0u; k < 3u; ++k) {
+                MATA a;
+                MATB c;
+                coopMatLoad(a, sU, k * 2u, 7u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(c, U32x4(ws + 16384ul).v, (sg * 32u + i * 16u) * 6u + k * 2u, 6u, gl_CooperativeMatrixLayoutColumnMajor);
+                s[i] = coopMatMulAdd(a, c, s[i]);
+            }
+        }
+        barrier();
+    }
+    [[unroll]] for (uint i = 0u; i < 2u; ++i) coopMatStore(s[i], F32(p.S).v, s0 + i * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
+}
+#endif

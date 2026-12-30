@@ -1,0 +1,104 @@
+// nc_dsa_topk.comp - the k highest of a token's scores, nc_dsa_idx.comp's mode 1 with three reads of a row and not six: the same keys (among
+// equal scores the lowest positions), listed by position.  Two histograms (11 + 11 bits) narrow the k-th highest down; the third read marks
+// in bit masks, a word a subgroup of 32, what is above that bin and what is in it, and counts the bin's last 10 bits; only the bin's few
+// keys are read again.  One work-group of 1024 a token; up to 131,072 keys (the masks are in shared memory).
+#version 460
+#include "nc_common.glsl"
+#extension GL_KHR_shader_subgroup_ballot : require
+layout(local_size_x = 1024) in;
+layout(push_constant) uniform P {
+    uint64_t scores, sel;
+    uint stride;
+    int past, k, pad;
+} p;
+const uint NW = 4096u;
+shared uint hist[2048];
+shared uint above[NW];
+shared uint inbin[NW];
+shared uint part[32];
+shared uint found[2];
+
+uint skey(uint64_t sc, uint j) {
+    const uint b = floatBitsToUint(F32(sc).v[j]);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+// the running count over the work-group up to and with this invocation
+uint scan(uint v) {
+    uint s = subgroupInclusiveAdd(v);
+    barrier();
+    if (gl_SubgroupInvocationID == 31u) part[gl_SubgroupID] = s;
+    barrier();
+    [[unroll]] for (uint i = 0u; i < 32u; ++i) s += i < gl_SubgroupID ? part[i] : 0u;
+    return s;
+}
+// the bin, counted from the highest, that holds the need-th key; need becomes the rest inside it
+uint pick(inout uint need, uint tid) {
+    const uint hi = hist[2047u - 2u * tid], lo = hist[2046u - 2u * tid];
+    const uint inc = scan(hi + lo), before = inc - hi - lo;
+    if (before < need && inc >= need) {
+        const bool first = before + hi >= need;
+        found[0] = first ? 2047u - 2u * tid : 2046u - 2u * tid;
+        found[1] = need - before - (first ? 0u : hi);
+    }
+    barrier();
+    const uint b = found[0];
+    need = found[1];
+    barrier();
+    return b;
+}
+void clear(uint tid) {
+    hist[tid] = 0u;
+    hist[1024u + tid] = 0u;
+    barrier();
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x, t = gl_WorkGroupID.x, lane = gl_SubgroupInvocationID, sg = gl_SubgroupID;
+    const uint n = uint(p.past) + t + 1u, k = uint(p.k);
+    if (n <= k) return;
+    const uint64_t sc = p.scores + uint64_t(t) * uint64_t(p.stride) * 4u;
+    const uint a0 = sg * 32u + lane;
+    uint need = k;
+    clear(tid);
+    for (uint j = a0; j < n; j += 1024u) atomicAdd(hist[skey(sc, j) >> 21], 1u);
+    barrier();
+    const uint b1 = pick(need, tid);
+    clear(tid);
+    for (uint j = a0; j < n; j += 1024u) { const uint q = skey(sc, j); if ((q >> 21) == b1) atomicAdd(hist[(q >> 10) & 2047u], 1u); }
+    barrier();
+    const uint top = (b1 << 11) | pick(need, tid);
+    clear(tid);
+    const uint words = (n + 31u) >> 5u;
+    for (uint w = sg; w < words; w += 32u) {
+        const uint j = w * 32u + lane, q = j < n ? skey(sc, j) : 0u, h = q >> 10;
+        const bool in_ = j < n && h == top;
+        const uint ma = subgroupBallot(j < n && h > top).x, mi = subgroupBallot(in_).x;
+        if (lane == 0u) { above[w] = ma; inbin[w] = mi; }
+        if (in_) atomicAdd(hist[q & 1023u], 1u);
+    }
+    barrier();
+    const uint last = pick(need, tid);
+    // 4 words an invocation: the bin's keys above the last bits go to `above`, the equal ones are taken by position while they last
+    uint wa[4], we[4];
+    uint ne = 0u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint w = tid * 4u + i;
+        wa[i] = 0u; we[i] = 0u;
+        if (w >= words) continue;
+        wa[i] = above[w];
+        for (uint m = inbin[w]; m != 0u; m &= m - 1u) {
+            const uint b = uint(findLSB(m)), l = skey(sc, w * 32u + b) & 1023u;
+            if (l > last) wa[i] |= 1u << b; else if (l == last) we[i] |= 1u << b;
+        }
+        ne += bitCount(we[i]);
+    }
+    uint before = scan(ne) - ne, cnt = 0u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        for (uint m = we[i]; m != 0u && before < need; m &= m - 1u, ++before) wa[i] |= m & (~m + 1u);
+        cnt += bitCount(wa[i]);
+    }
+    uint o = scan(cnt) - cnt;
+    const uint64_t dst = p.sel + uint64_t(t) * uint64_t(k) * 4u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i)
+        for (uint m = wa[i]; m != 0u; m &= m - 1u) I32(dst).v[o++] = int((tid * 4u + i) * 32u + uint(findLSB(m)));
+}

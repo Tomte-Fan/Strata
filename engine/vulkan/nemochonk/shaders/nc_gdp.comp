@@ -138,6 +138,31 @@ void main() {
 #endif
         }
         for (int e = 0; e < 8; ++e) F32(Sr).v[l + 16 * e] = s[e];
+#if !GHIST
+    } else if (mode == 9 || mode == 10) {   // mode 1, a row read once: 4 channels an invocation, 16 tokens a run; 10 writes the whole blocks of 16 tokens as halves
+        // (co[t] at half the offset) and the rest as mode 9 does
+        const uint c4 = uint(C) / 4u, n = c4 * ((uint(T) + 15u) / 16u);
+        for (uint i = gid; i < n; i += nthr) {
+            const uint c = i % c4;
+            const int ta = int(i / c4) * 16, te = min(T, ta + 16);
+            vec4 r[3], w[4];
+            [[unroll]] for (int k = 0; k < 3; ++k)
+                r[k] = ta + k < 3 ? F32x4(p.prev).v[uint(ta + k) * c4 + c] : F32x4(p.proj).v[uint(ta + k - 3) * (uint(ps) / 4u) + c];
+            [[unroll]] for (int e = 0; e < 4; ++e) {
+                const uvec2 u = U32x2(p.wc).v[c * 4u + uint(e)];
+                w[0][e] = bf16f(u.x & 0xFFFFu); w[1][e] = bf16f(u.x >> 16); w[2][e] = bf16f(u.y & 0xFFFFu); w[3][e] = bf16f(u.y >> 16);
+            }
+            for (int t = ta; t < te; ++t) {
+                const vec4 x = F32x4(p.proj).v[uint(t) * (uint(ps) / 4u) + c];
+                vec4 acc = vec4(0.0);
+                acc += r[0] * w[0]; acc += r[1] * w[1]; acc += r[2] * w[2]; acc += x * w[3];
+                const vec4 o = acc / (1.0 + exp(-acc));
+                if (mode == 9 || t >= (T & ~15)) F32x4(p.co).v[uint(t) * c4 + c] = o;
+                else U32x2(p.co).v[uint(t) * c4 + c] = uvec2(packFloat2x16(f16vec2(o.xy)), packFloat2x16(f16vec2(o.zw)));
+                r[0] = r[1]; r[1] = r[2]; r[2] = x;
+            }
+        }
+#endif
 #if GHIST
     } else if (mode == 8) {
         for (uint c = gid; c < uint(C); c += nthr) {
