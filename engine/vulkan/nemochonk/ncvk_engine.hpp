@@ -128,6 +128,7 @@ struct Opts {
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
+    bool spec_sampled = false;    // a drafting server drafts sampled requests too (NCVK_SPEC_SAMPLED=1): the same tokens as without, for the same seed
     bool spec = false;            // speculative decoding: the GDP history (kHistSlots states a layer) and the verify window's buffers
     std::string dmtp5;            // the DMTP-5 drafter's shard (ncvk_mtp.cpp; turns spec on); loaded before the expert pool is sized
     int mtp_depth = 0;            // drafts a cycle at most (0: the drafter's default, 3)
@@ -307,6 +308,7 @@ public:
     int pp_admit = 80;
     int pp_admit_rows = 32;             // (NCVK_PP_ADMIT_ROWS) the candidates: the experts of the chunk's last rows
     int pp_admit_pct = 50;              // (NCVK_PP_ADMIT_PCT) the victims: among the oldest this percent of the layer's slots
+    bool pp_last = false;               // (the server) this chunk is the prompt's last but for the few tokens after its checkpoint: it admits
     bool pp_admit_now = false;          // this prompt chunk is the last one: its MoE layers admit
     // only a prompt read from position 0 (reset sets it; the server clears it when it resumes from a checkpoint): a resumed conversation's
     // answer runs on the experts its last answer left in the cache.  RX 9070 XT, --spec 1, admitting on resumed prompts too: a 4-turn

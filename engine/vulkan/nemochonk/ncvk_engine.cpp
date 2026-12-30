@@ -893,7 +893,7 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     // a prompt chunk reuses the scratch slots (the server runs its middle chunks through here, not forward()): the last step's misses are
     // gone from the ring, and a 1-token last chunk (forward -> step_begin -> promote_step) must not admit them
     if (n > 1 && !vexact) hist_ready = false;
-    pp_admit_now = pp_admit > 0 && pp_fresh && want_logits && n > 1 && !vexact && ed_h && uniform_flags;
+    pp_admit_now = pp_admit > 0 && pp_fresh && (want_logits || pp_last) && n > 1 && !vexact && ed_h && uniform_flags;
     if (pp_admit_now) ++tick_no;  // (the admitted slots: not victims of this prompt's later layers)
     if (!vexact) kv_need(past + n);
     q.memcpy(ids_d, ids, n * 4);

@@ -280,7 +280,7 @@ bool mtp_load(Engine& E, const std::string& path) {
         mtp_card_table(m, gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "", E.o.lossy);
         const int gs = envi("NCVK_MTP_GATE_START", -1);
         const bool closed = gs >= 0 ? gs != 0 : m.cw0[2] / m.cw0[1] > m.gate_ratio;
-        m.gain = closed ? -1.0 : 0.0;
+        m.gain = m.gain_start = closed ? -1.0 : 0.0;
     }
     m.adapt = envi("NCVK_MTP_ADAPT", 1);
     m.times = envi("NCVK_MTP_TIMES", 0) != 0;
@@ -707,6 +707,16 @@ double MtpState::win_ratio() const {
 void MtpState::note_window(int T, double ms, double w) {
     if (T < 1 || T > 8) return;
     cw[T] = cw[T] > 0 ? (1.0 - w) * cw[T] + w * ms : ms;
+}
+
+void MtpState::sampled_mode(bool on) {
+    if (on == sampled) return;
+    sampled = on;
+    if (!other.init) { other.gain = gain_start; other.init = true; }
+    std::swap(cal_n, other.cal_n);
+    std::swap(cal_a, other.cal_a);
+    std::swap(gain, other.gain);
+    std::swap(explore, other.explore);
 }
 
 void MtpState::note_draft(float prob, bool accepted) {
