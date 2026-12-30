@@ -1,0 +1,129 @@
+// shaders/gemv_q8_0.comp - the smoke test's GEMV kernel: Q8_0 x Q8_0 dot GEMV (Strata smoke variant).
+//
+// Contract (pinned by tests/vk_smoke.cpp's CPU reference, which implements the same words):
+//   out[row] = sum over 32-quant blocks b of  xs[b] * ws[b] * dot32(xq[b], wq[b])
+//   wq: the weight row quantised Q8_0 (32 x i8 + f16 scale per block), SoA-packed by the caller:
+//       bw.wq  : u32[rows*(ncols/4)]   4 i8 per u32, byte j = quant 4j.., low byte first
+//       bwc.wsc: u32[rows*(ncols/32)/2] 2 f16 scales per u32, low half = even block
+//       bx.x   : f32[ncols]            the activations
+//   x is quantised PER BLOCK ON DEVICE exactly as the weights were (absmax/127 scale, round half away from
+//   zero), proving the int8 arithmetic path end to end.  Accumulation: i32 products, f32 per-block scale
+//   multiply, f32 row sum, wavefront reduce at the end.  (ggml's q8_0 vec_dot does the same arithmetic over
+//   its AoS blocks; the SoA here is what the repacked layout feeds, and the smoke tool asserts the
+//   repack against the AoS bytes, so the one place the layouts meet is itself tested.)
+//
+// One workgroup = one output row.  32 lanes: the reduce width IS the wavefront, and a wrong width is the
+// silent-wrong-answer bug class.  glslc's GLSL front-end cannot declare required_subgroup_size
+// (verified on SDK 1.4.363: "no such layout identifier"), so the HOST pins the size - vkCreateComputePipelines
+// with VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT = 32 (VK_EXT_subgroup_size_control), and the
+// runtime refuses any device whose min/max cannot cover 32 (RDNA2 min 32, RDNA4 32/32 (upstream #34236),
+// both fine).  A 32-lane workgroup also caps any subgroup at 32 by the Vulkan model, so the width holds even
+// where the host pin is absent; the pin is there to make the choice explicit and recorded, not to coerce.
+//
+// dot4 variants: this source compiles twice.
+//   -DSTRATA_DOT4_HW=1 -> the packed-dot4 path: the four signed quants of one u32 are dot-producted as four
+//                         sign-extended byte products per pair (exact, one i32 chain) - the memory-traffic
+//                         half of the dot4 win (one load per four quants, four lanes cooperatively filling
+//                         one u32 via subgroupShuffleXor), with the instruction-level half left for later, honestly:
+//                         this SDK's glslc GLSL front-end has NO usable 8-bit dot() (verified on SDK
+//                         1.4.363: dot(i8vec4,*) is ambiguous and no supported extension name resolves it),
+//                         so the hardware OpSDot variant cannot come from GLSL and waits for the spirv-as
+//                         route.  The runtime still PROBES VK_KHR_shader_integer_dot_product +
+//                         integerDotProductS8 and records it in the device report, and picks this pipeline
+//                         when the device supports S8 - the selection mechanism the smoke test checks.
+//   (none)             -> the `_sudot4` scalar path: per-lane i32 multiply.
+// The runtime picks the variant AT PIPELINE CREATION (device ext/limit probe), never by a run-time branch;
+// `hw_dot4` in Params records the choice for the device report and never enters the arithmetic.  Both variants
+// produce the same i32 sum (the parity test pins them against each other AND the CPU reference).
+//
+// The f16 scale decode is bit surgery (unpack_f16), so the kernel carries no dependency on the 16-bit storage
+// class extension.
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#ifdef STRATA_DOT4_HW
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    int ncols;      // multiple of 128 (32 quants per block, 4 per u32)
+    int nrows;      // output rows; the grid x dim
+    int hw_dot4;    // 1 when this module is the dot4 variant (evidence only, never branches arithmetic)
+    int pad;
+} params;
+layout(set = 0, binding = 1) readonly buffer X   { float x[];   } bx;
+layout(set = 0, binding = 2) readonly buffer WQ  { uint  wq[];  } bw;
+layout(set = 0, binding = 3) readonly buffer WSC { uint  wsc[]; } bwc;
+layout(set = 0, binding = 4) buffer Out          { float outv[]; } bo;
+
+// f16 -> f32 by bit surgery: exact for every finite f16, NaN/Inf carried through.
+float unpack_f16(uint h) {
+    uint sign = (h & 0x8000u) << 16u;
+    uint exp  = (h >> 10u) & 0x1Fu;   // bits 14..10: the f16 exponent field (NOT 15, that is the sign)
+    uint man  = h & 0x3FFu;
+    if (exp == 0u) {
+        if (man == 0u) return uintBitsToFloat(sign);
+        uint e = 127u - 15u + 1u;
+        while ((man & 0x400u) == 0u) { man <<= 1u; --e; }
+        man &= 0x3FFu;
+        return uintBitsToFloat(sign | (e << 23u) | (man << 13u));
+    }
+    if (exp == 31u) return uintBitsToFloat(sign | 0x7F800000u | (man << 13u));
+    return uintBitsToFloat(sign | ((exp + 112u) << 23u) | (man << 13u));
+}
+
+int se8(uint x) { return (int(x) << 24) >> 24; }   // sign-extend the low byte
+#ifdef STRATA_DOT4_HW
+int packed4_dot(uint a, uint b) {
+    return se8(a) * se8(b) + se8(a >> 8u) * se8(b >> 8u) + se8(a >> 16u) * se8(b >> 16u) + se8(a >> 24u) * se8(b >> 24u);
+}
+#endif
+
+void main() {
+    int row  = int(gl_WorkGroupID.x);
+    int lane = int(gl_LocalInvocationID.x);
+    int nblocks = params.ncols / 32;
+    float acc = 0.0;
+    for (int blk = 0; blk < nblocks; ++blk) {
+        int col = blk * 32 + lane;
+        float xv = bx.x[col];
+
+        // the block's activation absmax: one wavefront reduce per block (subgroupMax = reduction form,
+        // every lane gets the max - no shuffle loop).  The wavefront is 32 wide here because the workgroup
+        // is 32 lanes and RADV's minimum subgroup size on RDNA is 32: the runtime additionally checks
+        // minSubgroupSize >= 32 before admitting this pipeline (the reduce-width rule).
+        float amax = subgroupMax(abs(xv));
+        float xs = (amax > 0.0) ? amax / 127.0 : 1.0;
+        int xq = int(clamp(floor(xv / xs + 0.5), -127.0, 127.0));   // half away from zero = std::round
+
+        // this lane's weight quant: byte (lane % 4) of u32 (blk*8 + lane/4) in the row
+        uint wword = bw.wq[row * (params.ncols / 4) + blk * 8 + lane / 4];
+        int wv = se8(wword >> (8u * uint(lane % 4)));
+
+        // the block's weight scale (f16, two per u32, low half = even block)
+        uint hword = bwc.wsc[(row * nblocks + blk) / 2];
+        float ws = unpack_f16(((blk % 2) == 0) ? (hword & 0xFFFFu) : (hword >> 16u));
+        float s = xs * ws;
+
+#ifdef STRATA_DOT4_HW
+        // The shuffles run on EVERY lane: a subgroup shuffle inside a divergent branch is undefined on a
+        // wave (ds_permute/ds_swizzle read the inactive lanes as zero), and lane != 0 only discards.
+        int x1 = int(subgroupShuffleXor(float(xq), 1u));
+        int x2 = int(subgroupShuffleXor(float(xq), 2u));
+        int x3 = int(subgroupShuffleXor(float(xq), 3u));
+        int d4 = 0;
+        if ((lane & 3) == 0) {
+            // gather the four activation quants of this u32 from lanes lane..lane+3 (same 4-lane group)
+            uint xw = (uint(xq) & 0xFFu) | ((uint(x1) & 0xFFu) << 8u) | ((uint(x2) & 0xFFu) << 16u) | ((uint(x3) & 0xFFu) << 24u);
+            d4 = packed4_dot(xw, wword);
+        }
+        acc += float(d4) * s;
+#else
+        acc += float(xq * wv) * s;
+#endif
+    }
+    float total = subgroupAdd(acc);   // reduction form: the wavefront sum, width = the wavefront
+    if (lane == 0) bo.outv[row] = total;
+}

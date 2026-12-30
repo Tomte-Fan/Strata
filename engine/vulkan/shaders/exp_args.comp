@@ -1,0 +1,33 @@
+// exp_args.comp - the grouped experts' indirect dispatch arguments (src/engine/experts.cpp native_expert_grouped).
+//
+// The expert kernels' grid has one row of workgroups per possible group (cap, the window's tokens x top-k), and the
+// live count is only known on the device (the plan's n_groups, read live).  Every row past the count launches and
+// exits; on RADV an empty 256-thread workgroup costs about 2 ns, so a 6-token window's call (cap 48, ~20 live
+// groups) spent more time launching empty rows than reading its weights (vk-bench-experts on the 6900 XT: one group,
+// 25.6 us with one row against 51.4 with 48).  One thread reads the count and writes the two dispatches' arguments,
+// {gx, min(ng, rows), 1} each, which vkCmdDispatchIndirect then reads; the kernels' group loops are unchanged.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    uint gx_gu;     // the gate/up grid's x
+    uint gx_dn;     // the down grid's x
+    uint rows;      // the most group rows (cap, or the caller's grid_groups)
+    uint pad;
+    uint64_t args;  // 6 uints: the gate/up dispatch, then the down dispatch
+} pc;
+
+layout(std430, binding = 1) readonly buffer GNG { int gng[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+void main() {
+    const uint ng = uint(max(gng[0], 0));
+    const uint gy = min(ng, pc.rows);
+    U32 a = U32(pc.args);
+    a.u[0] = pc.gx_gu; a.u[1] = gy; a.u[2] = 1u;
+    a.u[3] = pc.gx_dn; a.u[4] = gy; a.u[5] = 1u;
+}
