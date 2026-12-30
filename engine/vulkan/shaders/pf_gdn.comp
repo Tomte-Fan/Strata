@@ -1,0 +1,195 @@
+// pf_gdn.comp - the GDN layer's chunk kernels: kernels/prefill/kernels.cu's
+// gdn_gates_kernel, gdn_conv_kernel (the serial form, whose per-element expression is gdn_conv_tiled_kernel's),
+// gdn_conv_hist_kernel, gdn_l2_kernel, gdn_rec_cols_kernel and gdn_out_norm_kernel.
+//
+//   mode 0  gates    gate[t,h] = softplus(ab[t,h] + dt[h]) * ssm_a[h]; beta[t,h] = sigmoid(ab[t, HV + h])
+//   mode 1  conv     one thread a channel walking the chunk: the 4-tap causal conv from the history and qkv, SiLU
+//   mode 2  hist     the history after the chunk (qkv's last three rows, or the old history when T < 3)
+//   mode 3  l2       the q/k heads' L2 norm: block (head, t), 128 threads, the warp tree + the four partials
+//   mode 4  rec      the recurrence over the chunk (gdn_rec_cols_kernel): block a (head, quarter of the columns),
+//                    128 threads = 4 row groups x 32 columns, the state of 32 rows in registers per thread
+//   mode 5  norm     the output norm (gdn_out_norm_kernel): block (t, head), 128 threads over the head's columns
+//
+// `__expf` is iq_expf (the same substitution every producer here carries); `log1pf(expf(v))` is written as
+// log(1 + exp(v)) for v <= 20, which is where the CUDA's own branch switches to `v` - the same expression the decode path's
+// fused_gdn_ab.comp uses and its gate bounds absolutely (the softplus branch reaches 1e-18, where ULP is meaningless).
+//
+// mode 5's fp16 output: two adjacent columns share a 32-bit word, so the even column writes the pair (a 16-bit
+// store would be a read-modify-write race between two lanes).  Its per-head norm is the same name as the L2's:
+// the xor tree over the 32-lane warp, then the four partials added in order.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int HV;      // 48
+    int C;       // 10240
+    int pad0;
+    int64_t T;
+    int64_t HK;      // 16: the number of k heads, so 32 q/k heads
+    int64_t ld16;    // mode 5: y16's row stride in elements (0 -> HV * S)
+    float eps;
+    int pad1;
+    uint64_t a, b, c, d, e;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32W { uint u[]; };
+
+#include "f16_rne.glsl"   // mode 5's fp16 output: CUDA's __float2half_rn, as hf() is
+
+#define S 128
+#define RPG 32
+#define CB 32
+#define NCB 4
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }
+float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
+
+shared float part[4];      // mode 3: the four warps' partial sum of squares
+shared float sq[S];        // mode 4: the q row of the token's head; mode 5: the normalized values
+shared float sk[S];        // mode 4: the k row
+shared float red[4 * CB];  // mode 4: the row-group partials
+shared float wsum[4];      // mode 5: the four warps' partial sums of squares
+
+// mode 4: the recurrence's state is [S][HV][S] floats - row major over the state rows, so a thread's 32 rows are
+// r * (HV * S) apart.
+void recurrence() {
+    const uint tid = gl_LocalInvocationIndex;          // rg * CB + c
+    const uint c = tid & (CB - 1u), rg = tid / CB;
+    const uint head = gl_WorkGroupID.x / NCB, cb = gl_WorkGroupID.x % NCB;
+    const uint col = cb * CB + c;
+    const uint qh = head % uint(pc.HK);
+    const uint64_t rs = uint64_t(pc.HV) * uint64_t(S);
+    const uint64_t base = (uint64_t(rg) * uint64_t(RPG) * uint64_t(pc.HV) + uint64_t(head)) * uint64_t(S) +
+                          uint64_t(col);
+    F32 State = F32(pc.a), H = F32(pc.b), Gate = F32(pc.c), Beta = F32(pc.d), Y = F32(pc.e);
+    float s[RPG];
+    for (int r = 0; r < RPG; ++r) s[r] = State.f[uint(base + uint64_t(r) * rs)];
+    for (int64_t t = 0; t < pc.T; ++t) {
+        const uint64_t ht = uint64_t(t) * uint64_t(pc.C);
+        barrier();
+        // 128 threads: one column each (the CUDA's `if (tid < S)` is every thread here)
+        sq[tid] = H.f[uint(ht + uint64_t(qh) * uint64_t(S) + uint64_t(tid))];
+        sk[tid] = H.f[uint(ht + uint64_t(pc.HK) * uint64_t(S) + uint64_t(qh) * uint64_t(S) + uint64_t(tid))];
+        barrier();
+        const float g = iq_expf(Gate.f[uint(uint64_t(t) * uint64_t(pc.HV) + uint64_t(head))]);
+        float kv = 0.0f;
+        for (int r = 0; r < RPG; ++r) kv = fma(s[r], sk[rg * RPG + uint(r)], kv);
+        red[rg * CB + c] = kv;
+        barrier();
+        const float kv_col = red[c] + red[CB + c] + red[2u * CB + c] + red[3u * CB + c];
+        const float v = H.f[uint(ht + uint64_t(2 * pc.HK) * uint64_t(S) + uint64_t(head) * uint64_t(S) +
+                                 uint64_t(col))];
+        const float delta = (v - g * kv_col) * Beta.f[uint(uint64_t(t) * uint64_t(pc.HV) + uint64_t(head))];
+        float o = 0.0f;
+        for (int r = 0; r < RPG; ++r) {
+            s[r] = fma(g, s[r], sk[rg * RPG + uint(r)] * delta);
+            o = fma(s[r], sq[rg * RPG + uint(r)], o);
+        }
+        barrier();
+        red[rg * CB + c] = o;
+        barrier();
+        if (rg == 0u)
+            Y.f[uint(uint64_t(t) * uint64_t(pc.HV) * uint64_t(S) + uint64_t(head) * uint64_t(S) + uint64_t(col))] =
+                (red[c] + red[CB + c] + red[2u * CB + c] + red[3u * CB + c]) * (1.0f / sqrt(float(S)));
+    }
+    for (int r = 0; r < RPG; ++r) State.f[uint(base + uint64_t(r) * rs)] = s[r];
+}
+
+// mode 5: one (t, head) row: the mean of the squares, then the gate's sigmoid and gamma, then fp16.
+void out_norm() {
+    const uint64_t t = uint64_t(gl_WorkGroupID.x);
+    const uint head = gl_WorkGroupID.y;
+    const uint col = gl_LocalInvocationIndex;
+    F32 Y = F32(pc.a), Z = F32(pc.b), Gamma = F32(pc.c);
+    const uint64_t at = t * uint64_t(pc.HV) * uint64_t(S) + uint64_t(head) * uint64_t(S) + uint64_t(col);
+    const float oc = Y.f[uint(at)];
+    float sp = oc * oc;
+    for (int o = 16; o > 0; o >>= 1) sp += subgroupShuffleXor(sp, uint(o));
+    if ((col & 31u) == 0u) wsum[col >> 5u] = sp;
+    barrier();
+    const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+    const float v = oc * (1.0f / sqrt(ss / float(S) + pc.eps)) * Gamma.f[uint(col)] *
+                    sigm(Z.f[uint(at)]);
+    // the row's fp16: this column and its odd neighbour share a word, written by the even one
+    sq[col] = v;
+    barrier();
+    if ((col & 1u) == 0u) {
+        const uint lo = f16_rtne_(sq[col]), hi = f16_rtne_(sq[col + 1u]);
+        const uint64_t ld = pc.ld16 > 0 ? pc.ld16 : uint64_t(pc.HV) * uint64_t(S);
+        const uint64_t w = (t * ld + uint64_t(head) * uint64_t(S) + uint64_t(col)) >> 1u;
+        U32W(pc.d).u[uint(w)] = lo | (hi << 16u);
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    if (pc.mode == 5) {
+        out_norm();
+        return;
+    }
+    if (pc.mode == 4) {
+        recurrence();
+        return;
+    }
+    F32 A = F32(pc.a), B = F32(pc.b), Cc = F32(pc.c);
+
+    if (pc.mode == 0) {
+        const uint64_t i = uint64_t(gl_GlobalInvocationID.x);
+        if (i >= uint64_t(pc.T) * uint64_t(pc.HV)) return;
+        const uint64_t t = i / uint64_t(pc.HV), h = i % uint64_t(pc.HV);
+        const float v = A.f[uint(t * uint64_t(2 * pc.HV) + h)] + B.f[uint(h)];
+        F32(pc.d).f[uint(i)] = (v > 20.0f ? v : log(1.0f + iq_expf(v))) * Cc.f[uint(h)];
+        F32(pc.e).f[uint(i)] = sigm(A.f[uint(t * uint64_t(2 * pc.HV) + uint64_t(pc.HV) + h)]);
+        return;
+    }
+
+    if (pc.mode == 1) {
+        const uint c = gl_GlobalInvocationID.x;
+        if (c >= uint(pc.C)) return;
+        // a = history, b = qkv, c = conv_w, d = h
+        float v0 = A.f[c * 3u], v1 = A.f[c * 3u + 1u], v2 = A.f[c * 3u + 2u];
+        const float w0 = Cc.f[c * 4u], w1 = Cc.f[c * 4u + 1u], w2 = Cc.f[c * 4u + 2u], w3 = Cc.f[c * 4u + 3u];
+        F32 H = F32(pc.d);
+        for (int64_t t = 0; t < pc.T; ++t) {
+            const float x = B.f[uint(uint64_t(t) * uint64_t(pc.C) + uint64_t(c))];
+            const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+            H.f[uint(uint64_t(t) * uint64_t(pc.C) + uint64_t(c))] = s / (1.0f + iq_expf(-s));
+            v0 = v1; v1 = v2; v2 = x;
+        }
+        return;
+    }
+
+    if (pc.mode == 2) {
+        const uint c = gl_GlobalInvocationID.x;
+        if (c >= uint(pc.C)) return;
+        for (int k = 0; k < 3; ++k) {
+            const int64_t t = pc.T - 3 + k;
+            const float v = t >= 0 ? B.f[uint(uint64_t(t) * uint64_t(pc.C) + uint64_t(c))] : A.f[c * 3u + uint(k)];
+            A.f[c * 3u + uint(k)] = v;
+        }
+        return;
+    }
+
+    // mode 3: L2 of one (head, t): 128 values, the warp tree, the four partials
+    {
+        const uint64_t t = gl_WorkGroupID.y;
+        const uint head = gl_WorkGroupID.x;
+        if (t >= uint64_t(pc.T)) return;
+        F32 H = F32(pc.a);
+        const uint64_t base = t * uint64_t(pc.C) + uint64_t(head) * 128u;
+        const float v = H.f[uint(base + uint64_t(tid))];
+        float sqv = v * v;
+        for (int o = 16; o > 0; o >>= 1) sqv += subgroupShuffleXor(sqv, uint(o));
+        if ((tid & 31u) == 0u) part[tid >> 5u] = sqv;
+        barrier();
+        const float ss = part[0] + part[1] + part[2] + part[3];
+        H.f[uint(base + uint64_t(tid))] = v * (1.0f / sqrt(ss + pc.eps));
+    }
+}

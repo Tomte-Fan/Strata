@@ -1,0 +1,251 @@
+// pf_iq_dequant.comp - an IQ pack's expert blocks to FP16 (the prompt's expert path):
+// kernels/cuda/iq_kernels.cu's dequant_flat_kernel + dequant_gu_kernel over dq_dispatch's IQ formats.
+//
+//   type 18  IQ3_XXS  d qs[96]                                             98 B / 256   (gu_type on 14 layers)
+//   type 20  IQ4_NL   d qs[16]                                             18 B / 32    (d_type on 42 layers)
+//   type 21  IQ3_S    d qs[64] qh[8] signs[32] scales[4]                    110 B / 256 (gu on 9)
+//   type 22  IQ2_S    d qs[64] qh[8] scales[8]                            82 B / 256   (gu on 15)
+//   type 23  IQ4_XS   d scales_h scales_l[4] qs[128]                       136 B / 256 (gu on 1)
+//   type 42  Q2_0     d qs[16]                                             18 B / 64    (d_type on 9)
+//
+//   mode 0  flat   dequant_flat_kernel: superblock i of the blob -> dst + 256 i, then `scale` (one float, the
+//                  NVFP4 down's s_down) applied to the CONVERTED value, as the CUDA reads it back
+//   mode 1  gu     dequant_gu_kernel: superblock i of a role matrix (per_row = n_embd/256) -> the interleaved
+//                  row 2 r + parity of dst, then `tail[parity]` (NVFP4's two scales) the same way
+//
+// 32 THREADS A SUPERBLOCK, one thread 8 values - the CUDA's own shape (il = tid/8, ib = tid % 8).  The block
+// layouts, the grid indices and the sign masks are the CUDA's, byte for byte; the codebooks come from the
+// generated table header (strata-quant-common.h) uploaded once by the host into one buffer:
+//
+//   +0     iq2s_grid     1024 * 8 B      (10-bit grid index, 8 values an entry)
+//   +8192  iq3xxs_grid    256 * 4 B
+//   +9216  iq3s_grid      512 * 4 B
+//   +11264 ksigns_iq2xs        128 B
+//   +11392 kmask_iq2xs           8 B
+//
+// FP16 output: cvt<__half> is __float2half_rn, i.e. f16_rtne_ here (an overflow becomes an infinity - these are
+// weights, and every producer that saturates says so in its own name).  A thread's 8 outputs are contiguous and
+// start on a multiple of 4 halves, except IQ4_NL / IQ4_XS, whose two 4-value runs are 16 apart: both are written
+// as whole 32-bit words, since this backend has no 16-bit storage.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int type;
+    int mode;      // 0 flat, 1 gate/up
+    int per_row;   // gu: n_embd / 256 superblocks a row
+    int pad0;
+    int64_t n;     // flat: the value count (n / 256 superblocks)
+    uint64_t src;  // flat: the blob; gu: gate
+    uint64_t src2; // gu: up
+    uint64_t dst;
+    uint64_t tail; // flat: scale; gu: tail[2]
+    uint64_t tables;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+#include "f16_rne.glsl"
+
+#define QK_K 256
+#define TBL_IQ2S 0u
+#define TBL_IQ3XXS 8192u
+#define TBL_IQ3S 9216u
+#define TBL_SIGNS 11264u
+#define TBL_MASKS 11392u
+
+uint b8(uint64_t base, uint off) { return (U32(base).u[off >> 2u] >> (8u * (off & 3u))) & 0xFFu; }
+float f16at(uint64_t base, uint off) {
+    return unpackHalf2x16(b8(base, off) | (b8(base, off + 1u) << 8u)).x;
+}
+float kv(int code) {   // kvalues_iq4nl
+    const int t[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+    return float(t[code & 15]);
+}
+// kmask_iq2xs[j]: a sign bit per value of an 8-value grid entry (the CUDA tests `signs & mask`)
+bool msk(int j, uint signs) { return (signs & b8(pc.tables, TBL_MASKS + uint(j))) != 0u; }
+uint signs_of(uint idx) { return b8(pc.tables, TBL_SIGNS + idx); }
+
+// one grid value's byte j: IQ2_S's entries are 8 bytes, the others 4
+float grid8(uint tbl, uint entry, uint j) { return float(b8(pc.tables, tbl + entry * 8u + j)); }
+float grid4(uint tbl, uint entry, uint j) { return float(b8(pc.tables, tbl + entry * 4u + j)); }
+
+// the 8 values of (thread tid, superblock at byte `blk`); `spread` says the two runs are 16 halves apart
+// The K-quant and legacy formats of Unsloth's UD packs (iq_kernels.cu dq_q4_k, dq_q5_k, dq_q8_0, dq_q5_1): each
+// value is a function of its index alone, so this thread takes values 8 tid .. 8 tid + 7.  The arithmetic per value
+// is the CUDA's, with its multiply-add written fused as nvcc and hipcc contract it (d1 * q - m1, q * d + m).
+uint k4_sm(uint64_t src, uint sc, uint j, bool want_m) {   // get_scale_min_k4
+    if (j < 4u) return b8(src, sc + j + (want_m ? 4u : 0u)) & 63u;
+    if (!want_m) return (b8(src, sc + j + 4u) & 0xFu) | ((b8(src, sc + j - 4u) >> 6u) << 4u);
+    return (b8(src, sc + j + 4u) >> 4u) | ((b8(src, sc + j) >> 6u) << 4u);
+}
+float kq_value(uint64_t src, uint k) {
+    if (pc.type == 8) {   // Q8_0: 34 B per 32 values (d@0, qs@2)
+        const uint off = (k / 32u) * 34u;
+        const int q = int(b8(src, off + 2u + k % 32u) << 24u) >> 24;
+        return float(q) * f16at(src, off);
+    }
+    if (pc.type == 7) {   // Q5_1: 24 B per 32 values (d@0, m@2, qh@4, qs@8)
+        const uint off = (k / 32u) * 24u, j = k % 32u, iqs = j % 16u;
+        const uint qh = b8(src, off + 4u) | (b8(src, off + 5u) << 8u) | (b8(src, off + 6u) << 16u) | (b8(src, off + 7u) << 24u);
+        const uint qs = b8(src, off + 8u + iqs);
+        const uint q = j < 16u ? ((qs & 0xFu) | (((qh >> iqs) << 4u) & 0x10u)) : ((qs >> 4u) | ((qh >> (iqs + 12u)) & 0x10u));
+        return fma(float(q), f16at(src, off), f16at(src, off + 2u));
+    }
+    // Q4_K (144 B: d@0, dmin@2, scales@4, qs@16) and Q5_K (176 B: the same, qh@16, qs@48), 256 values
+    const bool q5 = pc.type == 13;
+    const uint il = k / 64u, o = k % 64u, hi = o / 32u, l = o % 32u, sub = 2u * il + hi;
+    const float dall = f16at(src, 0u), dmin = f16at(src, 2u);
+    const float d1 = dall * float(k4_sm(src, 4u, sub, false)), m1 = dmin * float(k4_sm(src, 4u, sub, true));
+    const uint qb = b8(src, (q5 ? 48u : 16u) + 32u * il + l);
+    uint q = hi == 0u ? (qb & 0xFu) : (qb >> 4u);
+    if (q5 && (b8(src, 16u + l) & (1u << sub)) != 0u) q += 16u;
+    return fma(d1, float(q), -m1);
+}
+
+void values(uint tid, uint64_t src, uint blk, out float v[8], out bool spread, out uint yb) {
+    const uint il = tid / 8u, ib = tid % 8u;
+    spread = false;
+    if (pc.type == 12 || pc.type == 13 || pc.type == 8 || pc.type == 7) {
+        yb = 8u * tid;
+        for (int j = 0; j < 8; ++j) v[j] = kq_value(src, 8u * tid + uint(j));
+        return;
+    }
+    yb = 32u * ib + 8u * il;
+    if (pc.type == 22) {   // IQ2_S
+        const float d = f16at(src, blk);
+        const uint qh = b8(src, blk + 66u + ib), q = b8(src, blk + 2u + 4u * ib + il);
+        const uint sc = b8(src, blk + 74u + ib);
+        const uint ent = q | ((qh << (8u - 2u * il)) & 0x300u);
+        const float dd = d * (0.5f + float((sc >> (4u * (il / 2u))) & 15u)) * 0.25f;
+        const uint sg = b8(src, blk + 34u + 4u * ib + il);   // the block's own sign byte (not ksigns)
+        for (int j = 0; j < 8; ++j) v[j] = dd * grid8(TBL_IQ2S, ent, uint(j)) * (msk(j, sg) ? -1.0f : 1.0f);
+        return;
+    }
+    if (pc.type == 18) {   // IQ3_XXS
+        const float d = f16at(src, blk);
+        const uint gas = b8(src, blk + 66u + 4u * ib) | (b8(src, blk + 67u + 4u * ib) << 8u) |
+                         (b8(src, blk + 68u + 4u * ib) << 16u) | (b8(src, blk + 69u + 4u * ib) << 24u);
+        const float dd = d * (0.5f + float(gas >> 28u)) * 0.5f;
+        const uint sg = signs_of((gas >> (7u * il)) & 127u);
+        const uint g1 = b8(src, blk + 2u + 8u * ib + 2u * il), g2 = b8(src, blk + 2u + 8u * ib + 2u * il + 1u);
+        for (int j = 0; j < 4; ++j) {
+            v[j] = dd * grid4(TBL_IQ3XXS, g1, uint(j)) * (msk(j, sg) ? -1.0f : 1.0f);
+            v[j + 4] = dd * grid4(TBL_IQ3XXS, g2, uint(j)) * (msk(j + 4, sg) ? -1.0f : 1.0f);
+        }
+        return;
+    }
+    if (pc.type == 21) {   // IQ3_S
+        const float d = f16at(src, blk);
+        const uint sc = b8(src, blk + 106u + ib / 2u), qh = b8(src, blk + 66u + ib);
+        const float dd = d * (1.0f + 2.0f * float((sc >> (4u * (ib % 2u))) & 15u));
+        const uint q0 = b8(src, blk + 2u + 8u * ib + 2u * il), q1 = b8(src, blk + 2u + 8u * ib + 2u * il + 1u);
+        const uint e1 = q0 | ((qh << (8u - 2u * il)) & 256u);
+        const uint e2 = q1 | ((qh << (7u - 2u * il)) & 256u);
+        const uint sg = b8(src, blk + 74u + 4u * ib + il);   // the block's own sign byte (not ksigns)
+        for (int j = 0; j < 4; ++j) {
+            v[j] = dd * grid4(TBL_IQ3S, e1, uint(j)) * (msk(j, sg) ? -1.0f : 1.0f);
+            v[j + 4] = dd * grid4(TBL_IQ3S, e2, uint(j)) * (msk(j + 4, sg) ? -1.0f : 1.0f);
+        }
+        return;
+    }
+    if (pc.type == 42) {   // Q2_0: a 256-value superblock is four 64-value blocks
+        const uint b = tid / 8u, part = tid % 8u;
+        const uint off = blk + b * 18u;
+        const float d = f16at(src, off);
+        yb = b * 64u + part * 8u;
+        for (int j = 0; j < 8; ++j) {
+            const uint i = part * 8u + uint(j);
+            const uint code = (b8(src, off + 2u + i / 4u) >> ((i % 4u) * 2u)) & 3u;
+            v[j] = d * float(int(code) - 1);
+        }
+        return;
+    }
+    if (pc.type == 20) {   // IQ4_NL: 8 blocks of 32 in a superblock
+        const uint off = blk + ib * 18u;
+        const float d = f16at(src, off);
+        spread = true;
+        yb = 32u * ib + 4u * il;
+        for (int j = 0; j < 4; ++j) {
+            const uint q = b8(src, off + 2u + 4u * il + uint(j));
+            v[j] = d * kv(int(q & 15u));
+            v[j + 4] = d * kv(int(q >> 4u));
+        }
+        return;
+    }
+    // IQ4_XS
+    {
+        const uint off = blk;
+        const float d = f16at(src, off);
+        const uint sh = b8(src, off + 2u) | (b8(src, off + 3u) << 8u);
+        const uint ls = ((b8(src, off + 4u + ib / 2u) >> (4u * (ib % 2u))) & 15u) | (((sh >> (2u * ib)) & 3u) << 4u);
+        const float dl = d * float(int(ls) - 32);
+        const uint qs = off + 8u + 16u * ib;
+        spread = true;
+        yb = 32u * ib + 4u * il;
+        for (int j = 0; j < 4; ++j) {
+            const uint q = b8(src, qs + 4u * il + uint(j));
+            v[j] = dl * kv(int(q & 15u));
+            v[j + 4] = dl * kv(int(q >> 4u));
+        }
+    }
+}
+
+uint blocks_bytes(int type) {   // bytes a 256-value superblock takes
+    if (type == 22) return 82u;
+    if (type == 18) return 98u;
+    if (type == 21) return 110u;
+    if (type == 42) return 4u * 18u;
+    if (type == 20) return 8u * 18u;
+    if (type == 12) return 144u;
+    if (type == 13) return 176u;
+    if (type == 8) return 8u * 34u;
+    if (type == 7) return 8u * 24u;
+    return 136u;   // IQ4_XS
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint sb = gl_WorkGroupID.x;
+    uint64_t src = pc.src, ybase = 0;
+    if (pc.mode == 1) {
+        const int64_t i = int64_t(sb);
+        const uint parity = gl_WorkGroupID.y;
+        const int64_t r = i / int64_t(pc.per_row), c = i % int64_t(pc.per_row);
+        ybase = uint64_t((2 * r + int64_t(parity)) * int64_t(pc.per_row) + c) * uint64_t(QK_K);
+        if (parity != 0u) src = pc.src2;
+        src += uint64_t(i) * uint64_t(blocks_bytes(pc.type));
+    } else {
+        ybase = uint64_t(sb) * uint64_t(QK_K);
+        src += uint64_t(sb) * uint64_t(blocks_bytes(pc.type));
+    }
+
+    float v[8];
+    bool spread = false;
+    uint yb = 0;
+    values(tid, src, 0u, v, spread, yb);
+
+    if (pc.tail != uint64_t(0)) {
+        // the CUDA converts first, then multiplies the CONVERTED value: y = cvt(float(y) * sc) on the store, so
+        // the product is taken from the half, not from the f32 value
+        const float sc = F32(pc.tail).f[pc.mode == 1 ? gl_WorkGroupID.y : 0u];
+        for (int j = 0; j < 8; ++j) v[j] = unpackHalf2x16(f16_rtne_(v[j])).x * sc;
+    }
+
+    const uint64_t at = ybase + uint64_t(yb);
+    if (!spread) {
+        for (int w = 0; w < 4; ++w)
+            U32(pc.dst).u[uint((at >> 1u) + uint(w))] =
+                f16_rtne_(v[2 * w]) | (f16_rtne_(v[2 * w + 1]) << 16u);
+    } else {
+        U32(pc.dst).u[uint(at >> 1u)] = f16_rtne_(v[0]) | (f16_rtne_(v[1]) << 16u);
+        U32(pc.dst).u[uint(at >> 1u) + 1u] = f16_rtne_(v[2]) | (f16_rtne_(v[3]) << 16u);
+        const uint64_t at2 = at + 16u;
+        U32(pc.dst).u[uint(at2 >> 1u)] = f16_rtne_(v[4]) | (f16_rtne_(v[5]) << 16u);
+        U32(pc.dst).u[uint(at2 >> 1u) + 1u] = f16_rtne_(v[6]) | (f16_rtne_(v[7]) << 16u);
+    }
+}
