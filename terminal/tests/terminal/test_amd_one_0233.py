@@ -72,6 +72,29 @@ class Qwen4DflashTwoOnAmd(unittest.TestCase):
             bare.write_bytes(b"\0" * 64 + b"--draft-tap" + b"\0" * 64)
             self.assertFalse(drafting.engine_reads_qwen4_dflash2(str(bare)))
 
+    def test_a_component_reference_is_resolved_not_an_error(self):
+        # the probes called engine_component.resolve_reference, which does not exist (as #8834 found in serve/qwen4_kind.py): a "component:..." engine raised AttributeError
+        from strata_control import engine_component as ec
+        with tempfile.TemporaryDirectory() as td:
+            exe = Path(td) / "strata"
+            exe.write_bytes(b"\0" * 64 + b"unsupported DF2P geometry (check attention heads, 512-wide GEMM tiles, convolution)" + b"\0" + b"--draft-tap" + b"\0" * 64)
+            bare = Path(td) / "strata-bare"
+            bare.write_bytes(b"\0" * 64 + b"--draft-fallback" + b"\0" * 64)
+            with mock.patch.object(ec, "expand", return_value=str(exe)) as expand:
+                self.assertTrue(drafting.engine_reads_qwen4_dflash2("component:strata"))
+                self.assertEqual(expand.call_args.kwargs.get("full"), False)                  # the file only: the start checks every hash
+            with mock.patch.object(ec, "expand", return_value=str(bare)):
+                self.assertFalse(drafting.engine_reads_qwen4_dflash2("component:strata"))
+            with mock.patch.object(ec, "expand", side_effect=ec.EngineMissing("no engine", Path(td))):
+                self.assertTrue(drafting.engine_reads_qwen4_dflash2("component:strata"))   # no program to reject: the card gate decides, as with no engine
+            nothing = Path(td) / "strata-old"
+            nothing.write_bytes(b"\0" * 128)                                                        # neither DFlash2-alone flag: a .strata tier on Intel Arc starts what Auto starts
+            with mock.patch.object(ec, "expand", return_value=str(nothing)):
+                self.assertTrue(drafting.sycl_tier_df2_unflagged("sycl", "component:strata/strata", True))
+            with mock.patch.object(ec, "expand", side_effect=ec.EngineMissing("no engine", Path(td))):
+                self.assertFalse(drafting.sycl_tier_df2_unflagged("sycl", "component:strata/strata", True))
+
+
     def test_rdna4_is_a_tested_card(self):
         self.assertIn("gfx1201", drafting.QWEN4_TESTED_ARCHS)
 
