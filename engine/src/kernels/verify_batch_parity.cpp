@@ -158,7 +158,7 @@ void ple(cudaStream_t s) {
         report(what, read(hist_a, (size_t) HS) == read(hist_b, (size_t) HS));
         std::snprintf(what, sizeof what, "native_ple_postops_batch_snap, %d tokens: snapshots", n);
         report(what, read(snap_a, (size_t) n * HS) == read(snap_b, (size_t) n * HS));
-#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
         if constexpr (N == 2048) {
             ck(cudaMemcpyAsync(key1, key.data(), key.size() * sizeof(float), cudaMemcpyHostToDevice, s), "reset key");
             ck(cudaMemcpyAsync(hid1, hid.data(), hid.size() * sizeof(float), cudaMemcpyHostToDevice, s), "reset hidden");

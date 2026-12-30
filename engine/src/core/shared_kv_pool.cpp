@@ -209,7 +209,7 @@ std::shared_ptr<SharedKvArena> shared_kv_create_arena(const ModelGeometry& g, in
     for (int a = 0; a < arena->n_arrays; ++a)
         per_layer_bytes += align256((uint64_t) total_pages * (uint64_t) arena->array_page_bytes[a]);
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL) && !defined(SYCL_LANGUAGE_VERSION) && !defined(STRATA_GPU_VULKAN)
     const bool want_idx = enable_idx_pool &&
                           shared_idx_pool::shared_idx_pool_enabled() &&
                           strata::kernels::native_qsa_indexer_enabled() &&

@@ -31,6 +31,9 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/verify_kernels.hpp"
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/gpu/vulkan.hpp"   // device_has_coopmat: the draft head's default
+#endif
 
 #include <algorithm>
 #include <climits>
@@ -80,6 +83,9 @@ bool df2_wide_commit_graph_on() {
 }
 
 bool df2_fork_2nd_on() {
+#if defined(STRATA_GPU_VULKAN)
+    return false;   // no df2_select_fork kernel in the Vulkan build
+#endif
     static const bool on = [] {
         const char* e = std::getenv("STRATA_DF2_FORK_2ND");
         return e != nullptr && e[0] == '1' && e[1] == '\0';
@@ -1079,6 +1085,11 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     const char* df2_hq4_env = std::getenv("STRATA_DF2_HEAD_Q4");
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     const int df2_hq4_default = strata::qwen_defaults_026() ? 0 : 2;
+#elif defined(STRATA_GPU_VULKAN)
+    // on the cards with matrix cores, with the drafter's FP16 attention (STRATA_DF2_ATTN_F16): chat tok/s without -> with both, 2027-01-01,
+    // RX 9070 XT 160.4 -> 164.1, RX 7900 XTX 171.1 -> 173.0 (RX 6900 XT: 124.5 without, 125.0 with the attention alone, 124.5 with both);
+    // the replies are the same when the window sizes are fixed (--deterministic)
+    const int df2_hq4_default = strata::gpu::vulkan::device_has_coopmat(false, true) ? 2 : 0;
 #else
     constexpr int df2_hq4_default = 0;
 #endif
@@ -1214,7 +1225,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
 #endif
 #endif
     if (!bind_raw(embed, hw, eff_head_type, head_rows, vocab, err)) return false;
-#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_VULKAN)
     // #12732 (promoted C++ default-ON on CUDA sm_80+ for Q6_K draft head when VRAM headroom permits):
     // choose drafts from the 4-bit planes (lossless: verify window still uses exact head; skips redundant
     // native_q6_k_pack copy on dhead_).
@@ -1556,7 +1567,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
                 static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
                 if (!head_tc_v2_done) {
-#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_Q4_LITE) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_VULKAN)
                     if (dhead_hi4_ != nullptr && vhead_bitplane_logits(dhead_hi4_, xq_, ndraft_, logits_, cs)) {
                         // #12732: 4-bit planes logits for Q6_K draft head
                     } else

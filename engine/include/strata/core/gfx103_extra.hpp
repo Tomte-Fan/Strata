@@ -74,7 +74,8 @@ inline std::vector<std::pair<std::string, std::string>> gfx103_discrete_exact_en
         {"STRATA_SMALL_UNR", "3"},
         {"STRATA_GR_Q32_G", "2"},
         {"STRATA_GR_Q8_PFS", "1"},
-#if defined(STRATA_Q4_LITE)
+#if defined(STRATA_GPU_VULKAN)   // Vulkan, RX 6900 XT, Flash-Next IQ3_S: 82.1 tok/s with STRATA_PCIE_SIDE, 84.5 without; Qwen4 the same
+#elif defined(STRATA_Q4_LITE)
         // #12358 / #12488: single-pass 0-ULP wide MMVQ (T=9..16, groups=1) prevents Win11 gfx1030
         // split_wide_lookup (groups=2) 122 s warmup deadlock and improves edit throughput (+22%).
         {"STRATA_MMVQ_WIDE_EXACT", "1"},
@@ -87,7 +88,7 @@ inline std::vector<std::pair<std::string, std::string>> gfx103_discrete_exact_en
         // after them: +5-6% decode TG on Linux gfx1030, but regresses Windows WDDM RDNA2 decode
         // by -19%..-26% (+44.2 MiB DXGI shared excess, #12248), so gate it to Linux on Q4-Lite.
     };
-#if defined(STRATA_Q4_LITE)
+#if defined(STRATA_Q4_LITE) && !defined(STRATA_GPU_VULKAN)
     if (!windows) {
         t.push_back({"STRATA_PCIE_SIDE", "1"});
     }

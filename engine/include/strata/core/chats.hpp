@@ -20,7 +20,7 @@
 #include <algorithm>
 #include <cstdlib>
 
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
+#if defined(STRATA_GPU_VULKAN) || defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(SYCL_LANGUAGE_VERSION)
 #define STRATA_CHATS_BUILT 0
 #else
 #define STRATA_CHATS_BUILT 1   // CUDA only: elsewhere every switch reads as off
