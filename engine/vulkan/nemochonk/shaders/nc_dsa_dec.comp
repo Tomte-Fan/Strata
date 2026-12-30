@@ -4,12 +4,18 @@
 //   mode 1 softmax per head over sc[h][0..S) (one work-group per head)
 //   mode 2 probabilities x V per 64-key chunk (thread = output dimension, 16 accumulators): part[c][h][d]
 //   mode 3 out[h][d] = sum over the chunks
+// ROWS 1 (nc_dsa_dec_r): the rows of a verify window in one launch each mode, row t = work-group y: the decode step at past + t, with its own
+// causal length (and past 2048 keys its own top-2048 row of sel), its own scratch rows; each row's work is the one-row launch's, in the
+// same order, so its output is the decode step's bit for bit.  Work-groups past a row's own key count leave.
 #version 460
 #include "nc_common.glsl"
 layout(local_size_x = 256) in;
 layout(push_constant) uniform P {
     uint64_t q, K, V, sel, sc, part, out_;
     int S, use_sel, mode, nchunks;
+#ifdef ROWS
+    int past, topk;
+#endif
 } p;
 shared float sh[16 * 256];
 
@@ -17,15 +23,31 @@ void main() {
     const int grp = int(gl_WorkGroupID.x);
     const int tid = int(gl_LocalInvocationID.x);
     const int l = tid & 15, sgid = tid >> 4;
+    const int SCS = 2048;
+#ifdef ROWS
+    const uint t = gl_WorkGroupID.y;
+    const int nt = p.past + int(t) + 1;
+    const bool use_sel = nt > p.topk;
+    const int S = use_sel ? p.topk : nt;
+    const int nchunks = (S + 63) / 64;
+    const uint64_t qp = p.q + uint64_t(t) * 4096u * 4u, selp = p.sel + uint64_t(t) * 2048u * 4u, scp = p.sc + uint64_t(t) * 16u * 2048u * 4u;
+    const uint64_t partp = p.part + uint64_t(t) * 32u * 16u * 256u * 4u, outp = p.out_ + uint64_t(t) * 4096u * 4u;
+#else
     const int S = p.S;
     const bool use_sel = p.use_sel != 0;
-    const int SCS = 2048;
+#define nchunks p.nchunks
+#define qp p.q
+#define selp p.sel
+#define scp p.sc
+#define partp p.part
+#define outp p.out_
+#endif
     if (p.mode == 0) {
-        for (int i = tid; i < 16 * 256; i += 256) sh[i] = F32(p.q).v[i];
+        for (int i = tid; i < 16 * 256; i += 256) sh[i] = F32(qp).v[i];
         barrier();
         const int j0 = grp * 128, j1 = min(S, j0 + 128);
         for (int j = j0 + sgid; j < j1; j += 16) {
-            const int key = use_sel ? I32(p.sel).v[j] : j;
+            const int key = use_sel ? I32(selp).v[j] : j;
             const uint64_t kr = p.K + uint64_t(key) * 1024u;
             float kv[16];
             [[unroll]] for (int e = 0; e < 16; ++e) kv[e] = F32(kr).v[l + 16 * e];
@@ -43,10 +65,10 @@ void main() {
                     acc[i] = keep + subgroupShuffleXor(send, uint(s));
                 }
             }
-            F32(p.sc).v[uint(l) * uint(SCS) + uint(j)] = acc[0] * 0.0625;
+            F32(scp).v[uint(l) * uint(SCS) + uint(j)] = acc[0] * 0.0625;
         }
     } else if (p.mode == 1) {
-        const uint64_t s = p.sc + uint64_t(grp) * uint64_t(SCS) * 4u;
+        const uint64_t s = scp + uint64_t(grp) * uint64_t(SCS) * 4u;
         float mx = -3.0e38;
         for (int j = tid; j < S; j += 256) mx = max(mx, F32(s).v[j]);
         mx = subgroupMax(mx);
@@ -66,26 +88,29 @@ void main() {
         for (int j = tid; j < S; j += 256) F32(s).v[j] *= inv;
     } else if (p.mode == 2) {
         const int c = grp;
+#ifdef ROWS
+        if (c >= nchunks) return;   // (a whole work-group, before its barrier)
+#endif
         const int j0 = c * 64, j1 = min(S, j0 + 64);
         for (int i = tid; i < 16 * 64; i += 256) {
             const int hh = i / 64, jj = i % 64;
-            sh[i] = (j0 + jj < S) ? F32(p.sc).v[uint(hh) * uint(SCS) + uint(j0 + jj)] : 0.0;
+            sh[i] = (j0 + jj < S) ? F32(scp).v[uint(hh) * uint(SCS) + uint(j0 + jj)] : 0.0;
         }
         barrier();
         float acc[16];
         [[unroll]] for (int hh = 0; hh < 16; ++hh) acc[hh] = 0.0;
         for (int jj = 0; jj < j1 - j0; ++jj) {
-            const int key = use_sel ? I32(p.sel).v[j0 + jj] : j0 + jj;
+            const int key = use_sel ? I32(selp).v[j0 + jj] : j0 + jj;
             const float v = F32(p.V).v[uint(key) * 256u + uint(tid)];
             [[unroll]] for (int hh = 0; hh < 16; ++hh) acc[hh] += sh[hh * 64 + jj] * v;
         }
-        [[unroll]] for (int hh = 0; hh < 16; ++hh) F32(p.part).v[(uint(c) * 16u + uint(hh)) * 256u + uint(tid)] = acc[hh];
+        [[unroll]] for (int hh = 0; hh < 16; ++hh) F32(partp).v[(uint(c) * 16u + uint(hh)) * 256u + uint(tid)] = acc[hh];
     } else {
         const uint i = gl_GlobalInvocationID.x;
         if (i >= 16u * 256u) return;
         const uint hh = i / 256u, d = i % 256u;
         float a = 0.0;
-        for (int c = 0; c < p.nchunks; ++c) a += F32(p.part).v[(uint(c) * 16u + hh) * 256u + d];
-        F32(p.out_).v[i] = a;
+        for (int c = 0; c < nchunks; ++c) a += F32(partp).v[(uint(c) * 16u + hh) * 256u + d];
+        F32(outp).v[i] = a;
     }
 }

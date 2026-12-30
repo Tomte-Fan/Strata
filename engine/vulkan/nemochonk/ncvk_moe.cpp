@@ -7,13 +7,14 @@
 
 namespace ncvk {
 
-#define GEMV_T2(tn, X, Y, M)                                                                            do {                                                                                                    const Tensor& _t = T(tn);                                                                           if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y))) { if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128)); mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M); }                                       } while (0)
+// (a verify window, M > 1: the rotation as the one-row fused product does it, where the decode step fuses it)
+#define GEMV_T2(tn, X, Y, M)                                                                            do {                                                                                                    const Tensor& _t = T(tn);                                                                           if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y))) { if (_t.fwht && vexact && (M) > 1 && gemv_fwht_shape(_t.code, _t.cols, false)) rot_rows_g1(q, X, M, _t.cols, false); else if (_t.fwht) fwht128(q, X, static_cast<size_t>(M) * (_t.cols / 128)); mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M); }                                       } while (0)
 // relu2(X) and then GEMV_T2: one product when the rotation is done inside it (X keeps its values then)
-#define GEMV_TR2(tn, X, Y, M) do { const Tensor& _t = T(tn); if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y, true))) { relu2(q, X, static_cast<size_t>(M) * _t.cols); GEMV_T2(tn, X, Y, M); } } while (0)
+#define GEMV_TR2(tn, X, Y, M) do { const Tensor& _t = T(tn); if (!(_t.fwht && (M) == 1 && gemv_fwht(q, _t.code, _t.dev, _t.rows, _t.cols, X, Y, true))) { if (_t.fwht && vexact && (M) > 1 && gemv_fwht_shape(_t.code, _t.cols, true)) { rot_rows_g1(q, X, M, _t.cols, true); mm(_t.code, _t.dev, _t.rows, _t.cols, X, Y, M); } else { relu2(q, X, static_cast<size_t>(M) * _t.cols); GEMV_T2(tn, X, Y, M); } } } while (0)
 
 // Copy the slabs of `slots` (pair: scratch slot index, expert entry) from the mapped pack into pinned memory (thread pool) and enqueue the
 // pinned -> VRAM copies on the copy queue; `done` is the event of the last copy.
-void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done) {
+void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done, const std::vector<uint8_t*>* dst) {
     if (slots.empty()) return;
     const double t0 = now_s();
     // experts of the RAM tier are copied to VRAM straight from pinned RAM; the others are read from the mapped pack into pinned staging first
@@ -25,9 +26,11 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
         std::memcpy(pin[s.first], sec4 + s.second->body_off, s.second->body_bytes);
     });
     static const bool fake = std::getenv("NCVK_FAKE_STAGE") != nullptr;  // timing experiment only: skip the copies (wrong output)
-    for (const auto& s : slots) {
+    for (size_t i = 0; i < slots.size(); ++i) {
+        const auto& s = slots[i];
         const uint8_t* src = exp_host[s.second - ents.data()];
-        if (!fake) qc.memcpy(scratch[s.first], src ? src : pin[s.first], s.second->body_bytes);
+        uint8_t* to = dst && (*dst)[i] ? (*dst)[i] : scratch[s.first];
+        if (!fake) qc.memcpy(to, src ? src : pin[s.first], s.second->body_bytes);
         ++(src ? n_ram_hit : n_disk_hit);
     }
     gpu::event_record(done, qc.s);
@@ -37,10 +40,12 @@ void Engine::stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& 
 void Engine::moe_layer(int lid, int Tn) {
     static const bool simple = std::getenv("NCVK_SIMPLE_MOE") != nullptr;
     if (simple) { moe_layer_simple(lid, Tn); return; }
+    if (vexact && Tn >= 2 && Tn <= kHistSlots && window_moe_rows_ok()) { moe_layer_rows(lid, Tn); return; }
     // xa = routed-expert input (shortcut reader on the pre-mixer state), xb = shared-expert input
     const std::string pf = "layers." + std::to_string(lid) + ".";
     int slot = 0;
     for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
+    if (sub_cb) { sub("moe_xa", xa, static_cast<size_t>(Tn) * D); sub("moe_xb", xb, static_cast<size_t>(Tn) * D); }
     double t0 = now_s();
     // decode: independent products run side by side (no barrier between them; NCVK_NO_OVERLAP=1 keeps every barrier)
     static const bool overlap = !std::getenv("NCVK_NO_OVERLAP");
@@ -89,7 +94,7 @@ void Engine::moe_layer(int lid, int Tn) {
         copy_slabs(q, ring_ents, 10, sb);
         if (promo_pipe && slot + 1 < static_cast<int>(moe_lids.size())) {  // the next MoE layer's admissions (VRAM -> VRAM) beside the PCIe copy
             no_barrier_next(q.s);
-            copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * 10, 10, sb);
+            copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * promo_w, promo_n(), sb);
         }
         no_barrier_next(q.s);
         GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
@@ -109,6 +114,10 @@ void Engine::moe_layer(int lid, int Tn) {
         gemv_multi(q, items_d + 10, 10, 768, 4096, 1);
         gemv_multi(q, items_d + 10, 10, 768, 4096, 2);
         shared_done = true;
+        if (sub_cb) {
+            sub("moe_glog", glog, 512); sub("moe_wts", wts, 10); sub("moe_zin", zin, 768); sub("moe_xrot", xin10, 768);
+            sub("moe_h", h10, 10 * 4096); sub("moe_eo", eo, 10 * 768); sub("moe_us", us, D);
+        }
     } else if (dasync) {
         // a missed expert goes into the step's VRAM scratch ring first (27 GB/s by nc_copy; the expert GEMV reads pinned RAM at ~14)
         const MissRing ring{ring_ents, scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt,
@@ -196,6 +205,27 @@ void Engine::moe_layer(int lid, int Tn) {
         std::vector<Tile> t1, t2;
         std::vector<int> r_rs(rounds.size()), r_re(rounds.size()), r_t1b(rounds.size()), r_t1e(rounds.size());
         std::vector<std::vector<std::pair<int, const ExpertEntry*>>> r_stage(rounds.size());
+        std::vector<std::vector<uint8_t*>> r_dst(rounds.size());
+        // PROMPT-END ADMISSIONS (Engine::pp_admit): which missed experts go into a cache slot (the last row's first, then by rows)
+        std::vector<uint8_t> admit_e;
+        if (pp_admit_now && !mis.empty()) {
+            admit_e.assign(512, 0);
+            std::vector<int> cand;
+            for (int j = 0; j < 10; ++j) {
+                const int e = idx[static_cast<size_t>(Tn - 1) * 10 + j];
+                if (!exp_dev[slot * 512 + e] && !admit_e[e]) { admit_e[e] = 1; cand.push_back(e); }
+            }
+            // then the experts of the chunk's last pp_admit_rows rows, by how many of those rows use them (a long prompt's other rows: no)
+            std::vector<int> nt(512, 0), rest;
+            for (int t = std::max(0, Tn - pp_admit_rows); t < Tn; ++t)
+                for (int j = 0; j < 10; ++j) ++nt[idx[static_cast<size_t>(t) * 10 + j]];
+            for (int e : mis) if (!admit_e[e] && nt[e] > 0) rest.push_back(e);
+            std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) { return nt[a] > nt[b]; });
+            cand.insert(cand.end(), rest.begin(), rest.end());
+            if (static_cast<int>(cand.size()) > pp_admit) cand.resize(static_cast<size_t>(pp_admit));
+            std::fill(admit_e.begin(), admit_e.end(), 0);
+            for (int e : cand) admit_e[e] = 1;
+        }
         rows_all.reserve(static_cast<size_t>(Tn) * 10); pos_all.reserve(static_cast<size_t>(Tn) * 10);
         for (size_t r = 0; r < rounds.size(); ++r) {
             r_rs[r] = static_cast<int>(rows_all.size());
@@ -207,8 +237,11 @@ void Engine::moe_layer(int lid, int Tn) {
                 if (r == 0) slab = exp_dev[slot * 512 + e];
                 else {
                     const int sl = static_cast<int>((r - 1) % 2) * kBank + si++;
-                    slab = scratch[sl];
+                    uint8_t* to = !admit_e.empty() && admit_e[e] ? take_slot(slot * 512 + e, &byexp) : nullptr;
+                    if (to) ++n_pp_admitted;
+                    slab = to ? to : scratch[sl];
                     r_stage[r].push_back({sl, en});
+                    r_dst[r].push_back(to);
                 }
                 const int row0 = static_cast<int>(rows_all.size());
                 const int R = static_cast<int>(byexp[e].size());
@@ -280,7 +313,7 @@ void Engine::moe_layer(int lid, int Tn) {
                 gpu::event_synchronize(ev_copy_round[r - 2]);
                 gpu::stream_wait_event(qc.s, ev_round[r - 2]);
             }
-            stage_slots(r_stage[r], ev_copy_round[r]);
+            stage_slots(r_stage[r], ev_copy_round[r], &r_dst[r]);
         };
         issue_copy(1);
         launch_round(0);
@@ -303,6 +336,92 @@ void Engine::moe_layer(int lid, int Tn) {
     { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
     if (!shared_done) shared_expert();
     add_out(q, uf, ur, us, static_cast<size_t>(Tn) * D);
+    if (sub_cb) { sub("moe_zn", zn, static_cast<size_t>(Tn) * 768); sub("moe_ur", ur, static_cast<size_t>(Tn) * D); sub("moe_uf", uf, static_cast<size_t>(Tn) * D); }
+    tick("moe_shared", t0);
+}
+
+// A VERIFY WINDOW's routed experts: the hits-first decode order (moe_layer) for the window's T tokens at once.  The T * 10 routed pairs
+// are grouped by expert (nc_moe_vdedup.comp): one item a slab and up to 4 of its tokens, so a slab is read (and a miss copied over PCIe)
+// once for the window, and nc_multi2t.comp computes each token's row as the decode step's product does (the same bits).  A missed expert
+// takes a slot of the step's miss ring (the expert cache admits it after the window) or, past it, of the layer ring (the prompt scratch;
+// not admitted); past both its slab is read from pinned RAM.  The gate / down / up products, the shared expert and the combine are the rows
+// forms of the decode ones (vexact).  NCVK_WIN_NODEDUP=1: one item a token and expert (nc_moe_vprep.comp), the first version.
+void Engine::moe_layer_rows(int lid, int Tn) {
+    const std::string pf = "layers." + std::to_string(lid) + ".";
+    int slot = 0;
+    for (size_t i = 0; i < moe_lids.size(); ++i) if (moe_lids[i] == lid) slot = static_cast<int>(i);
+    if (sub_cb) { sub("moe_xa", xa, static_cast<size_t>(Tn) * D); sub("moe_xb", xb, static_cast<size_t>(Tn) * D); }
+    double t0 = now_s();
+    const int n = Tn * 10;
+    { const Tensor& t = T(pf + "gate.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, glog, Tn); }
+    no_barrier_next(q.s);  // the down projection reads xa too and writes zin: beside the gate
+    { const Tensor& t = T(pf + "routed_expert_down_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, xa, zin, Tn); }
+    moe_route(q, glog, reinterpret_cast<const float*>(T(pf + "router_biases").dev), idx_d, wts, Tn, 3.16f);
+    no_barrier_next(q.s);  // every token's routed input rotated once (rows 0..T-1 of xin10), beside the routing
+    fwht128_flagged_src(q, false, zin, 768, xin10, Tn, 6, ones_d);
+    tick("moe_route", t0);
+    t0 = now_s();
+    const uint32_t sb = static_cast<uint32_t>(scratch_bytes);
+    static const bool nodedup = std::getenv("NCVK_WIN_NODEDUP") != nullptr;
+    // NCVK_WIN_GROUP=G: at most G of the window's tokens an item (1..4).  2 by default on the RX 7900 XTX (NAVI31): an item of 2 rows
+    // keeps the product's registers low (nc_multi2t built for 2 tokens).  bench-window look4, ms a window G 4 / 2 / 1, 2026-12-22:
+    // RX 7900 XTX T2 12.13 / 11.78 / 11.98, T4 16.15 / 15.91 / 16.52, T8 22.05 / 21.67 / 22.98; RX 6900 XT G 4 / 2: T2 23.93 / 23.73,
+    // T4 35.35 / 35.46, T8 55.08 / 55.51 (no gain: 4 stays)
+    static const int win_group = [] {
+        if (const char* e = std::getenv("NCVK_WIN_GROUP")) return std::max(1, std::min(4, std::atoi(e)));
+        gpu::DeviceProp dp{};
+        const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
+        return std::strstr(nm, "NAVI31") || std::strstr(nm, "7900") ? 2 : 4;
+    }();
+    win_dedup = !nodedup && vitems_d && whist_d;
+    if (win_dedup) {
+        moe_vdedup(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, vitems_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
+                   scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
+                   whist_d + static_cast<size_t>(slot) * 160, win_group | (slot << 8));  // (the layer: its lent slots)
+    } else {
+        moe_vprep(q, Tn, idx_d, ed_d + static_cast<size_t>(slot) * 512, items_d, xin10, zin, h10, eo, f1_d, f2_d, cnt_d, ring_ents,
+                  scratch[0] + static_cast<size_t>(ring_base()) * scratch_bytes, ring_cnt, static_cast<uint32_t>(ring_slots()), sb,
+                  hist_d + static_cast<size_t>(slot) * 10, static_cast<uint32_t>(moe_lids.size() * 10 * 4));
+    }
+    auto w1 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d, n, ring_cnt + 1, 4096, 768, sel, win_group); else gemv_multi(q, items_d, n, 4096, 768, sel); };
+    auto w2 = [&](int sel) { if (win_dedup) gemv_multi_t(q, vitems_d + n, n, ring_cnt + 1, 768, 4096, sel, win_group); else gemv_multi(q, items_d + n, n, 768, 4096, sel); };
+    copy_slabs(q, ring_ents, n, sb);
+    if (promo_pipe && slot + 1 < static_cast<int>(moe_lids.size())) {  // the next MoE layer's admissions (VRAM -> VRAM) beside the PCIe copy
+        no_barrier_next(q.s);
+        copy_slabs(q, promo_h + static_cast<size_t>(slot + 1) * promo_w, promo_n(), sb);
+    }
+    no_barrier_next(q.s);
+    GEMV_T2(pf + "shared_experts.w1.weight", xb, hbuf, Tn);
+    no_barrier_next(q.s);
+    w1(1);
+    copy_slabs(q, ring_ents + n, n, sb);
+    no_barrier_next(q.s);
+    w1(2);
+    no_barrier_next(q.s);
+    GEMV_TR2(pf + "shared_experts.w2.weight", hbuf, us, Tn);
+    no_barrier_next(q.s);
+    fwht128_flagged_src(q, true, h10, 4096, h10, n, 32, f2_d, 1);  // relu2 + rotate the resident experts' rows, in place
+    copy_slabs(q, ring_ents + 2 * n, n, sb);
+    no_barrier_next(q.s);
+    fwht128_flagged_src(q, true, h10, 4096, h10, n, 32, f2_d, 2);  // ... and the missed experts' rows
+    no_barrier_next(q.s);
+    w2(1);
+    w2(2);
+    if (sub_cb) {
+        sub("moe_glog", glog, static_cast<size_t>(Tn) * 512); sub("moe_wts", wts, static_cast<size_t>(Tn) * 10); sub("moe_zin", zin, static_cast<size_t>(Tn) * 768);
+        sub("moe_xrot", xin10, static_cast<size_t>(Tn) * 768); sub("moe_h", h10, static_cast<size_t>(n) * 4096); sub("moe_eo", eo, static_cast<size_t>(n) * 768);
+        sub("moe_us", us, static_cast<size_t>(Tn) * D);
+    }
+    tick("moe_experts", t0);
+    t0 = now_s();
+    {
+        const float* rnw = has(pf + "routed_expert_norm.weight") ? reinterpret_cast<const float*>(T(pf + "routed_expert_norm.weight").dev) : nullptr;
+        moe_combine_rms_rows(q, eo, wts, zr, rnw, zn, 1e-5f, Tn);
+    }
+    { const Tensor& t = T(pf + "routed_expert_up_proj.weight"); mm(t.code, t.dev, t.rows, t.cols, zn, ur, Tn); }
+    add_out(q, uf, ur, us, static_cast<size_t>(Tn) * D);
+    if (sub_cb) { sub("moe_zn", zn, static_cast<size_t>(Tn) * 768); sub("moe_ur", ur, static_cast<size_t>(Tn) * D); sub("moe_uf", uf, static_cast<size_t>(Tn) * D); }
+    win_rows_moe = true;
     tick("moe_shared", t0);
 }
 
