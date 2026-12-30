@@ -271,11 +271,13 @@ int run_serve(Engine& e, const ServeOpts& so) {
     const int tmax = e.CH;
     // SPECULATIVE DECODING (Opts::spec, which --dmtp5 turns on): a greedy request (temperature <= 0) drafts, LOOK first, then the DMTP-5
     // drafter when it is loaded; a verify window keeps the drafts the trunk itself would have produced, so the answer is the plain one.  A
-    // sampled request decodes one token a step, unless NCVK_SPEC_SAMPLED=1: then a window's rows are sampled in order with the request's own
+    // sampled request decodes one token a step, unless the DMTP-5 drafter is loaded or NCVK_SPEC_SAMPLED=1: then a window's rows are sampled in order with the request's own
     // random numbers and a draft is kept when the sampled token equals it, the same tokens as without drafting for the same seed.  Only where a window gives the decode step's bits (Engine::window_exact)
     const bool serve_spec = e.o.spec && e.window_exact();
-    const bool spec_sampled = serve_spec && (std::getenv("NCVK_SPEC_SAMPLED") ? std::atoi(std::getenv("NCVK_SPEC_SAMPLED")) != 0 : e.o.spec_sampled);
     const bool serve_mtp = serve_spec && e.mtp && e.mtp->loaded;
+    // sampled requests draft where the DMTP-5 drafter is loaded (RX 9070 XT, temperature 0.7: chat 74.4 -> 80.9 tok/s, code conversation 74.8 ->
+    // 83.2); with LOOK alone it brought nothing (75.1 / 72.5), so they decode plain there
+    const bool spec_sampled = serve_spec && (std::getenv("NCVK_SPEC_SAMPLED") ? std::atoi(std::getenv("NCVK_SPEC_SAMPLED")) != 0 : serve_mtp || e.o.spec_sampled);
     if (e.o.spec && !serve_spec)
         std::fprintf(stderr, "[ncvk] serve: drafting off: the verify window is exact only when every expert is in VRAM or pinned RAM (more --ram-gib)\n");
     // the picture reader: on the card (ncvk_vision.hpp), and on the processor with --vision-mode cpu, for a picture the card's prompt buffers
@@ -534,6 +536,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                     e.loan_give(Engine::kLoanHist);
                     e.loan_give(Engine::kLoanDraftWin);
                 }
+                if (serve_mtp && mtp_req) e.mtp->new_request();
                 if (serve_mtp && (!mtp_req || e.mtp->gate_closed())) mtp_drafter_vram(e, false);
                 else if (serve_mtp) mtp_drafter_vram(e, true);
             }
