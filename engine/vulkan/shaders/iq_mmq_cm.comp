@@ -1,0 +1,247 @@
+// iq_mmq_cm.comp - iq_mmq.comp on cooperative matrices (VK_KHR_cooperative_matrix, int8 x int8 -> int32, 16x16x16 at
+// subgroup scope): the prompt's expert products on the matrix cores of RDNA3 / RDNA4.
+//
+// The same work, push block, bindings 1-4, modes and output layout as iq_mmq.comp (see there), so the host swaps one
+// module for the other.  What differs is the tile and the product:
+//
+//   - a workgroup (256 invocations = 8 subgroups of 32) takes 128 weight rows x 64 entries of ONE expert; subgroup sg
+//     owns rows 32 (sg & 3) .. +31 and entries 32 (sg >> 2) .. +31 as 2 x 2 float accumulators of 16 x 16;
+//   - a k step is 64 values (two 32-value blocks), double-buffered in shared memory with one barrier a step: thread t
+//     decodes block (t & 1) of row t >> 1 with iq_mmq's decode_block, and stages 16 activation codes of one block of
+//     entry t >> 2;
+//   - per 32-value block, the integer product of the block (two 16x16x16 matrix products into a zeroed int32 tile:
+//     exactly iq_mmq's dp4a sums) is converted to float (exact: |dot| <= 32 * 127 * 128 < 2^24) and added to the
+//     accumulator times (weight scale of its row) * (activation scale of its column), plus the min term
+//     (weight min of the row) * (activation d * code sum of the column) for Q4_K / Q5_K / Q5_1.  IQ2_S (a scale per
+//     16 values) keeps the two 16-value halves in two int tiles.
+//
+// Which row and column an accumulator element is belongs to the implementation (RDNA3 and RDNA4 differ).  Binding 5 is
+// the measured map (coopmat_layout().dev, cm_probe.comp): word lane * 8 + i = (row << 4) | col of the element lane
+// `lane` holds as its i-th.  No formula is assumed; the host uses this module only where the probe gave a permutation.
+//
+// Each output is the sum over 32-value blocks, ascending, of float(integer dot) * (w scale * x scale) [+ min term]:
+// iq_mmq's terms in a different float order, bounded against the grouped kernels by tests/vk_mmq_test.cpp.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int fmt;        // weight format
+    int nsb;        // 32-value blocks a row (K / 32)
+    int rows;       // weight rows of the product (2 * n_ff, or n_embd)
+    int n_ff;       // mode 0: gate rows 0..n_ff-1, up rows n_ff..; unused in mode 1
+    uint row_bytes; // bytes a weight row
+    uint up_off;    // mode 0: byte offset of the up rows; mode 1: of the down rows
+    int mode;       // 0 gate/up, 1 down
+    int xbir;       // activation bytes a row (K / 32 * 36)
+    int n_embd;     // mode 1: the output row stride
+    int pad0;
+    uint64_t x_addr;
+    uint64_t o1_addr;   // mode 0: gate; mode 1: out
+    uint64_t o2_addr;   // mode 0: up
+} pc;
+
+layout(std430, binding = 1) readonly buffer GBLOB { uint64_t gblob[]; };
+layout(std430, binding = 2) readonly buffer GSTART { int gstart[]; };
+layout(std430, binding = 3) readonly buffer EMAP { int emap[]; };   // mode 0: entry -> token; mode 1: entry -> output row
+layout(std430, binding = 4) readonly buffer GNG { int gng[]; };
+layout(std430, binding = 5) readonly buffer CMAP { uint cm_rc[]; };   // the accumulator's element map (256 words)
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+
+#include "iq_dots_impl.glsl"
+#include "iq_mmq_decode.glsl"
+
+const uint BR = 128u, BE = 64u;   // weight rows, entries a workgroup
+const uint LDW = 5u;              // uvec4 a staged 64-value row: 4 of codes + 1 (bank spread; an 80-byte stride)
+const uint HS = BR + 4u;          // floats an entry's row of the output tile in the epilogue
+const uint WT0 = 0u, XT0 = 2u * BR * LDW, POOL = BE * HS / 4u;
+// the k step's operands (two buffers each): weights wt[buf][row * LDW + 2 * blk + half], activations
+// xt[buf][entry * LDW + 2 * blk + half] (16 int8 a uvec4); after the k loop the same words hold the output tile
+shared uvec4 pool[POOL];
+shared vec2 wsc[2][2][BR];    // [buf][blk][row]: the block's two scales (values 0..15, 16..31; equal but for IQ2_S)
+shared float wmn[2][2][BR];   // the block's additive term (Q4_K / Q5_K -dmin * m, Q5_1 +m; 0 for the others)
+shared float xdd[2][2][BE];   // [buf][blk][entry]: the activation block's d
+shared float xsm[2][2][BE];   // d * (sum of the block's 32 codes)
+
+#define CMA coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define CMB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+#define CMI coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+#define CMF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
+
+// the sum of the four signed bytes of w
+int sum4(uint w) {
+    const uint p = (w & 0x00FF00FFu) + ((w >> 8u) & 0x00FF00FFu);
+    return int((p & 0xFFFFu) + (p >> 16u)) - 256 * int(bitCount(w & 0x80808080u));
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int g = int(gl_WorkGroupID.z);
+    if (g >= gng[0] || gblob[g] == 0ul) return;   // workgroup-uniform
+    const int e0 = gstart[g] + int(gl_WorkGroupID.y * BE), e1 = gstart[g + 1];
+    if (e0 >= e1) return;
+    const int ne = min(int(BE), e1 - e0);
+    const uint n0 = gl_WorkGroupID.x * BR;
+    IQ blob = IQ(gblob[g]);
+    IQ x = IQ(pc.x_addr);
+    const bool down = pc.mode == 1;
+    const bool minf = pc.fmt == 12 || pc.fmt == 13 || pc.fmt == 7;   // a format with an additive term
+    const bool k16 = pc.fmt == 22;                                   // a scale per 16 values
+    const uint nsb = uint(pc.nsb), ns = (nsb + 1u) >> 1u;
+
+    // staging roles: W - block (tid & 1) of row tid >> 1; X - 16 codes (half tid & 1) of block (tid >> 1) & 1 of
+    // entry tid >> 2
+    const uint wr = tid >> 1u, wj = tid & 1u, r = n0 + wr;
+    const bool w_live = int(r) < pc.rows;
+    uint woff = 0u;
+    if (w_live) {
+        if (down) woff = pc.up_off + r * pc.row_bytes;
+        else woff = int(r) < pc.n_ff ? r * pc.row_bytes : pc.up_off + (r - uint(pc.n_ff)) * pc.row_bytes;
+    }
+    const uint xi = tid >> 2u, xj = (tid >> 1u) & 1u, hb = tid & 1u;
+    const bool x_live = int(xi) < ne;
+    const uint xrow = x_live ? uint(down ? (e0 + int(xi)) : emap[e0 + int(xi)]) * uint(pc.xbir) : 0u;
+
+    // compute roles: subgroup sg's 32 x 32 block; the lane's accumulator elements from the measured map
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const uint wm = sg & 3u, wn = sg >> 2u;
+    const int nlive = ne - int(32u * wn);   // live entries of the subgroup's 32 (<= 0: none)
+    const bool sg_live = nlive > 0 && int(n0 + 32u * wm) < pc.rows;   // subgroup-uniform
+    uint er[8], ec[8];
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        const uint m = cm_rc[lane * 8u + i];
+        er[i] = m >> 4u;
+        ec[i] = m & 15u;
+    }
+
+    CMF acc[2][2];
+    [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
+        [[unroll]] for (uint nt = 0u; nt < 2u; ++nt) acc[mt][nt] = CMF(0.0);
+
+    for (uint s = 0u; s <= ns; ++s) {
+        // stage k step s into buffer s & 1 (step 0 before the loop's first barrier; step s + 1 after step s's
+        // products: one barrier a step, because the buffer written was last read two steps ago)
+        if (s < ns) {
+            const uint bf = s & 1u;
+            {   // W
+                const uint sb = 2u * s + wj;
+                int v[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
+                vec2 sc = vec2(0.0);
+                float mn = 0.0;
+                if (w_live && sb < nsb) decode_block(blob, woff, sb, v, sc, mn);
+                const uint o = WT0 + bf * (BR * LDW) + wr * LDW + 2u * wj;
+                pool[o] = uvec4(v[0], v[1], v[2], v[3]);
+                pool[o + 1u] = uvec4(v[4], v[5], v[6], v[7]);
+                wsc[bf][wj][wr] = sc;
+                wmn[bf][wj][wr] = mn;
+            }
+            {   // X
+                const uint sb = 2u * s + xj;
+                uvec4 a = uvec4(0u);
+                float d = 0.0;
+                int qs = 0;
+                if (x_live && sb < nsb) {
+                    const uint yb = xrow + sb * 36u;
+                    a = iq_g4(x, yb + 4u + 16u * hb);
+                    if (hb == 0u) {
+                        d = unpack_f16(iq_w1(x, yb) & 0xFFFFu);
+                        if (minf) {
+                            const uvec4 b = iq_g4(x, yb + 20u);
+                            qs = sum4(a.x) + sum4(a.y) + sum4(a.z) + sum4(a.w) + sum4(b.x) + sum4(b.y) + sum4(b.z) + sum4(b.w);
+                        }
+                    }
+                }
+                pool[XT0 + bf * (BE * LDW) + xi * LDW + 2u * xj + hb] = a;
+                if (hb == 0u) {
+                    xdd[bf][xj][xi] = d;
+                    xsm[bf][xj][xi] = d * float(qs);
+                }
+            }
+        }
+        if (s == 0u) {
+            barrier();
+            continue;
+        }
+        // the products of k step s - 1 (staged in buffer (s - 1) & 1, published by the barrier at the end of the
+        // previous pass)
+        const uint bf = (s - 1u) & 1u;
+        if (sg_live) {
+            [[unroll]] for (uint j = 0u; j < 2u; ++j) {
+                CMA A[2][2];
+                CMB B[2][2];
+                [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
+                    [[unroll]] for (uint h = 0u; h < 2u; ++h)
+                        coopMatLoad(A[mt][h], pool, WT0 + bf * (BR * LDW) + (32u * wm + 16u * mt) * LDW + 2u * j + h, LDW,
+                                    gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint nt = 0u; nt < 2u; ++nt)
+                    [[unroll]] for (uint h = 0u; h < 2u; ++h)   // B(k, n) = entry n's code k: column-major
+                        coopMatLoad(B[nt][h], pool, XT0 + bf * (BE * LDW) + (32u * wn + 16u * nt) * LDW + 2u * j + h, LDW,
+                                    gl_CooperativeMatrixLayoutColumnMajor);
+                vec2 ws[2][8];
+                float wmv[2][8], xd[2][8], xs[2][8];
+                [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                    [[unroll]] for (uint mt = 0u; mt < 2u; ++mt) {
+                        ws[mt][i] = wsc[bf][j][32u * wm + 16u * mt + er[i]];
+                        wmv[mt][i] = minf ? wmn[bf][j][32u * wm + 16u * mt + er[i]] : 0.0;
+                    }
+                    [[unroll]] for (uint nt = 0u; nt < 2u; ++nt) {
+                        xd[nt][i] = xdd[bf][j][32u * wn + 16u * nt + ec[i]];
+                        xs[nt][i] = minf ? xsm[bf][j][32u * wn + 16u * nt + ec[i]] : 0.0;
+                    }
+                }
+                [[unroll]] for (uint nt = 0u; nt < 2u; ++nt) {
+                    if (int(16u * nt) >= nlive) continue;   // an empty 16-entry sub-tile (subgroup-uniform)
+                    [[unroll]] for (uint mt = 0u; mt < 2u; ++mt) {
+                        if (!k16) {
+                            CMI p = CMI(0);
+                            p = coopMatMulAdd(A[mt][0], B[nt][0], p);
+                            p = coopMatMulAdd(A[mt][1], B[nt][1], p);
+                            [[unroll]] for (uint i = 0u; i < 8u; ++i)
+                                acc[mt][nt][i] += float(p[i]) * (ws[mt][i].x * xd[nt][i]) + wmv[mt][i] * xs[nt][i];
+                        } else {
+                            CMI p0 = CMI(0), p1 = CMI(0);
+                            p0 = coopMatMulAdd(A[mt][0], B[nt][0], p0);
+                            p1 = coopMatMulAdd(A[mt][1], B[nt][1], p1);
+                            [[unroll]] for (uint i = 0u; i < 8u; ++i)
+                                acc[mt][nt][i] += float(p0[i]) * (ws[mt][i].x * xd[nt][i]) + float(p1[i]) * (ws[mt][i].y * xd[nt][i]);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    // the output tile through shared memory (pool, after the last products' barrier): hs[entry * HS + row]
+    [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
+        [[unroll]] for (uint nt = 0u; nt < 2u; ++nt)
+            coopMatStore(acc[mt][nt], pool, ((32u * wn + 16u * nt) * HS + 32u * wm + 16u * mt) / 4u, HS / 4u,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+    barrier();
+    for (uint idx = tid; idx < BE * BR; idx += 256u) {
+        const uint e = idx / BR, rl = idx % BR, row = n0 + rl;
+        if (int(e) >= ne) break;
+        if (int(row) >= pc.rows) continue;
+        const uint hi = e * HS + rl;
+        const float v = uintBitsToFloat(pool[hi >> 2u][hi & 3u]);
+        if (down) {
+            FOUT o = FOUT(pc.o1_addr);
+            o.f[uint(emap[e0 + int(e)]) * uint(pc.n_embd) + row] = v;
+        } else if (int(row) < pc.n_ff) {
+            FOUT o = FOUT(pc.o1_addr);
+            o.f[uint(e0 + int(e)) * uint(pc.n_ff) + row] = v;
+        } else {
+            FOUT o = FOUT(pc.o2_addr);
+            o.f[uint(e0 + int(e)) * uint(pc.n_ff) + row - uint(pc.n_ff)] = v;
+        }
+    }
+}

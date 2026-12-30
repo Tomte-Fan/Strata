@@ -1,0 +1,202 @@
+// pf_moe.comp - the prompt's MoE kernels: kernels/prefill/kernels.cu's route_kernel,
+// swiglu_il_kernel, swiglu_split_f16_kernel, swiglu_pair_kernel, moe_combine_kernel, moe_combine16_kernel,
+// moe_shared_init_kernel and moe_scatter_add_kernel.
+//
+//   mode 0  route       softmax over n_expert, top-KU by value with ties to the lower id, weights renormalised
+//   mode 1  swiglu_il   h16[n, r] = sat(silu(gu[n, 2r]) * gu[n, 2r + 1])
+//   mode 2  swiglu_split  the same from a gate|up row (gate first, or interleaved), width n_ff
+//   mode 3  swiglu_pair   h16 = sat(silu(g) * u), gate and up in separate rows
+//   mode 4  combine     bo = sum_k w * Dm[slot_k] (+ the row's s_down) + shared * sigmoid(sg)
+//   mode 5  combine16   the same with the expert rows as FP16 (widened first, same fma order)
+//   mode 6  init        acc = shared * sigmoid(sg)
+//   mode 7  scatter     acc[token] += sum_j u_w[j] * Dm[u_rows[j]] in the group's row order
+//
+// The route is one warp a token, and the K-th pick is the CUDA's shuffle-xor tree: `best` and `ex` are exchanged
+// together with "greater, or equal and the lower id", so a tie resolves the way the reference resolves it.
+// `n_expert` 256 is the same body with its upper eight registers at -inf: exp(-inf) is 0 and adding 0.0f is
+// exact, so the max and the softmax sum are the 8-register kernel's.
+//
+// `sigm` is the kernel's own: 1 / (1 + __expf(-x)), i.e. iq_expf here.  The saturated half (hf_sat) keeps a NaN
+// and clamps everything else to FP16's range before the round-to-nearest-even conversion.
+//
+// The 16-bit outputs (the three SwiGLU forms) are written as 32-bit words: one invocation computes two adjacent
+// results and stores the pair, preserving the tail half when the count is odd.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int C;            // the row width: N for combine/init, the SwiGLU width for modes 1-3
+    int n_expert;     // route: 512 (16 registers a lane) or 256 (8)
+    int interleaved;  // mode 2: gate/up interleaved
+    int64_t T;        // tokens (route/combine/init/scatter) or rows (SwiGLU)
+    int64_t n_ff;     // mode 2: the gate width (modes 1/3: the route width, FFC)
+    float eps;
+    int pad0;
+    uint64_t a, b, c, d, e, f, g;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32W { uint u[]; };
+
+#include "f16_rne.glsl"
+
+#define KU 10
+#define REG 16
+#define NEG_INF uintBitsToFloat(0xFF800000u)   // GLSL has no INFINITY name; these are CUDA's -INFINITY bits
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }
+float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
+float warp_sum_(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+    return v;
+}
+float warp_max_(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = max(v, subgroupShuffleXor(v, uint(o)));
+    return v;
+}
+uint hf_sat_bits(float f) { return f16_rtne_(isnan(f) ? f : clamp(f, -65504.0f, 65504.0f)); }
+float half_at(uint64_t base, uint64_t i) {   // the i-th half of a uint16 array, two to a word
+    return unpackHalf2x16(U32W(base).u[uint(i >> 1u)] >> ((i & 1u) != 0u ? 16u : 0u)).x;
+}
+float silu(float x) { return x / (1.0f + iq_expf(-x)); }
+
+// one SwiGLU result's fp16 bits: mode 1/2 read a gate|up row (2 * width), mode 3 two rows
+uint swiglu_bits(uint64_t i, uint64_t gsrc, uint64_t usrc, bool split_rows, int64_t width, bool interleaved) {
+    const uint64_t r = i / uint64_t(width), k = i % uint64_t(width);
+    float g, u;
+    if (split_rows) {                     // gate in G, up in U (their own rows)
+        g = F32(gsrc).f[uint(i)];
+        u = F32(usrc).f[uint(i)];
+    } else if (interleaved) {             // one row: gate then up, per element
+        const uint64_t row = r * uint64_t(2 * width);
+        g = F32(gsrc).f[uint(row + 2u * k)];
+        u = F32(gsrc).f[uint(row + 2u * k + 1u)];
+    } else {                              // one row: gate 0..width, up width..2 width
+        const uint64_t row = r * uint64_t(2 * width);
+        g = F32(gsrc).f[uint(row + k)];
+        u = F32(gsrc).f[uint(row + uint64_t(width) + k)];
+    }
+    return hf_sat_bits(silu(g) * u);
+}
+
+// half as many invocations as values: each computes two adjacent results and stores them as one word
+void swiglu(uint64_t gsrc, uint64_t usrc, bool split_rows, bool interleaved, uint64_t dst, int64_t total,
+            int64_t width) {
+    const uint64_t w = uint64_t(gl_GlobalInvocationID.x);
+    const uint64_t i0 = 2u * w;
+    if (i0 >= uint64_t(total)) return;
+    uint word = swiglu_bits(i0, gsrc, usrc, split_rows, width, interleaved);
+    if (i0 + 1u < uint64_t(total)) word |= swiglu_bits(i0 + 1u, gsrc, usrc, split_rows, width, interleaved) << 16u;
+    else word |= U32W(dst).u[uint(w)] & 0xFFFF0000u;   // an odd count keeps the tail half
+    U32W(dst).u[uint(w)] = word;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    if (pc.mode == 0) {
+        const uint lane = tid & 31u;
+        const int64_t t = int64_t(gl_WorkGroupID.x) * 8 + int64_t(tid >> 5u);
+        if (t >= pc.T) return;
+        F32 Logits = F32(pc.a);
+        const uint used = uint(pc.n_expert) / 32u;   // 16 or 8 registers a lane
+        float v[REG];
+        for (int i = 0; i < REG; ++i)
+            v[i] = uint(i) < used ? Logits.f[uint(t * int64_t(used * 32u) + int64_t(lane + uint(i) * 32u))] : NEG_INF;
+        float mx = NEG_INF;
+        for (int i = 0; i < REG; ++i) mx = max(mx, v[i]);
+        mx = warp_max_(mx);
+        float sum = 0.0f;
+        for (int i = 0; i < REG; ++i) {
+            v[i] = exp(v[i] - mx);
+            sum += v[i];
+        }
+        const float rcp = 1.0f / warp_sum_(sum);
+        for (int i = 0; i < REG; ++i) {
+            v[i] *= rcp;
+            if (isnan(v[i])) v[i] = -3.4028234663852886e+38f;   // -FLT_MAX
+        }
+        // the K-th best, then the warp's: ties to the lower id
+        float selected = 0.0f, selected_sum = 0.0f;
+        for (int rank = 0; rank < KU; ++rank) {
+            float best = v[0];
+            int ex = int(lane);
+            for (int i = 1; i < REG; ++i)
+                if (v[i] > best) { best = v[i]; ex = int(lane) + i * 32; }
+            for (int m = 16; m != 0; m >>= 1) {
+                const float ob = subgroupShuffleXor(best, uint(m));
+                const int oi = subgroupShuffleXor(ex, uint(m));
+                if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
+            }
+            if ((ex & 31) == int(lane)) {
+                v[ex / 32] = NEG_INF;
+                selected_sum += best;
+            }
+            if (lane == 0u) I32(pc.b).i[uint(t * int64_t(KU) + int64_t(rank))] = ex;
+            if (rank == int(lane)) selected = best;
+        }
+        selected_sum = max(warp_sum_(selected_sum), 6.103515625e-5f);
+        if (lane < uint(KU)) F32(pc.c).f[uint(t * int64_t(KU) + int64_t(lane))] = selected / selected_sum;
+        return;
+    }
+
+    if (pc.mode == 1) {   // interleaved gate/up, both rows from `a`
+        swiglu(pc.a, pc.a, false, true, pc.b, pc.T * pc.n_ff, pc.n_ff);
+        return;
+    }
+    if (pc.mode == 2) {   // the Volta split (gate first or interleaved), width pc.n_ff
+        swiglu(pc.a, pc.a, false, pc.interleaved != 0, pc.b, pc.T * pc.n_ff, pc.n_ff);
+        return;
+    }
+    if (pc.mode == 3) {   // gate and up in separate buffers, width pc.n_ff (FFC)
+        swiglu(pc.a, pc.b, true, false, pc.c, pc.T * pc.n_ff, pc.n_ff);
+        return;
+    }
+
+    if (pc.mode == 4 || pc.mode == 5) {
+        const int64_t i = int64_t(gl_GlobalInvocationID.x);
+        if (i >= pc.T * int64_t(pc.C)) return;
+        const int64_t t = i / int64_t(pc.C), d = i % int64_t(pc.C);
+        F32 Dm = F32(pc.a), W = F32(pc.c), Shared = F32(pc.d), Sg = F32(pc.e);
+        float s = 0.0f;
+        for (int k = 0; k < KU; ++k) {
+            const int64_t r = int64_t(I32(pc.b).i[uint(t * int64_t(KU) + int64_t(k))]);
+            float v;
+            if (pc.mode == 5) v = half_at(pc.a, uint64_t(r * int64_t(pc.C) + d));
+            else v = Dm.f[uint(r * int64_t(pc.C) + d)];
+            if (pc.g != 0) v *= F32(pc.g).f[uint(r)];   // the product scale_down_rows stored
+            s = fma(W.f[uint(t * int64_t(KU) + int64_t(k))], v, s);
+        }
+        F32(pc.f).f[uint(i)] = s + Shared.f[uint(i)] * sigm(Sg.f[uint(t)]);
+        return;
+    }
+
+    if (pc.mode == 6) {
+        const int64_t i = int64_t(gl_GlobalInvocationID.x);
+        if (i >= pc.T * int64_t(pc.C)) return;
+        float sg = F32(pc.b).f[uint(i / int64_t(pc.C))];
+        F32(pc.c).f[uint(i)] = F32(pc.a).f[uint(i)] * (1.0f / (1.0f + iq_expf(-sg)));
+        return;
+    }
+
+    // mode 7: one token of the group per block row, its rows summed in order
+    {
+        const uint64_t u = uint64_t(gl_WorkGroupID.x);
+        const int64_t d = int64_t(gl_WorkGroupID.y) * 256 + int64_t(tid);
+        if (d >= int64_t(pc.C)) return;
+        I32 Off = I32(pc.c);
+        float s = 0.0f;
+        for (int j = Off.i[uint(u)]; j < Off.i[uint(u + 1u)]; ++j)
+            s = fma(F32(pc.e).f[uint(j)], F32(pc.a).f[uint(uint64_t(I32(pc.d).i[uint(j)]) * uint64_t(pc.C) +
+                                                             uint64_t(d))], s);
+        F32 Acc = F32(pc.f);
+        const uint64_t at = uint64_t(I32(pc.b).i[uint(u)]) * uint64_t(pc.C) + uint64_t(d);
+        Acc.f[uint(at)] = Acc.f[uint(at)] + s;
+    }
+}
