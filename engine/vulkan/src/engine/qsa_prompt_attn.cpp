@@ -106,6 +106,30 @@ Pipeline pipe_r() {
     return p;
 }
 
+// qsa_prompt_attn_f16.comp: the vector kernel for fp16 pools with each K row read once a chunk (the scores split by
+// dimension group instead of by head).  By default for fp16 pools on a card without FLOAT16 cooperative matrices (RX 6000)
+// where no matrix-core kernel takes the prompt.  vk-qsa's VK_QSA_BENCH at the 16K prompt's second chunk (8,192 queries
+// of 2,051 cells, fp16), qsa_prompt_attn.comp -> this: RX 6900 XT 131.9 -> 85.0 ms a call, and strata_bench's 16K
+// prompt of words there, the attention 2,880 -> 1,864 ms (HIP 0.1.83 1,926); RX 7900 XTX 45.9 -> 57.7 ms, so a card
+// with the matrix cores keeps qsa_prompt_attn.comp.  Int8 pools keep it too (the 6900 XT's 16K prompt: 1,539 -> 1,648
+// ms).  STRATA_VK_PA_F16=0 keeps qsa_prompt_attn.comp for fp16 pools everywhere, =1 takes this kernel on any card (read
+// at each call: vk-qsa tests both).  Not its bits: another summation order of the scores, bounded by vk-qsa as
+// qsa_prompt_attn.comp is.
+Pipeline pipe_f16() {
+    const char* e = std::getenv("STRATA_VK_PA_F16");
+    if (e && e[0] == '0') return nullptr;
+    static bool tried = false;
+    static Pipeline p = nullptr;
+    static bool rdna2 = false;   // no FLOAT16 cooperative matrices
+    if (!tried) {
+        tried = true;
+        rdna2 = !device_has_coopmat(false, true);
+        p = find("qsa_prompt_attn_f16", "fp16 pools keep qsa_prompt_attn");
+    }
+    if (!(e && e[0] == '1') && !rdna2) return nullptr;
+    return p;
+}
+
 bool addr_of(const void* p, uint64_t* a) { return p != nullptr && device_address(p, a) && (*a % 4) == 0; }
 
 }  // namespace
@@ -134,6 +158,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             (ka % 16) != 0 || (va % 16) != 0)
             p = nullptr;
     }
+    if (p == nullptr && !i8) p = pipe_f16();
     if (p == nullptr) p = pipe();
     if (p == nullptr) return false;
     PcPrompt pc{int32_t(s.n_head_kv), int32_t(s.page_size), int32_t(cap), i8 ? 1 : 0, int32_t(s.n_head),
@@ -148,7 +173,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     Grid g;
     g.x = uint32_t(n_q);
     g.y = uint32_t(s.n_head_kv);
-    const bool cm = p != pipe();
+    const bool cm = p != pipe() && p != pipe_f16();
     const uint32_t nt = reg ? 128 : 256;
     const void* cmap[1] = {cm ? coopmat_layout().dev : nullptr};   // the accumulator's element map (binding 1)
     if (dispatch((Stream) stream, p, &pc, sizeof pc, cm ? cmap : nullptr, cm ? 1 : 0, g, Grid{nt, 1, 1}) != kSuccess) {
