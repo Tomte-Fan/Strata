@@ -95,7 +95,7 @@ uint64_t tables() {
 
 // the formats this module carries (the pack's own set)
 bool supported(int t) {
-    return t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 42 || t == 12 || t == 13 || t == 8 || t == 7;
+    return t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 42 || t == 12 || t == 13 || t == 14 || t == 10 || t == 11 || t == 8 || t == 7;
 }
 
 const char* type_name(int t) {
@@ -108,6 +108,9 @@ const char* type_name(int t) {
         case 42: return "Q2_0";
         case 12: return "Q4_K";
         case 13: return "Q5_K";
+        case 14: return "Q6_K";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 8: return "Q8_0";
         case 7: return "Q5_1";
         default: return "not an IQ format this port carries";
@@ -131,8 +134,8 @@ void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stre
     const char* what = "iq_dequant_f16";
     if (!supported(t))
         refuse(what, std::string("type ") + std::to_string(t) + " (" + type_name(t) +
-                         ") is not ported; the prompt's expert formats are IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS "
-                         "and Q2_0");
+                         ") is not ported; the prompt's expert formats are IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, "
+                         "Q2_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_0 and Q5_1");
     if (n <= 0) return;
     if (n % 256 != 0) refuse(what, "the value count is not a multiple of 256");
     PcIq pc{};

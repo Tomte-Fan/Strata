@@ -1,0 +1,177 @@
+// pf_gemm_big.comp - pf_gemm.comp's TILE shape with a larger tile, for a card without float16 matrices (RDNA2).
+//
+//   Y[T, N] = X[T, K] . W[N, K]^T        W row-major (the pack's layout), Y FP32, `beta` 0 replaces / 1 adds
+//
+// One workgroup computes a 128-token x 128-column tile with 256 threads, each thread an 8 x 8 block of outputs (tokens
+// 4 ty + i and 64 + 4 ty + i, columns 4 tx + j and 64 + 4 tx + j, i, j < 4): 64 fma for every 16 values it reads from
+// shared memory, against pf_gemm's 2 x 4 block (8 for 6).  The k axis is walked in steps of 32 with both tiles staged in
+// shared memory, k-major; the next step's tiles are loaded from global memory into registers while this step computes.
+// Steps of 32 and a wave of 32 (the runtime pins it) were 2-7% faster than steps of 16 and wave64 each on the 6900 XT.
+// Each output is summed over k ASCENDING in FP32 fma, one term at a time: the same order, and so the same bits, as
+// pf_gemm.comp's TILE shape.  The push block, its flags (bit 0: 8-element vector loads) and the loads are pf_gemm's; the
+// DOT shape (bit 1) is not here (the host keeps it on pf_gemm).
+//
+// PGB_D2 (pf_gemm_big_d2, FP16 operands on a device with VK_VALVE_shader_mixed_float_dot_product): shared memory holds
+// the FP16 values as they are, k pairs in one word, and each output takes two terms an instruction (FP16 products summed
+// in FP32 with the running sum, k pairs ascending): not pf_gemm's bits, within the same 1e-5 of sum|term| bound
+// (tests/vk_gemm_test.cpp, worst 1.3e-7 on the 6900 XT).  1.4-1.6x the FP32 form's rate there (vk-gemm, T 3,999, ms:
+// N 10,240 K 2,560 11.2 -> 7.1; N 8,192 K 2,048 7.8 -> 5.4; N 2,048 K 4,096 4.8 -> 3.5).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef PGB_D2
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+// OpFDot2MixAcc32VALVE (SPV_VALVE_mixed_float_dot_product): a.x * b.x + a.y * b.y + acc, FP16 in, FP32 sum (RDNA2:
+// v_dot2c_f32_f16, two products an instruction at the FP32 fma's rate)
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2_mix(f16vec2 a, f16vec2 b, float acc);
+#endif
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;      // 0 = BF16 operands, 1 = FP16
+    int T, N, K;
+    int ldy;       // Y's row stride (>= N)
+    int ldx;       // X's row stride (0 = K)
+    float beta;    // 0 replaces, 1 adds
+    int flags;     // bit 0: 8-element vector loads
+    uint64_t x, w, y;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+
+const uint BM = 128u, BN = 128u, BK = 32u;
+#ifdef PGB_D2
+shared uvec4 xs[BK / 2u][BM / 4u];   // [k pair][token quad]: FP16 (k, k + 1) in one word
+shared uvec4 ws[BK / 2u][BN / 4u];   // [k pair][column quad]
+#else
+shared vec4 xs[BK][BM / 4u];   // [k][token quad]
+shared vec4 ws[BK][BN / 4u];   // [k][column quad]
+#endif
+
+uint u16_at(uint64_t base, uint64_t i) {
+    const uint word = U32(base).u[uint(i >> 1u)];
+    return (i & 1u) != 0u ? (word >> 16u) : (word & 0xFFFFu);
+}
+
+// elements [k, k + 8) of row `row` (stride `ld`) as 8 packed 16-bit values; out of range = 0 (+0.0 in both formats)
+uvec4 load8(uint64_t base, uint row, uint nrows, uint k, uint ld) {
+    const uint K = uint(pc.K);
+    if (row >= nrows || k >= K) return uvec4(0u);
+    const uint64_t e = uint64_t(row) * uint64_t(ld) + uint64_t(k);
+    if ((pc.flags & 1) != 0) return V4(base).v[uint(e >> 3u)];
+    uint h[8];
+    for (uint i = 0u; i < 8u; ++i) h[i] = (k + i < K) ? u16_at(base, e + uint64_t(i)) : 0u;
+    return uvec4(h[0] | (h[1] << 16u), h[2] | (h[3] << 16u), h[4] | (h[5] << 16u), h[6] | (h[7] << 16u));
+}
+
+vec2 dec2(uint u) {
+    if (pc.mode == 0) return vec2(uintBitsToFloat(u << 16u), uintBitsToFloat(u & 0xFFFF0000u));
+    return unpackHalf2x16(u);
+}
+
+void decode8(uvec4 r, out float v[8]) {
+    for (uint q = 0u; q < 4u; ++q) {
+        const vec2 p = dec2(r[q]);
+        v[2u * q] = p.x;
+        v[2u * q + 1u] = p.y;
+    }
+}
+
+void store_out(uint t, uint n, float v) {
+    if (t >= uint(pc.T) || n >= uint(pc.N)) return;
+    const uint ldy = uint(pc.ldy > 0 ? pc.ldy : pc.N);
+    F32 y = F32(pc.y);
+    const uint at = t * ldy + n;
+    y.f[at] = pc.beta == 0.0f ? v : y.f[at] + v;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ldx = pc.ldx > 0 ? uint(pc.ldx) : uint(pc.K);
+    const uint t0 = gl_WorkGroupID.y * BM, n0 = gl_WorkGroupID.x * BN;
+    const uint T = uint(pc.T), N = uint(pc.N), K = uint(pc.K);
+    // loaders: 128 rows x BK / 8 chunks of 8 for each of X and W (two a thread)
+    const uint NCH = BK / 16u;
+    const uint lrow = tid >> 1u, lk = (tid & 1u) * 8u * NCH;
+    const uint ty = tid >> 4u, tx = tid & 15u;
+
+    uvec4 rx[NCH], rw[NCH];
+    for (uint q = 0u; q < NCH; ++q) {
+        rx[q] = load8(pc.x, t0 + lrow, T, lk + 8u * q, ldx);
+        rw[q] = load8(pc.w, n0 + lrow, N, lk + 8u * q, K);
+    }
+    vec4 acc[8][2];
+    for (uint i = 0u; i < 8u; ++i) { acc[i][0] = vec4(0.0); acc[i][1] = vec4(0.0); }
+#ifdef PGB_D2
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        for (uint q = 0u; q < NCH; ++q)
+            for (uint w = 0u; w < 4u; ++w) {
+                xs[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = rx[q][w];
+                ws[(lk + 8u * q) / 2u + w][lrow >> 2u][lrow & 3u] = rw[q][w];
+            }
+        barrier();
+        if (k0 + BK < K) {
+            for (uint q = 0u; q < NCH; ++q) {
+                rx[q] = load8(pc.x, t0 + lrow, T, k0 + BK + lk + 8u * q, ldx);
+                rw[q] = load8(pc.w, n0 + lrow, N, k0 + BK + lk + 8u * q, K);
+            }
+        }
+        for (uint kp = 0u; kp < BK / 2u; ++kp) {
+            const uvec4 a0 = xs[kp][ty], a1 = xs[kp][16u + ty];
+            const uvec4 b0 = ws[kp][tx], b1 = ws[kp][16u + tx];
+            f16vec2 hb0[4], hb1[4];
+            for (uint j = 0u; j < 4u; ++j) { hb0[j] = unpackFloat2x16(b0[j]); hb1[j] = unpackFloat2x16(b1[j]); }
+            for (uint i = 0u; i < 4u; ++i) {
+                const f16vec2 h0 = unpackFloat2x16(a0[i]), h1 = unpackFloat2x16(a1[i]);
+                for (uint j = 0u; j < 4u; ++j) {
+                    acc[i][0][j] = fdot2_mix(h0, hb0[j], acc[i][0][j]);
+                    acc[i][1][j] = fdot2_mix(h0, hb1[j], acc[i][1][j]);
+                    acc[4u + i][0][j] = fdot2_mix(h1, hb0[j], acc[4u + i][0][j]);
+                    acc[4u + i][1][j] = fdot2_mix(h1, hb1[j], acc[4u + i][1][j]);
+                }
+            }
+        }
+        barrier();
+    }
+#else
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        float v[8];
+        for (uint q = 0u; q < NCH; ++q) {
+            decode8(rx[q], v);
+            for (uint i = 0u; i < 8u; ++i) xs[lk + 8u * q + i][lrow >> 2u][lrow & 3u] = v[i];
+            decode8(rw[q], v);
+            for (uint i = 0u; i < 8u; ++i) ws[lk + 8u * q + i][lrow >> 2u][lrow & 3u] = v[i];
+        }
+        barrier();
+        if (k0 + BK < K) {
+            for (uint q = 0u; q < NCH; ++q) {
+                rx[q] = load8(pc.x, t0 + lrow, T, k0 + BK + lk + 8u * q, ldx);
+                rw[q] = load8(pc.w, n0 + lrow, N, k0 + BK + lk + 8u * q, K);
+            }
+        }
+        for (uint k = 0u; k < BK; ++k) {
+            const vec4 a0 = xs[k][ty], a1 = xs[k][16u + ty];
+            const vec4 b0 = ws[k][tx], b1 = ws[k][16u + tx];
+            for (uint i = 0u; i < 4u; ++i) {
+                acc[i][0] = fma(vec4(a0[i]), b0, acc[i][0]);
+                acc[i][1] = fma(vec4(a0[i]), b1, acc[i][1]);
+                acc[4u + i][0] = fma(vec4(a1[i]), b0, acc[4u + i][0]);
+                acc[4u + i][1] = fma(vec4(a1[i]), b1, acc[4u + i][1]);
+            }
+        }
+        barrier();
+    }
+#endif
+    for (uint i = 0u; i < 8u; ++i) {
+        const uint t = t0 + (i < 4u ? 4u * ty + i : 64u + 4u * ty + (i - 4u));
+        for (uint j = 0u; j < 4u; ++j) {
+            store_out(t, n0 + 4u * tx + j, acc[i][0][j]);
+            store_out(t, n0 + 64u + 4u * tx + j, acc[i][1][j]);
+        }
+    }
+}

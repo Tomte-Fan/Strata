@@ -70,7 +70,9 @@ shared uvec4 pool[POOL];
 shared vec2 wsc[2][2][BR];    // [buf][blk][row]: the block's two scales (values 0..15, 16..31; equal but for IQ2_S)
 shared float wmn[2][2][BR];   // the block's additive term (Q4_K / Q5_K -dmin * m, Q5_1 +m; 0 for the others)
 shared float xdd[2][2][BE];   // [buf][blk][entry]: the activation block's d
-shared float xsm[2][2][BE];   // d * (sum of the block's 32 codes)
+shared float xsm[2][2][BE];   // d * (sum of the block's 32 codes; Q2_K: codes 0..15)
+shared float wmn2[2][2][BR];  // Q2_K: the min of values 16..31
+shared float xsm2[2][2][BE];  // Q2_K: d * (sum of codes 16..31)
 
 #define CMA coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
 #define CMB coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
@@ -94,8 +96,10 @@ void main() {
     IQ blob = IQ(gblob[g]);
     IQ x = IQ(pc.x_addr);
     const bool down = pc.mode == 1;
-    const bool minf = pc.fmt == 12 || pc.fmt == 13 || pc.fmt == 7;   // a format with an additive term
-    const bool k16 = pc.fmt == 22;                                   // a scale per 16 values
+    const bool minf = pc.fmt == 12 || pc.fmt == 13 || pc.fmt == 7 || pc.fmt == 10;   // a format with an additive term
+    const bool min2 = pc.fmt == 10;                                                  // Q2_K: one a 16 values
+    const bool k16 = pc.fmt == 22 || pc.fmt == 14 || pc.fmt == 10 || pc.fmt == 11 || pc.fmt == 17 || pc.fmt == 29;   // a scale per 16
+                                                                                                               // values (IQ2_S, IQ2_XS, IQ1_M, Q2_K, Q3_K, Q6_K)
     const uint nsb = uint(pc.nsb), ns = (nsb + 1u) >> 1u;
 
     // staging roles: W - block (tid & 1) of row tid >> 1; X - 16 codes (half tid & 1) of block (tid >> 1) & 1 of
@@ -136,19 +140,20 @@ void main() {
                 const uint sb = 2u * s + wj;
                 int v[8] = int[8](0, 0, 0, 0, 0, 0, 0, 0);
                 vec2 sc = vec2(0.0);
-                float mn = 0.0;
-                if (w_live && sb < nsb) decode_block(blob, woff, sb, v, sc, mn);
+                float mn = 0.0, mn2 = 0.0;
+                if (w_live && sb < nsb) decode_block2(blob, woff, sb, v, sc, mn, mn2);
                 const uint o = WT0 + bf * (BR * LDW) + wr * LDW + 2u * wj;
                 pool[o] = uvec4(v[0], v[1], v[2], v[3]);
                 pool[o + 1u] = uvec4(v[4], v[5], v[6], v[7]);
                 wsc[bf][wj][wr] = sc;
                 wmn[bf][wj][wr] = mn;
+                wmn2[bf][wj][wr] = mn2;
             }
             {   // X
                 const uint sb = 2u * s + xj;
                 uvec4 a = uvec4(0u);
                 float d = 0.0;
-                int qs = 0;
+                int qs = 0, qh = 0;
                 if (x_live && sb < nsb) {
                     const uint yb = xrow + sb * 36u;
                     a = iq_g4(x, yb + 4u + 16u * hb);
@@ -156,7 +161,12 @@ void main() {
                         d = unpack_f16(iq_w1(x, yb) & 0xFFFFu);
                         if (minf) {
                             const uvec4 b = iq_g4(x, yb + 20u);
-                            qs = sum4(a.x) + sum4(a.y) + sum4(a.z) + sum4(a.w) + sum4(b.x) + sum4(b.y) + sum4(b.z) + sum4(b.w);
+                            if (min2) {
+                                qs = sum4(a.x) + sum4(a.y) + sum4(a.z) + sum4(a.w);
+                                qh = sum4(b.x) + sum4(b.y) + sum4(b.z) + sum4(b.w);
+                            } else {
+                                qs = sum4(a.x) + sum4(a.y) + sum4(a.z) + sum4(a.w) + sum4(b.x) + sum4(b.y) + sum4(b.z) + sum4(b.w);
+                            }
                         }
                     }
                 }
@@ -164,6 +174,7 @@ void main() {
                 if (hb == 0u) {
                     xdd[bf][xj][xi] = d;
                     xsm[bf][xj][xi] = d * float(qs);
+                    xsm2[bf][xj][xi] = d * float(qh);
                 }
             }
         }
@@ -213,6 +224,10 @@ void main() {
                             p1 = coopMatMulAdd(A[mt][1], B[nt][1], p1);
                             [[unroll]] for (uint i = 0u; i < 8u; ++i)
                                 acc[mt][nt][i] += float(p0[i]) * (ws[mt][i].x * xd[nt][i]) + float(p1[i]) * (ws[mt][i].y * xd[nt][i]);
+                            if (min2)   // Q2_K's two mins, each times its half's activation sum (uniform)
+                                [[unroll]] for (uint i = 0u; i < 8u; ++i)
+                                    acc[mt][nt][i] += wmv[mt][i] * xs[nt][i] +
+                                                      wmn2[bf][j][32u * wm + 16u * mt + er[i]] * xsm2[bf][j][32u * wn + 16u * nt + ec[i]];
                         }
                     }
                 }

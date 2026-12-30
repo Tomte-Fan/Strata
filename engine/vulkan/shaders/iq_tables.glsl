@@ -11,4 +11,7 @@ layout(std430, binding = 0) readonly buffer IqTables {
     int IQ_KVALUES_IQ4NL[16];   // word 2816: 16 signed IQ4 nibble values
     uint IQ_KSIGNS_IQ2XS[32];   // word 2832: 128 u8 as 32 u32 words little-endian
     uint IQ_KMASK_IQ2XS[2];   // word 2864: 8 u8 as 2 u32 words little-endian
+    uint IQ_IQ2XXS_GRID[512];   // word 2866: 256 u64 grid points as 512 u32 words (lo, hi)
+    uint IQ_IQ2XS_GRID[1024];   // word 3378: 512 u64 grid points as 1024 u32 words (lo, hi)
+    uint IQ_IQ1S_GRID_GPU[2048];   // word 4402: 2048 u32 grid points
 };

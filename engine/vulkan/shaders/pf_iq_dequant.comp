@@ -96,6 +96,28 @@ float kq_value(uint64_t src, uint k) {
         const uint q = j < 16u ? ((qs & 0xFu) | (((qh >> iqs) << 4u) & 0x10u)) : ((qs >> 4u) | ((qh >> (iqs + 12u)) & 0x10u));
         return fma(float(q), f16at(src, off), f16at(src, off + 2u));
     }
+    if (pc.type == 10) {   // Q2_K (84 B: scales@0, qs@16, d@80, dmin@82): dq_q2_k's dl * q - ml, contracted to one fma
+        const uint n = k / 128u, j = (k % 128u) / 32u, l = k % 32u;
+        const uint s = b8(src, 8u * n + 2u * j + l / 16u);
+        const uint q = (b8(src, 16u + 32u * n + l) >> (2u * j)) & 3u;
+        return fma(f16at(src, 80u) * float(s & 0xFu), float(q), -(f16at(src, 82u) * float(s >> 4u)));
+    }
+    if (pc.type == 11) {   // Q3_K (110 B: hmask@0, qs@32, scales@96, d@108): dq_q3_k's (d * (us - 32)) * (q - (hbit ? 0 : 4))
+        const uint n = k / 128u, j = (k % 128u) / 32u, l = k % 32u, is = 8u * n + 2u * j + l / 16u;
+        const uint us = is < 4u  ? ((b8(src, 96u + is) & 0xFu) | ((b8(src, 104u + is) & 3u) << 4u)) :
+                        is < 8u  ? ((b8(src, 96u + is) & 0xFu) | (((b8(src, 100u + is) >> 2u) & 3u) << 4u)) :
+                        is < 12u ? ((b8(src, 88u + is) >> 4u) | (((b8(src, 96u + is) >> 4u) & 3u) << 4u)) :
+                                   ((b8(src, 88u + is) >> 4u) | (((b8(src, 92u + is) >> 6u) & 3u) << 4u));
+        const int q = int((b8(src, 32u + 32u * n + l) >> (2u * j)) & 3u) - ((b8(src, l) & (1u << (4u * n + j))) != 0u ? 0 : 4);
+        return (f16at(src, 108u) * float(int(us) - 32)) * float(q);
+    }
+    if (pc.type == 14) {   // Q6_K (210 B: ql@0, qh@128, int8 scales@192, d@208): dq_q6_k's (d * sc) * (q - 32)
+        const uint ip = k / 128u, part = (k % 128u) / 32u, il = k % 32u;
+        const uint qlb = b8(src, 64u * ip + 32u * (part & 1u) + il), qh = b8(src, 128u + 32u * ip + il);
+        const int q = int(((part < 2u ? qlb : (qlb >> 4u)) & 0xFu) | (((qh >> (2u * part)) & 3u) << 4u)) - 32;
+        const int sc = int(b8(src, 192u + 8u * ip + il / 16u + 2u * part) << 24u) >> 24;
+        return (f16at(src, 208u) * float(sc)) * float(q);
+    }
     // Q4_K (144 B: d@0, dmin@2, scales@4, qs@16) and Q5_K (176 B: the same, qh@16, qs@48), 256 values
     const bool q5 = pc.type == 13;
     const uint il = k / 64u, o = k % 64u, hi = o / 32u, l = o % 32u, sub = 2u * il + hi;
@@ -110,7 +132,7 @@ float kq_value(uint64_t src, uint k) {
 void values(uint tid, uint64_t src, uint blk, out float v[8], out bool spread, out uint yb) {
     const uint il = tid / 8u, ib = tid % 8u;
     spread = false;
-    if (pc.type == 12 || pc.type == 13 || pc.type == 8 || pc.type == 7) {
+    if (pc.type == 12 || pc.type == 13 || pc.type == 14 || pc.type == 10 || pc.type == 11 || pc.type == 8 || pc.type == 7) {
         yb = 8u * tid;
         for (int j = 0; j < 8; ++j) v[j] = kq_value(src, 8u * tid + uint(j));
         return;
@@ -203,6 +225,9 @@ uint blocks_bytes(int type) {   // bytes a 256-value superblock takes
     if (type == 20) return 8u * 18u;
     if (type == 12) return 144u;
     if (type == 13) return 176u;
+    if (type == 14) return 210u;
+    if (type == 10) return 84u;
+    if (type == 11) return 110u;
     if (type == 8) return 8u * 34u;
     if (type == 7) return 8u * 24u;
     return 136u;   // IQ4_XS

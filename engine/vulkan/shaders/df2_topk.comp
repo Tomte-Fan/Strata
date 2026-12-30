@@ -19,7 +19,7 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(push_constant) uniform Pc {
     int mode;
     int n;          // topk: logits a row
-    int rows;       // select: rows
+    int rows;       // select: rows; topk_part: floats from row to row
     int rank;       // select: 256
     int q4;         // select: Q4_0 codebooks
     int has_map;    // topk_merge: idx_map present
@@ -87,7 +87,7 @@ void main() {
         const int cs = (n + TOP_BLOCKS - 1) / TOP_BLOCKS;
         const int c0 = blk * cs, c1 = min(c0 + cs, n);
         F32 logits = F32(pc.a);
-        for (int i = int(tid); i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits.f[row * n + c0 + i] : NEG_INF;
+        for (int i = int(tid); i < cs; i += 256) vals[i] = (c0 + i < c1) ? logits.f[row * pc.rows + c0 + i] : NEG_INF;
         barrier();
         for (int k = 0; k < TOPK; ++k) {
             float bv = NEG_INF;

@@ -1,0 +1,163 @@
+// df2_attn_f16.comp - df2_attn.comp with its products in packed FP16 (kernels/cuda/dflash2.cu attn_part_f16_kernel, upstream #11159): the Q,
+// K and V tiles and the probabilities as halves (~24 KiB of shared memory for 42.6), every thread at work in both products, the softmax and
+// the sums from tile to tile in FP32.  A short context is cut in chunks of 32 or 64 keys (128 past 1,024), so that it fills more workgroups;
+// df2_small.comp mode 7 merges whatever chunks there are.  Close results, not df2_attn.comp's bits: it only moves what is drafted.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int ring_slots, window, has_tag, causal;
+    uint64_t q, kring, vring, kblk, vblk, anchor_pos, part, tag, epoch;
+    int kv_heads, groups_per_kv;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer I64 { int64_t v[]; };
+
+#include "q8_1_quant.glsl"   // iq_expf: __expf
+
+const int HD = 128, ROWS = 8, CHUNK = 128;
+const int AS4 = 33;   // f16vec4 row stride of the Q / K / V tiles
+const float NEG_INF = -1.0 / 0.0;
+
+shared f16vec4 Qs[32 * AS4];
+shared f16vec4 Ks[32 * AS4];   // the K tile, then the V tile
+shared float16_t Ps[32 * 36];   // P[key][query]
+shared float Sc[32 * 33];
+shared float m_s[32], l_s[32], corr_s[32];
+shared uint kvalid[32];
+
+int g_s, g_lo, g_nctx, g_nkeys, g_kvh;
+
+vec4 fetch_one(int k, int d4, uint64_t ring, uint64_t blk) {
+    if (k < g_nctx) return V4(ring).v[((g_kvh * pc.ring_slots + (g_lo + k) % pc.ring_slots) * HD) / 4 + d4];
+    if (k < g_nkeys) return V4(blk).v[(((k - g_nctx) * pc.kv_heads + g_kvh) * HD) / 4 + d4];
+    return vec4(0.0);
+}
+
+void main() {
+    const int qgroup = int(gl_WorkGroupID.x), groups = int(gl_NumWorkGroups.x), chunk = int(gl_WorkGroupID.y), tid = int(gl_LocalInvocationIndex);
+    const int kvh = qgroup / pc.groups_per_kv;
+    const int s = I32(pc.anchor_pos).i[0];
+    const int window = pc.window;
+    const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
+    const int nctx = s - lo;
+    const int nkeys = nctx + ROWS;
+    const int eff = nkeys <= 512 ? 32 : nkeys <= 1024 ? 64 : CHUNK;
+    const int k_begin = chunk * eff;
+    g_s = s; g_lo = lo; g_nctx = nctx; g_nkeys = nkeys; g_kvh = kvh;
+    const int64_t ep = pc.has_tag != 0 ? (int64_t(I32(pc.epoch).i[0]) << 32) : 0l;
+    F32 part = F32(pc.part);
+    const int pbase = ((chunk * groups + qgroup) * 32) * 130;
+    if (k_begin >= nkeys) {   // workgroup-uniform
+        for (int i = tid; i < 32 * 130; i += 128) part.f[pbase + i] = (i % 130 == 0) ? NEG_INF : 0.0;
+        return;
+    }
+    const float scale = inversesqrt(float(HD));
+    for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128
+        const int a = i / (HD / 4), d4 = i % (HD / 4);
+        const int row = a >> 2, g = a & 3;
+        Qs[a * AS4 + d4] = f16vec4(V4(pc.q).v[((row * groups * 4 + qgroup * 4 + g) * HD) / 4 + d4] * scale);
+    }
+    if (tid < 32) { m_s[tid] = NEG_INF; l_s[tid] = 0.0; }
+    float O[4][8];
+    for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 8; ++j) O[i][j] = 0.0;
+    const int qg_pv = tid >> 4, dg_pv = tid & 15;
+    const int k_end = min(k_begin + eff, nkeys);
+    vec4 kreg[8], vreg[8];
+    for (int u = 0; u < 8; ++u) { const int i = tid + u * 128; kreg[u] = fetch_one(k_begin + i / (HD / 4), i % (HD / 4), pc.kring, pc.kblk); }
+    for (int k0 = k_begin; k0 < k_end; k0 += 32) {
+        barrier();
+        for (int u = 0; u < 8; ++u) { const int i = tid + u * 128; Ks[(i / (HD / 4)) * AS4 + i % (HD / 4)] = f16vec4(kreg[u]); }
+        if (tid < 32) {
+            const int k = k0 + tid;
+            kvalid[tid] = (pc.has_tag == 0 || k >= nctx || k >= nkeys) ? 1u
+                          : (I64(pc.tag).v[(lo + k) % pc.ring_slots] == (ep | int64_t(lo + k)) ? 1u : 0u);
+        }
+        for (int u = 0; u < 8; ++u) { const int i = tid + u * 128; vreg[u] = fetch_one(k0 + i / (HD / 4), i % (HD / 4), pc.vring, pc.vblk); }
+        barrier();
+        {   // S tile: 2 queries x 4 keys a thread
+            const int qg = tid >> 3, kg = tid & 7;
+            f16vec2 acc[2][4];
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 4; ++j) acc[i][j] = f16vec2(0.0);
+            for (int d4 = 0; d4 < HD / 4; ++d4) {
+                f16vec4 qv[2], kv[4];
+                for (int i = 0; i < 2; ++i) qv[i] = Qs[(qg * 2 + i) * AS4 + d4];
+                for (int j = 0; j < 4; ++j) kv[j] = Ks[(kg * 4 + j) * AS4 + d4];
+                for (int i = 0; i < 2; ++i)
+                    for (int j = 0; j < 4; ++j) {
+                        acc[i][j] = fma(qv[i].xy, kv[j].xy, acc[i][j]);
+                        acc[i][j] = fma(qv[i].zw, kv[j].zw, acc[i][j]);
+                    }
+            }
+            for (int i = 0; i < 2; ++i)
+                for (int j = 0; j < 4; ++j) {
+                    const int qi = qg * 2 + i, t = kg * 4 + j, k = k0 + t, row = qi >> 2;
+                    bool ok = k < nkeys;
+                    if (ok && k < nctx) ok = (lo + k) > (s + row - window) && kvalid[t] != 0u;
+                    else if (ok && pc.causal != 0) ok = k - nctx <= row;   // df2_block_key_visible
+                    Sc[qi * 33 + t] = ok ? float(acc[i][j].x) + float(acc[i][j].y) : NEG_INF;
+                }
+        }
+        barrier();
+        {   // online softmax: query tid / 4, 8 keys each, 4 lanes a query
+            const int qi = tid >> 2, sub = tid & 3;
+            float v[8];
+            float tmax = NEG_INF;
+            for (int u = 0; u < 8; ++u) { v[u] = Sc[qi * 33 + sub * 8 + u]; tmax = max(tmax, v[u]); }
+            tmax = max(tmax, subgroupShuffleXor(tmax, 1u));
+            tmax = max(tmax, subgroupShuffleXor(tmax, 2u));
+            const float m_old = m_s[qi];
+            const float mn = max(m_old, tmax);
+            const float corr = (m_old == NEG_INF) ? 0.0 : iq_expf(m_old - mn);
+            float psum = 0.0;
+            for (int u = 0; u < 8; ++u) {
+                const float p = v[u] == NEG_INF ? 0.0 : iq_expf(v[u] - mn);
+                Ps[(sub * 8 + u) * 36 + qi] = float16_t(p);
+                psum += p;
+            }
+            psum += subgroupShuffleXor(psum, 1u);
+            psum += subgroupShuffleXor(psum, 2u);
+            if (sub == 0) { l_s[qi] = fma(l_s[qi], corr, psum); m_s[qi] = mn; corr_s[qi] = corr; }
+        }
+        barrier();
+        for (int u = 0; u < 8; ++u) { const int i = tid + u * 128; Ks[(i / (HD / 4)) * AS4 + i % (HD / 4)] = f16vec4(vreg[u]); }
+        if (k0 + 32 < k_end)
+            for (int u = 0; u < 8; ++u) { const int i = tid + u * 128; kreg[u] = fetch_one(k0 + 32 + i / (HD / 4), i % (HD / 4), pc.kring, pc.kblk); }
+        barrier();
+        {
+            f16vec4 ot[4][2];
+            for (int i = 0; i < 4; ++i) { ot[i][0] = f16vec4(0.0); ot[i][1] = f16vec4(0.0); }
+            for (int t = 0; t < 32; ++t) {
+                const f16vec4 va = Ks[t * AS4 + dg_pv * 2], vb = Ks[t * AS4 + dg_pv * 2 + 1];
+                for (int i = 0; i < 4; ++i) {
+                    const f16vec2 p = f16vec2(Ps[t * 36 + qg_pv * 4 + i]);
+                    ot[i][0].xy = fma(p, va.xy, ot[i][0].xy);
+                    ot[i][0].zw = fma(p, va.zw, ot[i][0].zw);
+                    ot[i][1].xy = fma(p, vb.xy, ot[i][1].xy);
+                    ot[i][1].zw = fma(p, vb.zw, ot[i][1].zw);
+                }
+            }
+            for (int i = 0; i < 4; ++i) {
+                const float c = corr_s[qg_pv * 4 + i];
+                for (int j = 0; j < 8; ++j) O[i][j] = fma(O[i][j], c, float(ot[i][j >> 2][j & 3]));
+            }
+        }
+    }
+    barrier();
+    if (tid < 32) { part.f[pbase + tid * 130] = m_s[tid]; part.f[pbase + tid * 130 + 1] = l_s[tid]; }
+    for (int i = 0; i < 4; ++i) {
+        const int o = pbase + (qg_pv * 4 + i) * 130 + 2 + dg_pv * 8;
+        for (int j = 0; j < 8; ++j) part.f[o + j] = O[i][j];
+    }
+}
