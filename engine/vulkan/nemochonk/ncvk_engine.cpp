@@ -906,6 +906,17 @@ void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog
     const Tensor& te = T("tok_embeddings.weight");
     embed_rows(q, te.code, te.dev, ids_d, emb, n, D);
     if (te.fwht) fwht128(q, emb, static_cast<size_t>(n) * (D / 128));
+    if (img_on) {
+        const size_t have = img_rows.size() / static_cast<size_t>(D);
+        for (int t = 0; t < n;) {
+            if (ids[t] != kImgToken || img_next >= have) { ++t; continue; }
+            int e = t;
+            while (e < n && ids[e] == kImgToken && img_next + static_cast<size_t>(e - t) < have) ++e;
+            q.memcpy(emb + static_cast<size_t>(t) * D, img_rows.data() + img_next * static_cast<size_t>(D), static_cast<size_t>(e - t) * D * 4);
+            img_next += static_cast<size_t>(e - t);
+            t = e;
+        }
+    }
     spread3(q, emb, cur, n, D);
     static const bool trace = std::getenv("NCVK_TRACE") != nullptr;
     if (trace) trace_state(*this, -1, n, "embed");

@@ -172,3 +172,6 @@
 #include "nc_g1q_m8_r1_spv.h"
 #include "nc_g1q_m8_r2_spv.h"
 #include "nc_g1q_m8_r4_spv.h"
+#include "nc_vis_el_spv.h"
+#include "nc_vis_attn_spv.h"
+#include "nc_vis_attn_d2_spv.h"

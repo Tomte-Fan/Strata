@@ -2,7 +2,7 @@
 # Mesa RADV, a port of the SYCL engine (engine/src/nemochonk/sycl/ncsy).  Built when STRATA_VK_NEMOCHONK is ON; the `strata` binary and
 # its runtime are not touched (this program links its own build of src/gpu/runtime.cpp, with the nc shaders registered and the 8- / 16-bit
 # storage features on).
-set(_nc_shaders nc_s8r nc_bf16m1 nc_grouped nc_fwht nc_multi nc_moe_prep nc_elem nc_norm nc_embed nc_gdp nc_dsa_attn nc_dsa_dec nc_dsa_idx nc_route nc_copy nc_multi2 nc_moe_vprep nc_mtp)
+set(_nc_shaders nc_s8r nc_bf16m1 nc_grouped nc_fwht nc_multi nc_moe_prep nc_elem nc_norm nc_embed nc_gdp nc_dsa_attn nc_dsa_dec nc_dsa_idx nc_route nc_copy nc_multi2 nc_moe_vprep nc_mtp nc_vis_el)
 set(_nc_gemv_codes 2 3 4 5 6 7 8 9 16 17)
 set(_nc_gen "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(_nc_common "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nc_common.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/shaders/nc_mm_fetch.glsl")
@@ -88,6 +88,9 @@ foreach(m 2 3 4 5 6 7 8)
     _nc_shader(nc_g1q_m${m}_r${r} nc_gemv1q "-DGM=${m};-DGR=${r}")
   endforeach()
 endforeach()
+# the picture encoder's attention, its scores in FP16 pairs on a card with VK_VALVE_shader_mixed_float_dot_product
+_nc_shader(nc_vis_attn nc_vis_attn "-DD2=0")
+_nc_shader(nc_vis_attn_d2 nc_vis_attn "-DD2=1")
 add_custom_target(ncvk_shader_headers DEPENDS ${_nc_hdrs})
 
 find_package(Threads REQUIRED)
@@ -109,9 +112,10 @@ add_library(ncvk_zstd STATIC
 target_include_directories(ncvk_zstd PUBLIC ${_zd} ${_zd}/common ${_zd}/decompress)
 target_compile_definitions(ncvk_zstd PRIVATE ZSTD_DISABLE_ASM=1)
 
-add_executable(strata-nemochonk ncvk_main.cpp ncvk_engine.cpp ncvk_moe.cpp ncvk_kernels.cpp ncvk_serve.cpp ncvk_spec.cpp ncvk_spec_cmd.cpp ncvk_mtp.cpp
+add_executable(strata-nemochonk ncvk_main.cpp ncvk_engine.cpp ncvk_moe.cpp ncvk_kernels.cpp ncvk_serve.cpp ncvk_spec.cpp ncvk_spec_cmd.cpp ncvk_mtp.cpp ncvk_vision.cpp ncvk_vision_gpu.cpp
+               ${STRATA_ROOT}/src/nemochonk/ncx/ncx_vision_cpu.cpp ${STRATA_ROOT}/src/nemochonk/ncx/ncx_vision_img.cpp
                ${STRATA_ROOT}/src/nemochonk/ncx/ncx_pack.cpp)
-target_include_directories(strata-nemochonk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${STRATA_ROOT}/src/nemochonk/ncx)
+target_include_directories(strata-nemochonk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${STRATA_ROOT}/src/nemochonk/ncx ${STRATA_ROOT}/third_party/stb)
 target_link_libraries(strata-nemochonk PRIVATE strata_gpu_vulkan_nc ncvk_zstd)
 set_target_properties(strata-nemochonk PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 # --version says the engine version of the repo (engine/CMakeLists.txt, read as STRATA_VERSION one folder up), as the strata program does
