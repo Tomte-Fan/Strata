@@ -139,6 +139,21 @@ def _reads_strata(exe: Path, folder: Path, shape: str | None) -> bool:
     return done.returncode == 0 and ((done.stdout or "").strip().splitlines() or [""])[0].strip() == "supported"
 
 
+def _nemochonk_features(exe: Path, folder: Path) -> list[str]:
+    """What an AMD Vulkan NemoChonk build says it can do beyond the first one (`strata-nemochonk --features`, one word a line): the words Control knows, today
+    nemochonk_family.VULKAN_PICTURES_FEATURE.  [] for a build that does not know the flag."""
+    from strata_control import nemochonk_family
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    env["LD_LIBRARY_PATH"] = str(folder) + os.pathsep + env.get("LD_LIBRARY_PATH", "")
+    try:
+        done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=ADD_TIMEOUT_S, env=env, cwd=str(folder))
+    except (OSError, subprocess.SubprocessError):
+        return []
+    said = (done.stdout or "").split() if done.returncode == 0 else []
+    return [word for word in (nemochonk_family.VULKAN_PICTURES_FEATURE,) if word in said]
+
+
 def _build_record(folder: Path) -> dict:
     try:
         data = json.loads((folder / "BUILD.json").read_text(encoding="utf-8-sig"))
@@ -225,6 +240,9 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
         component_id, base = ec.COMPONENT_ID, Path(root)
     # the word a released q4_lite package of these families declares (package_engine.MAIN_ROUTE_FEATURE): setup installs a .strata tier only for an engine that has it
     features = ["strata_on_main"] if family in ("cuda", "hip", "sycl", "vulkan") and _reads_strata(exe, folder, shape) else []
+    reads_strata = bool(features)
+    if family == "vulkan" and shape == "nemochonk":
+        features = _nemochonk_features(exe, folder)
     name = f"{version}-{target}-{family}{LOCAL_SUFFIX}"
     engines = ec.engine_dir(base)
     final = engines / name
@@ -242,7 +260,7 @@ def add_build(root: Path, folder: Path, *, backend: str | None = None, detected:
                     "backend": family, "archs": archs, "min_driver": {}, "build_id": "local:" + str(build.get("source") or "unknown"),
                     "min_runtime": None, "entrypoint": exe.name, "files": entries, "signature": None, "local": True,
                     "notes": "built on this computer (strata components add-build); not signed by Strata", **({"features": features} if features else {}),
-                    **({"reads_strata": True} if features and family == "vulkan" else {})}
+                    **({"reads_strata": True} if reads_strata and family == "vulkan" else {})}
         (staging / ec.MANIFEST).write_text(json.dumps(manifest, indent=1) + "\n", encoding="utf-8")
         component = ec.read_manifest(staging, component_id)
         ec.verify(component, full=True)
