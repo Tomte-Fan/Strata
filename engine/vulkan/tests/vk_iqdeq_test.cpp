@@ -1,7 +1,8 @@
 // engine/vulkan/tests/vk_iqdeq_test.cpp - the prompt path's IQ test: an IQ pack's expert blocks to FP16 (src/engine/
 // iq_dequant_f16.cpp over shaders/pf_iq_dequant.comp).
 //
-// The reference is LLAMA.CPP'S OWN dequantize_row_iq2_s / iq3_xxs / iq3_s / iq4_nl / iq4_xs / q2_0 transcribed
+// The reference is LLAMA.CPP'S OWN dequantize_row_iq2_s / iq3_xxs / iq3_s / iq4_nl / iq4_xs / q2_0 / q4_K / q5_K / q6_K
+// transcribed (the K-quants in the CUDA's arithmetic order, see ref_q45_k)
 // here (ggml/src/ggml-quants.c), not the CUDA kernel the shader was written from: two independent
 // transcriptions of one format is what catches a shared misreading, and the pair has to agree bitwise on
 // every value.
@@ -191,11 +192,79 @@ void ref_q2_0(const uint8_t* x, float* out) {   // dequantize_row_q2_0: four 64-
     }
 }
 
+// the K-quants of Unsloth's UD files (dequantize_row_q4_K / _q5_K / _q6_K), with the CUDA's arithmetic order
+// (iq_kernels.cu dq_q4_k / dq_q5_k: d1 * q - m1 contracted to one fma; dq_q6_k: (d * sc) * q)
+int k4(const uint8_t* s, int j, bool m) {   // get_scale_min_k4
+    if (j < 4) return s[j + (m ? 4 : 0)] & 63;
+    return m ? ((s[j + 4] >> 4) | ((s[j] >> 6) << 4)) : ((s[j + 4] & 0xF) | ((s[j - 4] >> 6) << 4));
+}
+void ref_q45_k(const uint8_t* x, float* out, bool q5) {
+    const float d = f16v(x), dmin = f16v(x + 2);
+    const uint8_t* qh = x + 16;
+    const uint8_t* ql = x + (q5 ? 48 : 16);
+    for (int il = 0; il < 4; ++il)
+        for (int hi = 0; hi < 2; ++hi) {
+            const int sub = 2 * il + hi;
+            const float d1 = d * float(k4(x + 4, sub, false)), m1 = dmin * float(k4(x + 4, sub, true));
+            for (int l = 0; l < 32; ++l) {
+                int q = hi ? (ql[32 * il + l] >> 4) : (ql[32 * il + l] & 0xF);
+                if (q5 && (qh[l] & (1 << sub))) q += 16;
+                out[64 * il + 32 * hi + l] = std::fma(d1, float(q), -m1);
+            }
+        }
+}
+void ref_q6_k(const uint8_t* x, float* out) {
+    const float d = f16v(x + 208);
+    for (int ip = 0; ip < 2; ++ip)
+        for (int il = 0; il < 32; ++il) {
+            const uint8_t* ql = x + 64 * ip + il;
+            const uint8_t qh = x[128 + 32 * ip + il];
+            const int8_t* sc = reinterpret_cast<const int8_t*>(x + 192 + 8 * ip + il / 16);
+            float* y = out + 128 * ip + il;
+            y[0] = d * float(sc[0]) * float(int((ql[0] & 0xF) | (((qh >> 0) & 3) << 4)) - 32);
+            y[32] = d * float(sc[2]) * float(int((ql[32] & 0xF) | (((qh >> 2) & 3) << 4)) - 32);
+            y[64] = d * float(sc[4]) * float(int((ql[0] >> 4) | (((qh >> 4) & 3) << 4)) - 32);
+            y[96] = d * float(sc[6]) * float(int((ql[32] >> 4) | (((qh >> 6) & 3) << 4)) - 32);
+        }
+}
+
+void ref_q2_k(const uint8_t* x, float* out) {   // dq_q2_k: dl * q - ml, contracted
+    const float d = f16v(x + 80), dmin = f16v(x + 82);
+    for (int n = 0; n < 2; ++n)
+        for (int j = 0; j < 4; ++j)
+            for (int l = 0; l < 32; ++l) {
+                const uint8_t sc = x[8 * n + 2 * j + l / 16];
+                const int q = (x[16 + 32 * n + l] >> (2 * j)) & 3;
+                out[128 * n + 32 * j + l] = std::fma(d * float(sc & 0xF), float(q), -(dmin * float(sc >> 4)));
+            }
+}
+void ref_q3_k(const uint8_t* x, float* out) {   // dq_q3_k: (d * (us - 32)) * (q - (hbit ? 0 : 4))
+    const uint8_t* s = x + 96;
+    for (int n = 0; n < 2; ++n)
+        for (int j = 0; j < 4; ++j)
+            for (int l = 0; l < 32; ++l) {
+                const int is = 8 * n + 2 * j + l / 16;
+                const int us = is < 4  ? ((s[is] & 0xF) | ((s[is + 8] & 3) << 4)) :
+                               is < 8  ? ((s[is] & 0xF) | (((s[is + 4] >> 2) & 3) << 4)) :
+                               is < 12 ? ((s[is - 8] >> 4) | (((s[is] >> 4) & 3) << 4)) :
+                                         ((s[is - 8] >> 4) | (((s[is - 4] >> 6) & 3) << 4));
+                const int q = ((x[32 + 32 * n + l] >> (2 * j)) & 3) - ((x[l] & (1 << (4 * n + j))) ? 0 : 4);
+                out[128 * n + 32 * j + l] = (f16v(x + 108) * float(us - 32)) * float(q);
+            }
+}
+
+size_t sb_bytes(int type);
+
 void reference(int type, const uint8_t* blob, int64_t nsb, float* out) {
     for (int64_t i = 0; i < nsb; ++i) {
-        const uint8_t* b = blob + i * (type == 22 ? 82 : type == 18 ? 98 : type == 21 ? 110 : type == 42 ? 72 : type == 20 ? 144 : 136);
+        const uint8_t* b = blob + i * sb_bytes(type);
         float* y = out + i * QK;
         switch (type) {
+            case 12: ref_q45_k(b, y, false); break;
+            case 13: ref_q45_k(b, y, true); break;
+            case 14: ref_q6_k(b, y); break;
+            case 10: ref_q2_k(b, y); break;
+            case 11: ref_q3_k(b, y); break;
             case 22: ref_iq2_s(b, y); break;
             case 18: ref_iq3_xxs(b, y); break;
             case 21: ref_iq3_s(b, y); break;
@@ -207,10 +276,38 @@ void reference(int type, const uint8_t* blob, int64_t nsb, float* out) {
 }
 
 size_t sb_bytes(int type) {
-    return type == 22 ? 82 : type == 18 ? 98 : type == 21 ? 110 : type == 42 ? 72 : type == 20 ? 144 : 136;
+    return type == 12 ? 144 : type == 13 ? 176 : type == 14 ? 210 : type == 10 ? 84 : type == 11 ? 110 :
+           type == 22 ? 82 : type == 18 ? 98 : type == 21 ? 110 : type == 42 ? 72 : type == 20 ? 144 : 136;
+}
+// a superblock of random bytes with its scales finite (Q4_K / Q5_K: d and dmin; Q6_K: d at 208)
+void fill_sb(int type, uint8_t* b) {
+    fill_block(b, sb_bytes(type), true);
+    if (type == 12 || type == 13) {
+        const uint16_t h = strata::kernels::f16_from_f32(0.0005f + float(rnd8()) / 255.0f * 0.005f);
+        b[2] = uint8_t(h & 0xFFu);
+        b[3] = uint8_t(h >> 8);
+    }
+    if (type == 10 || type == 11) {   // Q2_K: d@80, dmin@82; Q3_K: d@108
+        const size_t at = type == 10 ? 80 : 108;
+        for (size_t k = 0; k < (type == 10 ? 2u : 1u); ++k) {
+            const uint16_t h = strata::kernels::f16_from_f32(0.0005f + float(rnd8()) / 255.0f * 0.005f);
+            b[at + 2 * k] = uint8_t(h & 0xFFu);
+            b[at + 2 * k + 1] = uint8_t(h >> 8);
+        }
+    }
+    if (type == 14) {
+        const uint16_t h = strata::kernels::f16_from_f32(0.0005f + float(rnd8()) / 255.0f * 0.005f);
+        b[208] = uint8_t(h & 0xFFu);
+        b[209] = uint8_t(h >> 8);
+    }
 }
 const char* type_name(int t) {
     switch (t) {
+        case 12: return "Q4_K";
+        case 13: return "Q5_K";
+        case 14: return "Q6_K";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
         case 18: return "IQ3_XXS";
         case 20: return "IQ4_NL";
         case 21: return "IQ3_S";
@@ -248,9 +345,9 @@ int main() {
     const size_t nval = size_t(nsb) * QK;
 
     // ---- flat: the down role
-    for (int type : {18, 20, 21, 22, 23, 42}) {
+    for (int type : {18, 20, 21, 22, 23, 42, 12, 13, 14, 10, 11}) {
         std::vector<uint8_t> blob(size_t(nsb) * sb_bytes(type));
-        for (int64_t i = 0; i < nsb; ++i) fill_block(blob.data() + i * sb_bytes(type), sb_bytes(type), true);
+        for (int64_t i = 0; i < nsb; ++i) fill_sb(type, blob.data() + i * sb_bytes(type));
         std::vector<float> want(nval);
         reference(type, blob.data(), nsb, want.data());
 
@@ -316,15 +413,15 @@ int main() {
     }
 
     // ---- gate/up: the interleaved rows, with the two-scale tail
-    for (int type : {18, 20, 21, 22, 23, 42}) {
+    for (int type : {18, 20, 21, 22, 23, 42, 12, 13, 14, 10, 11}) {
         const int64_t rows = 3, n_embd = 512;   // 2 superblocks a row
         const int64_t per_row = n_embd / 256;
         std::vector<uint8_t> gate(size_t(rows * per_row) * sb_bytes(type)), up(gate.size());
         for (auto& b : gate) b = rnd8();
         for (auto& b : up) b = rnd8();
         for (int64_t i = 0; i < rows * per_row; ++i) {
-            fill_block(gate.data() + i * sb_bytes(type), sb_bytes(type), true);
-            fill_block(up.data() + i * sb_bytes(type), sb_bytes(type), true);
+            fill_sb(type, gate.data() + i * sb_bytes(type));
+            fill_sb(type, up.data() + i * sb_bytes(type));
         }
         std::vector<float> wgate(size_t(rows * per_row) * QK), wup(wgate.size());
         reference(type, gate.data(), rows * per_row, wgate.data());

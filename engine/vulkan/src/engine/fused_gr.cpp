@@ -93,7 +93,7 @@ struct PcFgr {
     uint32_t sN, sHC, sLR, pad1;
 };
 static_assert(sizeof(PcFgr) == 128, "fused_gr_read.comp's push block");
-static_assert(N == 2560 && HC == 4 && LR == 320, "fused_gr_read.comp is compiled for this geometry");
+static_assert(HC == 4 && N % 256 == 0 && LR % 8 == 0, "fused_gr_read.comp: 4 streams, whole 256-thread blocks over N, 8 rows a down block");
 
 }  // namespace
 
@@ -316,7 +316,8 @@ struct PcQ8 {
 };
 static_assert(sizeof(PcQ8) == 128, "gr_q8.comp's push block");
 
-constexpr int Q8_NKC = 16, Q8_PR = LR + HC;
+constexpr int q8_chunk_cols(int n) { int best = 128; for (int k = 128; k <= 1024; k += 128) if (n % k == 0) best = k; return best; }   // gr_q8.comp's KC
+constexpr int Q8_NKC = HC * N / q8_chunk_cols(N), Q8_PR = LR + HC;   // 16 chunks on Flash-Next, 8 on q4_lite
 // part [T][16][PR], ssg [T][16], then the mid pass's lo [T][LR] and rs [T][HC]
 uint64_t q8_scratch_bytes(int n_tok) { return uint64_t(n_tok) * (uint64_t(Q8_NKC) * Q8_PR + Q8_NKC + LR + HC) * 4; }
 

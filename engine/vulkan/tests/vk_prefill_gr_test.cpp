@@ -22,6 +22,7 @@
 #include <cstring>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -58,7 +59,9 @@ static int g_checks = 0;
 
 namespace {
 
-constexpr int N = 2560, HC = 4, D = N * HC, LR = 320;
+// the compiled model shape (Flash-Next 2560 / 4 / 320, q4_lite 2048 / 4 / 256): the kernels are built for it
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc, D = N * HC,
+              LR = (int) strata::core::kCompiledGeometry.hc_lr;
 
 uint32_t g_seed = 3;
 uint32_t rnd() {

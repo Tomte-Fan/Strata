@@ -40,7 +40,7 @@ using namespace strata::gpu::vulkan;
 constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;   // 2560
 constexpr int HC = (int) strata::core::kCompiledGeometry.hc;      // 4
 constexpr int D = N * HC;                                        // 10240
-constexpr int LR = 320;                                          // hc_lr
+constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;   // 320
 
 Pipeline module_pipe(const char* name) {
     static std::map<std::string, Pipeline> cache;
@@ -231,8 +231,12 @@ void gr_mix_r_first_form(const float* R, const float* rs, const float* w_norm, c
 
 // kernels.cu:2935 (F-2: the write and the next half's norm over the rows just written)
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
-                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img) {
+                      float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img, bool r16) {
     if (T <= 0) return;
+    if (r16) {
+        std::fprintf(stderr, "prefill/gr_write_norm_rs: the scaled FP16 residual (r16, STRATA_PF_R16) is CUDA's and is not ported\n");
+        std::exit(1);
+    }
     if (f16img) {
         std::fprintf(stderr, "prefill/gr_write_norm_rs: the FP16 activation image (f16img) is gfx103x's prompt path "
                              "and is not ported\n");

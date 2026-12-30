@@ -36,6 +36,20 @@ shared uint iq_gsh[IQ_GRID_SHARED];
 #define IQG_2S(i) iq_gsh[(i)]
 #define IQG_3XXS(i) iq_gsh[(i)]
 #define IQG_3S(i) iq_gsh[(i)]
+#define IQG_2XXS(i) iq_gsh[(i)]
+#define IQG_2XS(i) iq_gsh[(i)]
+#define IQG_1S(i) iq_gsh[(i)]
+// iq_stage_grid: the running format's codebook into iq_gsh[0..] (IQ3_S also its sign-byte masks), a staging loop of the
+// includer calls it with its thread id and count, then a barrier; any other format stages nothing
+void iq_stage_iq3s_masks(uint tid, uint nthreads);
+void iq_stage_grid(int fmt, uint tid, uint nthreads) {
+    if (fmt == 22) for (uint i = tid; i < 2048u; i += nthreads) iq_gsh[i] = IQ_IQ2S_GRID[i];
+    else if (fmt == 21) { for (uint i = tid; i < 512u; i += nthreads) iq_gsh[i] = IQ_IQ3S_GRID[i]; iq_stage_iq3s_masks(tid, nthreads); }
+    else if (fmt == 18) for (uint i = tid; i < 256u; i += nthreads) iq_gsh[i] = IQ_IQ3XXS_GRID[i];
+    else if (fmt == 16) for (uint i = tid; i < 512u; i += nthreads) iq_gsh[i] = IQ_IQ2XXS_GRID[i];
+    else if (fmt == 17) for (uint i = tid; i < 1024u; i += nthreads) iq_gsh[i] = IQ_IQ2XS_GRID[i];
+    else if (fmt == 19 || fmt == 29) for (uint i = tid; i < 2048u; i += nthreads) iq_gsh[i] = IQ_IQ1S_GRID_GPU[i];
+}
 // stage_iq3s_masks: after the IQ3_S codebook (words 0..511), the byte masks of a sign byte's bits 0-3 (512 + u) and
 // 4-7 (768 + u) - a staging loop of the includer calls it with its thread id and count
 void iq_stage_iq3s_masks(uint tid, uint nthreads) {
@@ -53,6 +67,9 @@ void iq_stage_iq3s_masks(uint tid, uint nthreads) {
 #define IQG_2S(i) IQ_IQ2S_GRID[(i)]
 #define IQG_3XXS(i) IQ_IQ3XXS_GRID[(i)]
 #define IQG_3S(i) IQ_IQ3S_GRID[(i)]
+#define IQG_2XXS(i) IQ_IQ2XXS_GRID[(i)]
+#define IQG_2XS(i) IQ_IQ2XS_GRID[(i)]
+#define IQG_1S(i) IQ_IQ1S_GRID_GPU[(i)]
 #endif
 
 
@@ -579,6 +596,180 @@ float dot_q6_k(IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
     return r;
 }
 
+// ---- ISTA-DASLab's GSQ-RCO files: IQ2_XXS, IQ2_XS, IQ1_S, IQ1_M (iq_kernels.cu:164 / 200 / 341 / 367) --------
+// vec_dot_iq2_xxs_q8_1: 66 B blocks (d@0, qs[32] u16 @2), 8 calls of 32 values (iqs 0, 2, .. 14): 4 grid points of 8 from
+// the bytes of word iqs, 7 sign bits a point and a 4-bit scale from word iqs + 1.  The integer tail (sumi * ls) / 8 truncates.
+float dot_iq2_xxs(IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
+    const uint wb = wrow + uint(kbx) * 66u;
+    const uint yb = ybase + uint(kbx) * 288u + uint(iqs / 2) * 36u;
+    const uint q2 = iq_rd(w, wb + 2u + 4u * uint(iqs)), aux32 = iq_rd(w, wb + 2u + 4u * uint(iqs + 1));
+    uint yu[8];
+    iq_ry8(y, yb, yu);
+    int sumi = 0;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint gi = byteat(q2, k);
+        const uint signs = unpack_ksigns((aux32 >> (7u * k)) & 0x7Fu);
+        const int s0 = vcmpne4(signs & 0x08040201u), s1 = vcmpne4(signs & 0x80402010u);
+        sumi = dp4a(vsub4(int(IQG_2XXS(2u * gi)) ^ s0, s0), int(yu[2u * k]), sumi);
+        sumi = dp4a(vsub4(int(IQG_2XXS(2u * gi + 1u)) ^ s1, s1), int(yu[2u * k + 1u]), sumi);
+    }
+    const int ls = int((aux32 >> 27u) | 1u);
+    sumi = (sumi * ls) / 8;
+    const float dd = unpack_f16(iq_rd(w, wb) & 0xFFFFu) * unpack_f16(iq_ry(y, yb) & 0xFFFFu);
+    precise const float r = dd * float(sumi);
+    return r;
+}
+
+// vec_dot_iq2_xs_q8_1: 74 B blocks (d@0, qs[32] u16 @2, scales[8] @66), 8 calls of 32 values: 4 u16s, 9-bit grid index and
+// 7 sign bits each; a 4-bit scale per 16 values, the tail (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4.
+float dot_iq2_xs(IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
+    const uint wb = wrow + uint(kbx) * 74u;
+    const uint yb = ybase + uint(kbx) * 288u + uint(iqs / 2) * 36u;
+    const uint qa = iq_rd(w, wb + 2u + 4u * uint(iqs)), qb = iq_rd(w, wb + 6u + 4u * uint(iqs));
+    const uint sc = iq_u8(w, wb + 66u + uint(iqs / 2));
+    uint yu[8];
+    iq_ry8(y, yb, yu);
+    int sumi0 = 0, sumi1 = 0;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint q = ((k < 2u ? qa : qb) >> (16u * (k & 1u))) & 0xFFFFu;
+        const uint gi = q & 0x1FFu;
+        const uint signs = unpack_ksigns(q >> 9u);
+        const int s0 = vcmpne4(signs & 0x08040201u), s1 = vcmpne4(signs & 0x80402010u);
+        const int gl = vsub4(int(IQG_2XS(2u * gi)) ^ s0, s0), gh = vsub4(int(IQG_2XS(2u * gi + 1u)) ^ s1, s1);
+        if (k < 2u) sumi0 = dp4a(gh, int(yu[2u * k + 1u]), dp4a(gl, int(yu[2u * k]), sumi0));
+        else sumi1 = dp4a(gh, int(yu[2u * k + 1u]), dp4a(gl, int(yu[2u * k]), sumi1));
+    }
+    const int sumi = (sumi0 * int(sc & 0xFu) + sumi1 * int(sc >> 4u) + (sumi0 + sumi1) / 2) / 4;
+    const float dd = unpack_f16(iq_rd(w, wb) & 0xFFFFu) * unpack_f16(iq_ry(y, yb) & 0xFFFFu);
+    precise const float r = dd * float(sumi);
+    return r;
+}
+
+// iq1s_grid_gpu's point: value + 1 of its 8 values in 4-bit fields, values 0..3 the low nibbles of the bytes, 4..7 the high
+// vec_dot_iq1_s_q8_1: 50 B blocks (d@0, qs[32] @2, qh[8] u16 @34), 8 calls of 32 values (iqs 0..7, y block iqs): 4 points,
+// an 11-bit index each (qs byte + 3 bits of qh), qh's bits 12-14 the scale and bit 15 the delta's sign:
+// d * d8 * sc * (sumi + delta * sumy), the sum contracted (fma), the products in source order.
+float dot_iq1_s(IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
+    const uint wb = wrow + uint(kbx) * 50u;
+    const uint yb = ybase + uint(kbx) * 288u + uint(iqs) * 36u;
+    const uint qs = iq_rd(w, wb + 2u + 4u * uint(iqs)), qh = iq_rd(w, wb + 34u + 2u * uint(iqs)) & 0xFFFFu;
+    uint yu[8];
+    iq_ry8(y, yb, yu);
+    int sumi = 0, sumy = 0;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint g = IQG_1S(byteat(qs, k) | (((qh >> (3u * k)) & 7u) << 8u));
+        sumi = dp4a(int(g & 0x0F0F0F0Fu), int(yu[2u * k]), sumi);
+        sumi = dp4a(int((g >> 4u) & 0x0F0F0F0Fu), int(yu[2u * k + 1u]), sumi);
+        sumy = dp4a(int(yu[2u * k]), 0x01010101, sumy);
+        sumy = dp4a(int(yu[2u * k + 1u]), 0x01010101, sumy);
+    }
+    const float delta = (qh & 0x8000u) != 0u ? -1.125 : -0.875;   // -1 -+ IQ1S_DELTA (1/8): exact
+    const int sc = 2 * int((qh >> 12u) & 7u) + 1;
+    precise const float dd = unpack_f16(iq_rd(w, wb) & 0xFFFFu) * unpack_f16(iq_ry(y, yb) & 0xFFFFu);
+    precise const float ds = dd * float(sc);
+    precise const float t = fma(delta, float(sumy), float(sumi));
+    precise const float r = ds * t;
+    return r;
+}
+
+// vec_dot_iq1_m_q8_1: 56 B blocks (qs[32] @0, qh[16] @32, scales[8] @48; d is the top nibbles of the 4 scale u16s),
+// 8 calls of 32 values (y block iqs): a 3-bit scale per 16 values, a delta sign per 8 (point).  Per half
+// sumf += delta * sumy contracted, then d * ((sumi0 + sumf0) * sc0 + (sumi1 + sumf1) * sc1), the first product fused
+// into the sum.
+float dot_iq1_m(IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
+    const uint wb = wrow + uint(kbx) * 56u;
+    const uint yb = ybase + uint(kbx) * 288u + uint(iqs) * 36u;
+    const uint qs = iq_rd(w, wb + 4u * uint(iqs)), qh = iq_rd(w, wb + 32u + 2u * uint(iqs)) & 0xFFFFu;
+    uint yu[8];
+    iq_ry8(y, yb, yu);
+    int si0 = 0, si1 = 0;
+    float sf0 = 0.0, sf1 = 0.0;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint qhl = (qh >> (4u * k)) & 0xFu;   // qh[2 iqs + k / 2] >> 4 (k % 2)
+        const uint g = IQG_1S(byteat(qs, k) | ((qhl & 7u) << 8u));
+        int s = 0;
+        s = dp4a(int(g & 0x0F0F0F0Fu), int(yu[2u * k]), s);
+        s = dp4a(int((g >> 4u) & 0x0F0F0F0Fu), int(yu[2u * k + 1u]), s);
+        int sy = 0;
+        sy = dp4a(int(yu[2u * k]), 0x01010101, sy);
+        sy = dp4a(int(yu[2u * k + 1u]), 0x01010101, sy);
+        const float delta = (qhl & 8u) != 0u ? -1.125 : -0.875;   // -1 + IQ1M_DELTA - 2 IQ1M_DELTA bit: exact
+        if (k < 2u) { si0 = si0 + s; precise const float f = fma(delta, float(sy), sf0); sf0 = f; }
+        else { si1 = si1 + s; precise const float f = fma(delta, float(sy), sf1); sf1 = f; }
+    }
+    const uint s01 = iq_rd(w, wb + 48u), s23 = iq_rd(w, wb + 52u);   // sc[0] | sc[1] << 16, sc[2] | sc[3] << 16
+    const uint sb = ((s01 & 0xFFFFu) >> 12u) | ((s01 >> 24u) & 0x00F0u) | (((s23 & 0xFFFFu) >> 4u) & 0x0F00u) | ((s23 >> 16u) & 0xF000u);
+    const uint tmp = (iqs < 4 ? s01 : s23) >> (16u * (uint(iqs / 2) & 1u) + 6u * uint(iqs % 2));
+    const int sc0 = 2 * int(tmp & 7u) + 1, sc1 = 2 * int((tmp >> 3u) & 7u) + 1;
+    precise const float dd = unpack_f16(sb) * unpack_f16(iq_ry(y, yb) & 0xFFFFu);
+    precise const float a = float(si0) + sf0;
+    precise const float b = float(si1) + sf1;
+    precise const float t = fma(a, float(sc0), b * float(sc1));
+    precise const float r = dd * t;
+    return r;
+}
+
+// vec_dot_q2_K_q8_1 (iq_kernels.cu:704; ISTA-DASLab's K-quant GGUFs): 84 B blocks (scales[16]@0, qs[64]@16, d@80,
+// dmin@82), 8 calls of 32 values, call iqs reading y block iqs.  Sub-block halves of 16 values carry a 4-bit scale and
+// a 4-bit min.  The tail d8 * (d * sumi - dmin * sumu) written fused as hipcc / nvcc contract it (the first product into the fma).
+float dot_q2_k(IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
+    const uint wb = wrow + uint(kbx) * 84u;
+    const uint yb = ybase + uint(kbx) * 288u + uint(iqs) * 36u;
+    const uint q = wb + 16u + 32u * uint(iqs >> 2), shift = 2u * uint(iqs & 3);
+    int sumi0 = 0, sumu0 = 0, sumi1 = 0, sumu1 = 0;
+    for (uint k = 0u; k < 4u; ++k) {
+        const int q0 = int((iq_rd(w, q + 4u * k) >> shift) & 0x03030303u);
+        const int q1 = int((iq_rd(w, q + 16u + 4u * k) >> shift) & 0x03030303u);
+        const int u0 = int(iq_ry(y, yb + 4u + 4u * k)), u1 = int(iq_ry(y, yb + 20u + 4u * k));
+        sumi0 = dp4a(q0, u0, sumi0);
+        sumu0 = dp4a(0x01010101, u0, sumu0);
+        sumi1 = dp4a(q1, u1, sumi1);
+        sumu1 = dp4a(0x01010101, u1, sumu1);
+    }
+    const uint sc = iq_rd(w, wb + 2u * uint(iqs)) & 0xFFFFu;   // scales[2 iqs], scales[2 iqs + 1]
+    const int sumi = sumi0 * int(sc & 0xFu) + sumi1 * int((sc >> 8u) & 0xFu);
+    const int sumu = sumu0 * int((sc >> 4u) & 0xFu) + sumu1 * int(sc >> 12u);
+    const uint dm = iq_rd(w, wb + 80u);
+    // d8 * fma(d, sumi, -(dmin * sumu)) computed as (-d8) * fma(-d, sumi, dmin * sumu): the same bits (round to nearest is
+    // symmetric), with -d and -d8 made by flipping the halves' sign bits before the conversion.  Written with the negated
+    // addend, RADV split the fma into a product and a subtraction (glslang leaves GLSL fma() undecorated, so the driver
+    // may): vk_grouped_test found 10 of 12 Q2_K checks off by up to 4096 ulp against the fused tail.
+    const float nd8 = unpack_f16((iq_ry(y, yb) & 0xFFFFu) ^ 0x8000u);
+    precise const float mu = unpack_f16(dm >> 16u) * float(sumu);
+    precise const float nt = fma(unpack_f16((dm & 0xFFFFu) ^ 0x8000u), float(sumi), mu);
+    precise const float r = nd8 * nt;
+    return r;
+}
+
+// q3_k_scale_at (iq_kernels.cu): sub-block is's 6-bit scale of the 12 bytes at s, minus 32
+int q3k_scale(IQ w, uint s, uint is) {
+    const uint us = is < 4u  ? ((iq_u8(w, s + is) & 0xFu) | ((iq_u8(w, s + is + 8u) & 3u) << 4u)) :
+                    is < 8u  ? ((iq_u8(w, s + is) & 0xFu) | (((iq_u8(w, s + is + 4u) >> 2u) & 3u) << 4u)) :
+                    is < 12u ? ((iq_u8(w, s + is - 8u) >> 4u) | (((iq_u8(w, s + is) >> 4u) & 3u) << 4u)) :
+                               ((iq_u8(w, s + is - 8u) >> 4u) | (((iq_u8(w, s + is - 4u) >> 6u) & 3u) << 4u));
+    return int(us) - 32;
+}
+// vec_dot_q3_K_q8_1 (iq_kernels.cu:735): 110 B blocks (hmask[32]@0, qs[64]@32, scales[12]@96, d@108), 8 calls of 32
+// values; value = (2 low bits | hmask bit iqs << 2) - 4, a signed 6-bit scale a 16 values.  d * d8 * float(...), no fma.
+float dot_q3_k(IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
+    const uint wb = wrow + uint(kbx) * 110u;
+    const uint yb = ybase + uint(kbx) * 288u + uint(iqs) * 36u;
+    const uint q = wb + 32u + 32u * uint(iqs >> 2), shift = 2u * uint(iqs & 3);
+    int sumi0 = 0, sumi1 = 0;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint ql0 = (iq_rd(w, q + 4u * k) >> shift) & 0x03030303u;
+        const uint hm0 = (iq_rd(w, wb + 4u * k) >> uint(iqs)) & 0x01010101u;
+        sumi0 = dp4a(vsub4(int(ql0 | (hm0 << 2u)), 0x04040404), int(iq_ry(y, yb + 4u + 4u * k)), sumi0);
+        const uint ql1 = (iq_rd(w, q + 16u + 4u * k) >> shift) & 0x03030303u;
+        const uint hm1 = (iq_rd(w, wb + 16u + 4u * k) >> uint(iqs)) & 0x01010101u;
+        sumi1 = dp4a(vsub4(int(ql1 | (hm1 << 2u)), 0x04040404), int(iq_ry(y, yb + 20u + 4u * k)), sumi1);
+    }
+    const int s0 = q3k_scale(w, wb + 96u, 2u * uint(iqs)), s1 = q3k_scale(w, wb + 96u, 2u * uint(iqs) + 1u);
+    precise const float dd = unpack_f16(iq_rd(w, wb + 108u) & 0xFFFFu) * unpack_f16(iq_ry(y, yb) & 0xFFFFu);
+    precise const float r = dd * float(sumi0 * s0 + sumi1 * s1);
+    return r;
+}
+
 // vec_dot_q5_1_q8_1 (iq_kernels.cu:521, the experts' Fmt<7>; not qdot.cuh's, whose min term is the q8_1 block's stored
 // sum rounded through fp16): 32 values per 24 B block (d,m@0, qh@4, qs@8), y advances 1 block (per 2, vdr 2).  The
 // min term is the dp4a sum of the activations themselves.  The tail sumi*(d*d8) + sumu*(m*d8) is written fused the
@@ -624,6 +815,12 @@ float iq_call(int fmt, IQ w, IQ y, uint wrow, uint ybase, int kbx, int iqs) {
     if (fmt == 12) return dot_q4_k(w, y, wrow, ybase, kbx, iqs);
     if (fmt == 13) return dot_q5_k(w, y, wrow, ybase, kbx, iqs);
     if (fmt == 14) return dot_q6_k(w, y, wrow, ybase, kbx, iqs);
+    if (fmt == 10) return dot_q2_k(w, y, wrow, ybase, kbx, iqs);
+    if (fmt == 16) return dot_iq2_xxs(w, y, wrow, ybase, kbx, iqs);
+    if (fmt == 17) return dot_iq2_xs(w, y, wrow, ybase, kbx, iqs);
+    if (fmt == 19) return dot_iq1_s(w, y, wrow, ybase, kbx, iqs);
+    if (fmt == 29) return dot_iq1_m(w, y, wrow, ybase, kbx, iqs);
+    if (fmt == 11) return dot_q3_k(w, y, wrow, ybase, kbx, iqs);
     if (fmt == 7) return dot_q5_1(w, y, wrow, ybase, kbx, iqs);
     if (fmt == 20) return dot_iq4_nl(w, y, wrow, ybase, kbx, iqs);
     if (fmt == 23) return dot_iq4_xs(w, y, wrow, ybase, kbx, iqs);

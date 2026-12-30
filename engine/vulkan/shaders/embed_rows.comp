@@ -17,6 +17,7 @@
 // strata-quant-common.h's):
 //   14 Q6_K (210 B)   18 IQ3_XXS (98 B)   20 IQ4_NL (8 x 18 B)   21 IQ3_S (110 B)
 //   22 IQ2_S (82 B)   23 IQ4_XS (136 B)   30 BF16 (512 B)        42 Q2_0 (4 x 18 B)
+//   13 Q5_K (176 B: the token table of Unsloth's Qwen4-35B-A3B UD-IQ4_XS)
 // embed_type_supported in src/engine/embed.cpp answers for exactly this set; anything else is refused there,
 // not silently dequantized as zeros.
 #version 450
@@ -168,6 +169,35 @@ void dq_q6_k(uint off, uint obase, int tid) {
     }
 }
 
+// Q5_K, 176 B per 256 values: dm (d, dmin halves) scales[12] qh[32] qs[128].  Thread roles as dq_q5_k: each of
+// CUDA's 64 roles runs at tid and tid + 32 (il = role / 16, ir = role % 16), four values per role.  d * q - m is
+// one fma, as nvcc and hipcc contract it (pf_dequant.comp's Q5_K does the same).
+uvec2 k4_scale_min(uint s, uint j) {   // get_scale_min_k4 over the 12 scale bytes at s
+    if (j < 4u) return uvec2(t_u8(s + j) & 63u, t_u8(s + j + 4u) & 63u);
+    return uvec2((t_u8(s + j + 4u) & 0xFu) | ((t_u8(s + j - 4u) >> 6u) << 4u),
+                 (t_u8(s + j + 4u) >> 4u) | ((t_u8(s + j) >> 6u) << 4u));
+}
+void dq_q5_k(uint off, uint obase, int tid) {
+    const float dall = t_f16(off), dmin = t_f16(off + 2u);
+    FOUT dst = FOUT(pc.out_addr);
+    for (int tt = tid; tt < 64; tt += 32) {
+        const int il = tt / 16, ir = tt % 16, is = 2 * il;
+        const uint ybase = obase + uint(64 * il + 2 * ir);
+        const uint ql = off + 48u + uint(32 * il + 2 * ir);
+        const uint qh = off + 16u + uint(2 * ir);
+        const uvec2 sm1 = k4_scale_min(off + 4u, uint(is + 0));
+        const uvec2 sm2 = k4_scale_min(off + 4u, uint(is + 1));
+        const float d1 = dall * float(sm1.x), m1 = dmin * float(sm1.y);
+        const float d2 = dall * float(sm2.x), m2 = dmin * float(sm2.y);
+        uint hm = 1u << uint(2 * il);
+        dst.f[ybase + 0u] = fma(d1, float((t_u8(ql + 0u) & 0xFu) + ((t_u8(qh + 0u) & hm) != 0u ? 16u : 0u)), -m1);
+        dst.f[ybase + 1u] = fma(d1, float((t_u8(ql + 1u) & 0xFu) + ((t_u8(qh + 1u) & hm) != 0u ? 16u : 0u)), -m1);
+        hm <<= 1u;
+        dst.f[ybase + 32u] = fma(d2, float((t_u8(ql + 0u) >> 4u) + ((t_u8(qh + 0u) & hm) != 0u ? 16u : 0u)), -m2);
+        dst.f[ybase + 33u] = fma(d2, float((t_u8(ql + 1u) >> 4u) + ((t_u8(qh + 1u) & hm) != 0u ? 16u : 0u)), -m2);
+    }
+}
+
 // BF16, 512 B per 256 values: 8 values a thread, low byte first (dq_bf16)
 void dq_bf16(uint off, uint obase, int tid) {
     FOUT dst = FOUT(pc.out_addr);
@@ -195,6 +225,7 @@ void main() {
     uint bsz;
     switch (pc.ty) {
         case 14: bsz = 210u; break;
+        case 13: bsz = 176u; break;
         case 18: bsz = 98u;  break;
         case 20: bsz = 144u; break;
         case 21: bsz = 110u; break;
@@ -216,6 +247,7 @@ void main() {
     const int tid = int(gl_LocalInvocationIndex.x);
     switch (pc.ty) {
         case 14: dq_q6_k(off, obase, tid); break;
+        case 13: dq_q5_k(off, obase, tid); break;
         case 18: dq_iq3_xxs(off, obase, tid); break;
         case 20: dq_iq4_nl(off, obase, tid); break;
         case 21: dq_iq3_s(off, obase, tid); break;

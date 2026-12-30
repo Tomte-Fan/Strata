@@ -17,6 +17,7 @@
 // (`set_act_f16`, called from Prefill::init only where `prompt_f16()` holds) and the shader carries the BF16
 // branch.  `ylo` is the low half of the 16-bit split (W.xn16 + W.xn16_lo), `bf16(x - f32(hi))`.
 #include "strata/prefill/kernels.hpp"
+#include "strata/core/geometry.hpp"
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
@@ -176,7 +177,7 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
 // kernels.cu:2529
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
     if (T <= 0) return;
-    run(6, T, q_full, q, nullptr, 0, 0, groups_for(T * 24 * 256), "prefill/split_q", stream);
+    run(6, T, q_full, q, nullptr, 0, 0, groups_for(T * strata::core::kCompiledGeometry.n_head * 256), "prefill/split_q", stream);
 }
 
 // kernels.cu:3422
@@ -208,7 +209,8 @@ void fewrows_record(void* rec, const void* blob, int ne, int o0, void* stream) {
 // kernels.cu:3276
 void blob_dequant_f16(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
     // one thread a code byte (four weights): 2*FF*(N/4) gate/up bytes, then N*(FF/4) down bytes
-    const int64_t total = (int64_t) 2 * 640 * (2560 / 4) + (int64_t) 2560 * (640 / 4);
+    constexpr int64_t N = strata::core::kCompiledGeometry.n_embd, FF = strata::core::kCompiledGeometry.n_ff;   // 2560, 640
+    const int64_t total = (int64_t) 2 * FF * (N / 4) + N * (FF / 4);
     run(10, total, blob, gu16, down16, 0, 0, groups_for(total), "prefill/blob_dequant_f16", stream);
 }
 
