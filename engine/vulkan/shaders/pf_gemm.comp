@@ -1,0 +1,164 @@
+// pf_gemm.comp - the prompt's batched projection on Vulkan.
+//
+//   Y[T, N] = X[T, K] . W[N, K]^T        W row-major (the pack's layout), Y FP32, `beta` 0 replaces / 1 adds
+//
+// Two shapes of work, chosen per call by the host (prefill_gemm.cpp, flag bit 1):
+//
+// TILE: one workgroup computes a 32-token x 64-column tile with 256 threads, each thread a 2 x 4 block of outputs.
+// The k axis is walked in steps of 32 with both tiles staged in shared memory (transposed to k-major, so a thread
+// reads its two tokens as one vec2 and its four columns as one vec4); the next step's tiles are loaded from global
+// memory into registers while this step computes.  Each output is summed over k ASCENDING in FP32 fma, one term at
+// a time - the same order (and so the same bits) as the first version of this kernel (16 x 64 tiles, k steps of 16).
+//
+// DOT: for products whose tile grid would not fill the card (few columns, a long k: the hyper-connection
+// projections, N = 4 or 320 with K = 10240): one workgroup computes 8 tokens x 4 columns, its 256 threads split
+// the k axis in chunks of 8 (thread i takes chunks i, i + 256, ...), and the partial sums are added by a subgroup
+// sum and then the subgroups in order.  A fixed order, but not the k-ascending one: tests/vk_gemm_test.cpp bounds
+// both shapes against a doubled reference per element (gemm.cu's metric; cuBLAS / hipBLASLt fix no order either).
+//
+// Loads: with flag bit 0 (K and X's stride multiples of 8, both bases 16-byte aligned: the host checks) every
+// load is 8 elements as one uvec4; without it, 8 single elements with their own bounds.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;      // 0 = BF16 operands, 1 = FP16
+    int T, N, K;
+    int ldy;       // Y's row stride (>= N)
+    int ldx;       // X's row stride (0 = K)
+    float beta;    // 0 replaces, 1 adds
+    int flags;     // bit 0: 8-element vector loads; bit 1: the DOT shape
+    uint64_t x, w, y;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { uvec4 v[]; };
+
+const uint BM = 32u, BN = 64u, BK = 32u;
+shared vec2 xs[BK][BM / 2u + 1u];   // [k][token pair]
+shared vec4 ws[BK][BN / 4u + 1u];   // [k][column quad]
+shared float red[8][32];            // DOT: one row of partial sums per subgroup (at most 8 subgroups of 32)
+
+// element `i` of a uint16 array (two a word, low element first)
+uint u16_at(uint64_t base, uint64_t i) {
+    const uint word = U32(base).u[uint(i >> 1u)];
+    return (i & 1u) != 0u ? (word >> 16u) : (word & 0xFFFFu);
+}
+
+// elements [k, k + 8) of row `row` (stride `ld`) as 8 packed 16-bit values; out of range = 0 (+0.0 in both formats)
+uvec4 load8(uint64_t base, uint row, uint nrows, uint k, uint ld) {
+    const uint K = uint(pc.K);
+    if (row >= nrows || k >= K) return uvec4(0u);
+    const uint64_t e = uint64_t(row) * uint64_t(ld) + uint64_t(k);
+    if ((pc.flags & 1) != 0) return V4(base).v[uint(e >> 3u)];
+    uint h[8];
+    for (uint i = 0u; i < 8u; ++i) h[i] = (k + i < K) ? u16_at(base, e + uint64_t(i)) : 0u;
+    return uvec4(h[0] | (h[1] << 16u), h[2] | (h[3] << 16u), h[4] | (h[5] << 16u), h[6] | (h[7] << 16u));
+}
+
+// the low / high value of a packed pair, as FP32 (both decodes are exact)
+vec2 dec2(uint u) {
+    if (pc.mode == 0) return vec2(uintBitsToFloat(u << 16u), uintBitsToFloat(u & 0xFFFF0000u));
+    return unpackHalf2x16(u);
+}
+
+void decode8(uvec4 r, out float v[8]) {
+    for (uint q = 0u; q < 4u; ++q) {
+        const vec2 p = dec2(r[q]);
+        v[2u * q] = p.x;
+        v[2u * q + 1u] = p.y;
+    }
+}
+
+void store_out(uint t, uint n, float v) {
+    if (t >= uint(pc.T) || n >= uint(pc.N)) return;
+    const uint ldy = uint(pc.ldy > 0 ? pc.ldy : pc.N);
+    F32 y = F32(pc.y);
+    const uint at = t * ldy + n;
+    y.f[at] = pc.beta == 0.0f ? v : y.f[at] + v;
+}
+
+void tile_main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ldx = pc.ldx > 0 ? uint(pc.ldx) : uint(pc.K);
+    const uint t0 = gl_WorkGroupID.y * BM, n0 = gl_WorkGroupID.x * BN;
+    const uint T = uint(pc.T), N = uint(pc.N), K = uint(pc.K);
+    // loaders: X 32 rows x 4 chunks (threads 0..127), W 64 rows x 4 chunks (all threads)
+    const uint lrow = tid >> 2u, lk = (tid & 3u) * 8u;
+    // compute: tokens 2*ty, 2*ty + 1; columns 4*tx .. 4*tx + 3
+    const uint ty = tid >> 4u, tx = tid & 15u;
+
+    uvec4 rx = tid < 128u ? load8(pc.x, t0 + lrow, T, lk, ldx) : uvec4(0u);
+    uvec4 rw = load8(pc.w, n0 + lrow, N, lk, K);
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    for (uint k0 = 0u; k0 < K; k0 += BK) {
+        float v[8];
+        if (tid < 128u) {
+            decode8(rx, v);
+            for (uint i = 0u; i < 8u; ++i) xs[lk + i][lrow >> 1u][lrow & 1u] = v[i];
+        }
+        decode8(rw, v);
+        for (uint i = 0u; i < 8u; ++i) ws[lk + i][lrow >> 2u][lrow & 3u] = v[i];
+        barrier();
+        if (k0 + BK < K) {
+            if (tid < 128u) rx = load8(pc.x, t0 + lrow, T, k0 + BK + lk, ldx);
+            rw = load8(pc.w, n0 + lrow, N, k0 + BK + lk, K);
+        }
+        for (uint k = 0u; k < BK; ++k) {
+            const vec2 a = xs[k][ty];
+            const vec4 b = ws[k][tx];
+            acc0 = vec4(fma(a.x, b.x, acc0.x), fma(a.x, b.y, acc0.y), fma(a.x, b.z, acc0.z), fma(a.x, b.w, acc0.w));
+            acc1 = vec4(fma(a.y, b.x, acc1.x), fma(a.y, b.y, acc1.y), fma(a.y, b.z, acc1.z), fma(a.y, b.w, acc1.w));
+        }
+        barrier();
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        store_out(t0 + 2u * ty, n0 + 4u * tx + j, acc0[j]);
+        store_out(t0 + 2u * ty + 1u, n0 + 4u * tx + j, acc1[j]);
+    }
+}
+
+const uint DT = 8u, DC = 4u;   // DOT: tokens x columns a workgroup
+
+void dot_main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint ldx = pc.ldx > 0 ? uint(pc.ldx) : uint(pc.K);
+    const uint t0 = gl_WorkGroupID.y * DT, n0 = gl_WorkGroupID.x * DC;
+    const uint T = uint(pc.T), N = uint(pc.N), K = uint(pc.K);
+    float s[DT][DC];
+    for (uint j = 0u; j < DT; ++j)
+        for (uint c = 0u; c < DC; ++c) s[j][c] = 0.0f;
+    for (uint k = tid * 8u; k < K; k += 256u * 8u) {
+        float wv[DC][8];
+        for (uint c = 0u; c < DC; ++c) decode8(load8(pc.w, n0 + c, N, k, K), wv[c]);
+        for (uint j = 0u; j < DT; ++j) {
+            float xv[8];
+            decode8(load8(pc.x, t0 + j, T, k, ldx), xv);
+            for (uint c = 0u; c < DC; ++c)
+                for (uint i = 0u; i < 8u; ++i) s[j][c] = fma(xv[i], wv[c][i], s[j][c]);
+        }
+    }
+    const uint sg = gl_SubgroupID;
+    for (uint j = 0u; j < DT; ++j)
+        for (uint c = 0u; c < DC; ++c) {
+            const float r = subgroupAdd(s[j][c]);
+            if (subgroupElect()) red[sg][j * DC + c] = r;
+        }
+    barrier();
+    if (tid < DT * DC) {
+        float r = 0.0f;
+        for (uint g = 0u; g < gl_NumSubgroups; ++g) r += red[g][tid];
+        store_out(t0 + tid / DC, n0 + tid % DC, r);
+    }
+}
+
+void main() {
+    if ((pc.flags & 2) != 0) dot_main();
+    else tile_main();
+}
