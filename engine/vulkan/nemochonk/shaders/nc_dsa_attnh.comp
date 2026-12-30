@@ -1,0 +1,87 @@
+// nc_dsa_attnh.comp - nc_dsa_attn.comp with HG query heads a work-group: the heads share one K and V, so a key's row is read once for HG heads
+// and not once a head.  Every head's sums run in nc_dsa_attn.comp's order (the same clusters, keys and lanes), so the output has its bits.
+#version 460
+#include "nc_common.glsl"
+#ifndef HG
+#define HG 4
+#endif
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P {
+    uint64_t q, K, V, sel, out_;
+    int topk, past, use_sel_ok, pad;
+} p;
+shared float sc[HG * 2048];
+shared float red[HG * 32];
+
+void main() {
+    const int grp = int(gl_WorkGroupID.x);
+    const int t = grp / (16 / HG), h0 = (grp % (16 / HG)) * HG;
+    const int tid = int(gl_LocalInvocationID.x);
+    const int l = tid & 15, sgid = tid >> 4;
+    const int topk = p.topk;
+    const int n = p.past + t + 1;
+    const bool use_sel = n > topk;
+    const int S = use_sel ? topk : n;
+    const uint64_t qt = p.q + uint64_t(t) * 16384u;
+    const uint64_t selt = p.sel + uint64_t(t) * uint64_t(topk) * 4u;
+    float qr[HG][16];
+    float mx[HG];
+    [[unroll]] for (int h = 0; h < HG; ++h) {
+        [[unroll]] for (int e = 0; e < 16; ++e) qr[h][e] = F32(qt).v[(h0 + h) * 256 + l + 16 * e];
+        mx[h] = -3.0e38;
+    }
+    for (int j = sgid; j < S; j += 16) {
+        const int key = use_sel ? I32(selt).v[j] : j;
+        const uint64_t kr = p.K + uint64_t(key) * 1024u;
+        float k[16];
+        [[unroll]] for (int e = 0; e < 16; ++e) k[e] = F32(kr).v[l + 16 * e];
+        [[unroll]] for (int h = 0; h < HG; ++h) {
+            float d = 0.0;
+            [[unroll]] for (int e = 0; e < 16; ++e) d += qr[h][e] * k[e];
+            d = NC_RED16(d) * 0.0625;
+            if (l == 0) sc[h * 2048 + j] = d;
+            mx[h] = max(mx[h], d);
+        }
+    }
+    if (l == 0) [[unroll]] for (int h = 0; h < HG; ++h) red[h * 32 + sgid] = mx[h];
+    barrier();
+    [[unroll]] for (int h = 0; h < HG; ++h) {
+        float gm = -3.0e38;
+        for (int i = 0; i < 16; ++i) gm = max(gm, red[h * 32 + i]);
+        float sum = 0.0;
+        for (int j = tid; j < S; j += 256) {
+            const float e = exp(sc[h * 2048 + j] - gm);
+            sc[h * 2048 + j] = e;
+            sum += e;
+        }
+        sum = NC_RED16(sum);
+        if (l == 0) red[h * 32 + 16 + sgid] = sum;
+    }
+    barrier();
+    float a0[HG], a1[HG], a2[HG], a3[HG];
+    [[unroll]] for (int h = 0; h < HG; ++h) { a0[h] = 0.0; a1[h] = 0.0; a2[h] = 0.0; a3[h] = 0.0; }
+    int j = 0;
+    for (; j + 3 < S; j += 4) {
+        const int k0 = use_sel ? I32(selt).v[j] : j;
+        const int k1 = use_sel ? I32(selt).v[j + 1] : j + 1;
+        const int k2 = use_sel ? I32(selt).v[j + 2] : j + 2;
+        const int k3 = use_sel ? I32(selt).v[j + 3] : j + 3;
+        const float v0 = F32(p.V).v[uint(k0) * 256u + uint(tid)], v1 = F32(p.V).v[uint(k1) * 256u + uint(tid)];
+        const float v2 = F32(p.V).v[uint(k2) * 256u + uint(tid)], v3 = F32(p.V).v[uint(k3) * 256u + uint(tid)];
+        [[unroll]] for (int h = 0; h < HG; ++h) {
+            const int b = h * 2048 + j;
+            a0[h] += sc[b] * v0; a1[h] += sc[b + 1] * v1; a2[h] += sc[b + 2] * v2; a3[h] += sc[b + 3] * v3;
+        }
+    }
+    for (; j < S; ++j) {
+        const int key = use_sel ? I32(selt).v[j] : j;
+        const float v = F32(p.V).v[uint(key) * 256u + uint(tid)];
+        [[unroll]] for (int h = 0; h < HG; ++h) a0[h] += sc[h * 2048 + j] * v;
+    }
+    [[unroll]] for (int h = 0; h < HG; ++h) {
+        float tot = 0.0;
+        for (int i = 0; i < 16; ++i) tot += red[h * 32 + 16 + i];
+        const float inv = 1.0 / tot;
+        F32(p.out_).v[(uint(t) * 16u + uint(h0 + h)) * 256u + uint(tid)] = ((a0[h] + a1[h]) + (a2[h] + a3[h])) * inv;
+    }
+}
