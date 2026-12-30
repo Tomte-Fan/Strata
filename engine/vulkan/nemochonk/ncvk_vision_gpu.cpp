@@ -130,7 +130,7 @@ bool VisionGpu::encode(const float* chw, int h, int w, std::vector<uint16_t>& ou
     if (n > max_patches() || hp > 128 || wp > 128) { err = "the picture is too large for the card's prompt buffers"; return false; }
     const double t0 = now_s();
     e.q.wait();
-    e.loan_take(Engine::kLoanPrompt);
+    e.prompt_take(e.CH);
     e.hist_ready = false;                                   // (the ring's slots are ours: the last step's misses in it are not admitted)
     const size_t nd = static_cast<size_t>(n) * kD;
     float *hid = e.hbuf, *xn = e.y1, *q = e.y1 + nd, *k = e.y1 + 2 * nd, *v = e.y1 + 3 * nd, *a = e.xall, *b = e.eo;

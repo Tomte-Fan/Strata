@@ -185,6 +185,11 @@ void Engine::moe_layer(int lid, int Tn) {
         gemv_multi(q, items_d + 10, 10, 768, 4096);
     } else {
         // ---- prefill chunk: experts sorted by (resident first, then streamed rounds), grouped GEMMs ----
+        if (!shared_done) {  // the card runs the shared expert while the host groups the rows by expert
+            shared_expert();
+            shared_done = true;
+            gpu::event_record(ev_flush[0], q.s);  // (submits it)
+        }
         std::vector<std::vector<int32_t>> byexp(512);
         for (int t = 0; t < Tn; ++t) for (int j = 0; j < 10; ++j) byexp[idx[static_cast<size_t>(t) * 10 + j]].push_back(t * 10 + j);
         std::vector<int> res, mis;
@@ -266,12 +271,15 @@ void Engine::moe_layer(int lid, int Tn) {
         if (2 * ntl > tiles_cap) throw std::runtime_error("tile buffer too small");
         std::memcpy(tiles_h, t1.data(), ntl * sizeof(Tile));
         std::memcpy(tiles_h + ntl, t2.data(), ntl * sizeof(Tile));
+        const double th = now_s();
+        if (o.prof) { prof.t["moe_host"] += th - t0; prof.n["moe_host"] += 1; }
         q.memcpy(tiles_d, tiles_h, 2 * ntl * sizeof(Tile));
         q.memcpy(rows_d, rows_all.data(), rows_all.size() * 4);
         q.memcpy(pos_d, pos_all.data(), pos_all.size() * 4);
         q.memcpy(rf1_d, rf1.data(), rf1.size());
         q.memcpy(rf2_d, rf2.data(), rf2.size());
         q.wait();  // the host vectors above are local
+        if (o.prof) { prof.t["moe_upload"] += now_s() - th; prof.n["moe_upload"] += 1; }
         const int Rall = static_cast<int>(rows_all.size());
         gather_rows(q, zin, rows_d, xall, Rall, 768);
         fwht128_flagged(q, xall, Rall, 6, rf1_d);
@@ -295,6 +303,7 @@ void Engine::moe_layer(int lid, int Tn) {
                     int j = i;
                     while (j < e && host[j].code == host[i].code && mm_bucket(host[j].nrows) == mm_bucket(host[i].nrows)) ++j;
                     const int c = host[i].code;
+                    if (i > b) no_barrier_next(q.s);  // (beside the launch before: the same input, other rows of the output)
                     if (c == C_E8P || c == C_S3K || c == C_MXFP4) mm_grouped(q, c, mm_bucket(host[i].nrows), dev + i, j - i, N, K, X, Y, ymap);
                     else throw std::runtime_error("expert codec " + std::to_string(c) + " has no matrix-core prompt path (NCVK_NO_MM=1 runs it)");
                     i = j;

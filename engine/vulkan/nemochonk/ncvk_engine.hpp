@@ -407,7 +407,10 @@ public:
     //    kLoanPrompt and the KV bands: RX 9070 XT, 2026-12-22, plain server, every phase identical, decode tok/s off -> on: --ctx 32768
     //    chat 68.5 -> 70.3, sampled 68.4 -> 70.3, conversation 65.8 -> 67.9, regenerate 67.2 -> 69.2, a 8599-token prompt 66.5 -> 68.2;
     //    --ctx 65536 chat 66.1 -> 69.3, sampled 65.9 -> 69.2, conversation 63.3 -> 66.8, 8599-token prompt 64.0 -> 67.4.
-    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanKv0 = 4;
+    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanPromptB = 4, kLoanPromptC = 5, kLoanKv0 = 6;
+    //  kLoanPromptB / C: the prompt rows past kPromptB / kPromptC, taken back only by a chunk that long, so a short turn leaves them lent
+    static constexpr int kPromptB = 512, kPromptC = 2048;
+    void prompt_take(int rows);         // the prompt rows a chunk of `rows` uses, back from the cache
     struct Loan { uint8_t* ptr; size_t bytes; uint8_t* host; };   // host: the contents to copy back (pinned), or null (none to keep)
     struct LoanGroup { std::vector<Loan> loans; std::vector<int> slots; bool on = false, cache = false, fill = false; const char* name = ""; };
     std::vector<LoanGroup> lg = std::vector<LoanGroup>(kLoanKv0);
@@ -420,7 +423,7 @@ public:
     uint64_t loan_takes = 0, loan_gives = 0;
     std::vector<int> prior_order;       // the experts by residency prior, most used first (the fill of a lent group)
     uint8_t* dalloc_loan(size_t n, const void* src, int group);  // a buffer of a group (src: its contents, n bytes; null: none to keep)
-    float* dalloc_rows(size_t rows, size_t per_row);  // a prompt buffer of rows x per_row floats, its rows past 16 in kLoanPrompt
+    float* dalloc_rows(size_t rows, size_t per_row, size_t keep = 16);  // a prompt buffer of rows x per_row floats, its rows past `keep` in kLoanPrompt, B and C
     bool loan_ok() const;
     void loan_give(int g);              // the group's slots into the cache
     void loan_take(int g);              // and out of it (waits for the device)
