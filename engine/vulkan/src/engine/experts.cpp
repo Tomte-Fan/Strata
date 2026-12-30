@@ -25,6 +25,9 @@
 // captures carry no host read-back and no stale snapshot - an earlier second-window GPUVM fault was a shader
 // looping to a baked ng and dereferencing the zeroed entries past the live count.
 #include "strata/kernels/coopmat.hpp"
+#if defined(STRATA_HAVE_Q4S)
+#include "strata/core/q4s_header.hpp"   // kNativeTypeQ4s
+#endif
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/prefill/i8_group.hpp"   // the launch record's layout
 
@@ -255,6 +258,11 @@ Pipeline mmq_h11_pipe(const NativeExpertLayout& L, bool down = false) {
 // iq_kernels.cu:5501, answered for the formats this backend has a dot for.  A type with no kernel here is
 // refused here (the load loop asks this before it builds an expert layout) instead of failing mid-run.
 bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
+#if defined(STRATA_HAVE_Q4S)
+    // Qwen4 .strata (Q4S) experts: src/engine/q4s.cpp (iq_kernels.cu's answer, with n_ff a whole number of 256-weight down superblocks)
+    if (gu_type == strata::core::kNativeTypeQ4s && d_type == strata::core::kNativeTypeQ4s)
+        return n_embd > 0 && n_ff > 0 && n_embd % 256 == 0 && n_ff % 256 == 0;
+#endif
     FmtC fg{}, fd{};
     if (!fmt_of(gu_type, &fg) || !fmt_of(d_type, &fd)) return false;
     const size_t gb = iq_row_bytes(gu_type, n_embd), db = iq_row_bytes(d_type, n_ff);
