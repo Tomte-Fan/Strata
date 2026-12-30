@@ -6208,7 +6208,7 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None, archs=None) -> list[int]:
     if ("--peer-device" in args or "--hy4-peer-device" in args or cfg.get("arch") == "hy4-flash"
             or "--layer-split" in args or layer_split_value(cfg) != "auto"):
         return gl
-    hip = cfg.get("backend") == "hip"
+    hip = engine_component.make_of(cfg.get("backend")) == "hip"      # HIP or the Vulkan engine: AMD cards in HIP's numbering
     if cfg.get("backend") == "sycl" and scores is None:
         return gl
     if hip:
