@@ -132,13 +132,15 @@ void xor_sum_tree(float* a) {
 
 // ---- window_ids ----------------------------------------------------------------------------------------
 
-// verify_kernels.cu:1087 / 1108, both forms.
-void ref_window(int32_t* steps, int n, int window, int32_t* ids, int64_t stride, const int32_t* floor_cell) {
+// verify_kernels.cu:1087 / 1108 / 2141, every form (per_query: floor_cell[q], window_ids_floors).
+void ref_window(int32_t* steps, int n, int window, int32_t* ids, int64_t stride, const int32_t* floor_cell,
+                bool per_query = false) {
     for (int q = 0; q < n; ++q) {
         const int n_kv = steps[q * 4 + 1];
         int start = n_kv > window ? n_kv - window : 0;
         if (floor_cell) {   // window_start.hpp
-            if (*floor_cell > start) start = *floor_cell;
+            const int32_t fl = floor_cell[per_query ? q : 0];
+            if (fl > start) start = fl;
             if (start > n_kv - 1) start = n_kv > 0 ? n_kv - 1 : 0;
         }
         const int width = n_kv - start;
@@ -199,6 +201,29 @@ void test_window() {
             ref_window(fsteps.data(), n, 10, fwant.data(), stride, &floor_cell);
             CHECK(std::memcmp(fids.data(), fwant.data(), fids.size() * 4) == 0);
             CHECK_OK(free_device(df));
+        }
+
+        // window_ids_floors (the MTP draft batch): each query its own floor - 0 (the plain window), inside the
+        // window, and past the end (capped: one cell); n_kv 5, 3000 and 9 under a window of 10
+        const int32_t floors[3] = {0, 2995, 40};
+        std::vector<int32_t> psteps = {0, 5, 0, 0, 0, 3000, 0, 0, 0, 9, 0, 0};
+        std::vector<int32_t> pids(size_t(n) * stride, kPoison), pwant(size_t(n) * stride, kPoison);
+        CHECK(upload(ds, psteps.data(), psteps.size() * 4));
+        void* dp = dev_alloc(sizeof floors);
+        CHECK(dp != nullptr);
+        if (dp) {
+            CHECK(upload(dp, floors, sizeof floors));
+            CHECK_OK(memset_device(di, 0xAA, ids.size() * 4));
+            window_ids_floors(static_cast<int32_t*>(ds), n, 10, static_cast<int32_t*>(di), stride,
+                              static_cast<const int32_t*>(dp), nullptr);
+            CHECK(download(pids.data(), di, pids.size() * 4));
+            std::vector<int32_t> got(psteps.size(), 0);
+            CHECK(download(got.data(), ds, got.size() * 4));
+            ref_window(psteps.data(), n, 10, pwant.data(), stride, floors, true);
+            CHECK(std::memcmp(pids.data(), pwant.data(), pids.size() * 4) == 0);
+            CHECK(got[3] == 5 && got[7] == 5 && got[11] == 1);
+            CHECK(psteps[3] == 5 && psteps[7] == 5 && psteps[11] == 1);
+            CHECK_OK(free_device(dp));
         }
     }
     if (ds) CHECK_OK(free_device(ds));

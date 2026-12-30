@@ -1,0 +1,181 @@
+// df2_gemm.comp - the DFlash2 drafter's Q8 / Q4_0 GEMM (kernels/cuda/dflash2.cu gemm_rows_kernel / gemm4_rows_kernel), up to 8
+// activation columns and up to 3 matrices that share the input in one launch.
+//
+// The weights are TILED (df2_q8_tile / df2_q4_tile): a group of 8 rows is one unit, and per 512 values of the reduction axis (a step,
+// 16 blocks of 32) the group's 8 rows follow one another, so lane l = block * 2 + half reads 16 int8 (Q8) or 8 bytes of nibbles (Q4) of a
+// row per step.  The fp16 block scales follow the code plane in the same tile order.  Activations are planar int8 [col][n_in] with float
+// scales [col][n_in / 32].
+//
+// A subgroup takes R rows of a group (8 / R subgroups share it), WARPS subgroups a workgroup.  Per (row, column) each lane sums its
+// blocks over the steps in order, acc = fma(dw * dx, float(isum), acc), and the R x 8 partials are reduced by tsum (s26_tsum.cuh: a
+// transposed butterfly, lane-xor exchanges); the lane tsum_lane(r) holds row r's sum.  On gfx10+ the CUDA's xmov<O> is a lane-xor
+// exchange (permlanex16 for 16, DPP row_xmask below), so subgroupShuffleXor is the same data movement and this is the same arithmetic.
+//
+// DF2_CFG picks the shape (shaders/CMakeLists.txt builds each as a variant, and each as its dot4 twin):
+//   1  Q4, 1 subgroup a workgroup, 1 row a subgroup  (HIP's RDNA3 / RDNA4 choice for <= 640 rows, variant 31)
+//   2  Q4, 2 subgroups, 2 rows                       (HIP's RDNA3 / RDNA4 choice above, variant 26)   - the default build
+//   3  Q8, 4 subgroups, 1 row                        (CUDA's <= 1024 rows, variant 20)
+//   4  Q8, 8 subgroups, 2 rows                       (CUDA's <= 3072 rows, variant 13)
+//   5  Q8, 4 subgroups, 4 rows                       (CUDA's >= 15000 rows, variant 10)
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef STRATA_DOT4_HW
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+#ifndef DF2_CFG
+#define DF2_CFG 2
+#endif
+#if DF2_CFG == 1
+#define Q4 1
+#define WARPS 1
+#define R 1
+#elif DF2_CFG == 2
+#define Q4 1
+#define WARPS 2
+#define R 2
+#elif DF2_CFG == 3
+#define Q4 0
+#define WARPS 4
+#define R 1
+#elif DF2_CFG == 4
+#define Q4 0
+#define WARPS 8
+#define R 2
+#else
+#define Q4 0
+#define WARPS 4
+#define R 4
+#endif
+#if R == 1
+#define LOGR 0
+#elif R == 2
+#define LOGR 1
+#elif R == 4
+#define LOGR 2
+#else
+#define LOGR 3
+#endif
+#define SUBS (8 / R)
+
+layout(local_size_x = WARPS * 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    uint64_t q0, q1, q2;   // the matrices' code planes
+    uint64_t d0, d1, d2;   // their fp16 scale planes
+    uint64_t y0, y1, y2;   // their outputs [ncols][n_out]
+    uint64_t xq, xd;       // planar activations
+    int n_out0, n_out1, n_out2;
+    int nseg, n_in, ncols;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer V4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer V2 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32r { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+#ifdef STRATA_DOT4_HW
+int dp4a(uint a, uint b, int c) { return dotPacked4x8EXT(int(a), int(b)) + c; }
+#else
+int dp4a(uint a, uint b, int c) {
+    for (uint i = 0u; i < 4u; ++i) c += (int(a << (24u - 8u * i)) >> 24) * (int(b << (24u - 8u * i)) >> 24);
+    return c;
+}
+#endif
+
+float f16_at(uint64_t base, uint idx) {   // the idx-th fp16 of a plane
+    const uint w = U32(base).u[idx >> 1u];
+    return unpackHalf2x16((idx & 1u) != 0u ? (w >> 16u) : (w & 0xFFFFu)).x;
+}
+
+void main() {
+    const uint warp = gl_LocalInvocationIndex >> 5u, lane = gl_LocalInvocationIndex & 31u;
+    const uint wi = gl_WorkGroupID.x * uint(WARPS) + warp;
+    const int row_g = int(wi / uint(SUBS)) * 8;
+    const uint sub = wi % uint(SUBS);
+    // df2_pick: the matrix this group belongs to (subgroup-uniform)
+    uint64_t q = pc.q0, d = pc.d0, y = pc.y0;
+    int n_out = pc.n_out0, seg0 = 0;
+    if (pc.nseg > 1 && row_g >= pc.n_out0) { q = pc.q1; d = pc.d1; y = pc.y1; n_out = pc.n_out1; seg0 = pc.n_out0; }
+    if (pc.nseg > 2 && row_g >= pc.n_out0 + pc.n_out1) { q = pc.q2; d = pc.d2; y = pc.y2; n_out = pc.n_out2; seg0 = pc.n_out0 + pc.n_out1; }
+    const uint row0 = uint(row_g - seg0);
+    const uint n_in = uint(pc.n_in), nb = n_in / 32u, steps = nb / 16u;
+    const int ncols = pc.ncols;
+#if Q4
+    V2 wq = V2(q + uint64_t(row0) * uint64_t(n_in / 2u));
+#else
+    V4 wq = V4(q + uint64_t(row0) * uint64_t(n_in));
+#endif
+    const uint wq0 = lane + sub * uint(R) * 32u;
+    const uint wd0 = row0 * nb + (lane >> 1u) + sub * uint(R) * 16u;
+    V4 xv = V4(pc.xq);
+    F32r xdv = F32r(pc.xd);
+
+    float acc[R][8];
+    for (int r = 0; r < R; ++r)
+        for (int c = 0; c < 8; ++c) acc[r][c] = 0.0;
+
+    for (uint st = 0u; st < steps; ++st) {
+        uvec4 w[R];
+        float dw[R];
+        for (int r = 0; r < R; ++r) {
+#if Q4
+            const uvec2 raw = wq.v[st * 256u + uint(r) * 32u + wq0];
+            w[r] = uvec4(raw.x & 0x0F0F0F0Fu, (raw.x >> 4u) & 0x0F0F0F0Fu, raw.y & 0x0F0F0F0Fu, (raw.y >> 4u) & 0x0F0F0F0Fu);
+#else
+            w[r] = wq.v[st * 256u + uint(r) * 32u + wq0];
+#endif
+            dw[r] = f16_at(d, wd0 + st * 128u + uint(r) * 16u);
+        }
+        for (int c = 0; c < 8; ++c) {
+            if (c >= ncols) break;
+            const float xs = xdv.f[uint(c) * nb + st * 16u + (lane >> 1u)];
+            const uvec4 x = xv.v[uint(c) * (n_in / 16u) + st * 32u + lane];
+#if Q4
+            int xsum = dp4a(0x01010101u, x.x, 0);
+            xsum = dp4a(0x01010101u, x.y, xsum);
+            xsum = dp4a(0x01010101u, x.z, xsum);
+            xsum = dp4a(0x01010101u, x.w, xsum);
+#endif
+            for (int r = 0; r < R; ++r) {
+                int isum = dp4a(w[r].x, x.x, 0);
+                isum = dp4a(w[r].y, x.y, isum);
+                isum = dp4a(w[r].z, x.z, isum);
+                isum = dp4a(w[r].w, x.w, isum);
+#if Q4
+                isum -= 8 * xsum;
+#endif
+                acc[r][c] = fma(dw[r] * xs, float(isum), acc[r][c]);
+            }
+        }
+    }
+
+    // df2_reduce_store_cols<R>: tsum over the R rows, then the lane tsum_lane(r_out) stores row r_out
+    int r_out = 0;
+    for (int b = 0; b < LOGR; ++b) r_out = (r_out << 1) | int((lane >> uint(4 - b)) & 1u);
+    int store_lane = 0;
+    for (int b = 0; b < LOGR; ++b) store_lane |= ((r_out >> (LOGR - 1 - b)) & 1) << (4 - b);
+    F32 yo = F32(y);
+    for (int c = 0; c < 8; ++c) {
+        if (c >= ncols) break;
+        float v[R];
+        for (int r = 0; r < R; ++r) v[r] = acc[r][c];
+        uint o = 16u;
+        for (int cnt = R; cnt > 1; cnt >>= 1) {
+            const int h = cnt >> 1;
+            const bool hi = (lane & o) != 0u;
+            for (int j = 0; j < h; ++j) {
+                const float send = hi ? v[j] : v[j + h];
+                const float keep = hi ? v[j + h] : v[j];
+                v[j] = keep + subgroupShuffleXor(send, o);
+            }
+            o >>= 1u;
+        }
+        float s = v[0];
+        for (; o >= 1u; o >>= 1u) s += subgroupShuffleXor(s, o);
+        if (int(lane) == store_lane) yo.f[uint(c) * uint(n_out) + row0 + sub * uint(R) + uint(r_out)] = s;
+    }
+}

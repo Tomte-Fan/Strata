@@ -1,7 +1,7 @@
 // src/engine/qsa_chain.cpp - the QSA decode chain's selection, window and output gates on Vulkan:
 // the small kernels between the KV gather and the attention output.
 //
-//   verify_kernels.cu  window_ids, window_ids_floor   shaders/window_ids.comp
+//   verify_kernels.cu  window_ids, window_ids_floor(s) shaders/window_ids.comp
 //   qsa.cu             qsa_index_step                 shaders/qsa_index.comp
 //   qsa.cu             qsa_gate_apply_f32            shaders/qsa_gate.comp mode 0
 //   native_qsa.cu      native_qsa_gate_apply         shaders/qsa_gate.comp mode 1
@@ -106,14 +106,16 @@ struct PcGate {
 };
 static_assert(sizeof(PcGate) == 40, "qsa_gate.comp's push block");
 
+// mode: 0 window_ids, 1 one floor (floor_cell[0]), 2 a floor per query (floor_cell[q])
 void window_ids_impl(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, const int32_t* floor_cell,
-                     void* stream, const char* what) {
+                     int32_t mode, void* stream, const char* what) {
     if (n <= 0) return;
     need(steps != nullptr && ids != nullptr, what, "a buffer is null");
     need(n <= 65535, what, "n exceeds Vulkan's minimum grid-y bound (65535)");
     need(ids_stride >= 0 && uint64_t(n - 1) * uint64_t(ids_stride) + 32768u <= 0xFFFFFFFFull, what,
          "ids rows exceed a 32-bit index");
-    const PcWindow pc{floor_cell == nullptr ? 0 : 1,
+    need((mode == 0) == (floor_cell == nullptr), what, "the floor cell is null");
+    const PcWindow pc{mode,
                       window,
                       n,
                       0,
@@ -152,14 +154,21 @@ void qsa_gate(int32_t mode, const float* attn, const float* q_full, float* out, 
 
 // verify_kernels.cu:1100
 void window_ids(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride, void* stream) {
-    window_ids_impl(steps, n, window, ids, ids_stride, nullptr, stream, "window_ids");
+    window_ids_impl(steps, n, window, ids, ids_stride, nullptr, 0, stream, "window_ids");
 }
 
 // verify_kernels.cu:1122
 void window_ids_floor(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride,
                       const int32_t* floor_cell, void* stream) {
     need(floor_cell != nullptr, "window_ids_floor", "the floor cell is null");
-    window_ids_impl(steps, n, window, ids, ids_stride, floor_cell, stream, "window_ids_floor");
+    window_ids_impl(steps, n, window, ids, ids_stride, floor_cell, 1, stream, "window_ids_floor");
+}
+
+// verify_kernels.cu:2141 - the MTP draft batch: each query's own floor (its session's KVA cell floor)
+void window_ids_floors(int32_t* steps, int n, int window, int32_t* ids, int64_t ids_stride,
+                       const int32_t* floor_cells, void* stream) {
+    need(floor_cells != nullptr, "window_ids_floors", "the floor cells are null");
+    window_ids_impl(steps, n, window, ids, ids_stride, floor_cells, 2, stream, "window_ids_floors");
 }
 
 // qsa.cu:608 - one workgroup per pooled block, one warp per indexer head, the grid a constant capacity.

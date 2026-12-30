@@ -1,0 +1,63 @@
+// wait_spin.comp - the verify window's hand-off waits as a dispatch (verify_kernels.cu's wait_flag_ge,
+// wait_flag_ge_or, wait_handoff and elementwise.cu's doorbell_wait): one thread polls a word of pinned host memory
+// the CPU raises, and the stream goes on when it is reached - no submit, no drain, no host round trip.
+//
+// The words live in DEVICE-UNCACHED host memory (VK_AMD_device_coherent_memory: the runtime's cudaHostAlloc takes
+// that type when it can), so every load here is a fresh read over PCIe and the CPU's write shows up; in cached memory
+// a poll reads its own L2 line forever (measured with a probe kernel on an RX 6900 XT, 2026-11-22).  The
+// host side (verify_waits.cpp) records this only for words in such memory, and keeps its host callback otherwise.
+//
+//   mode 0  wait until flag >= value          (wait_flag_ge; wait_flag_ge_or when has_skip; wait_handoff when has_err)
+//   mode 1  wait until flag == *seq           (doorbell_wait; seq re-read every pass)
+//
+// BOUNDED: after `max_iter` polls the wait gives up, writes 1 to the error word when there is one (wait_handoff's
+// contract) and returns, so a flag that never comes costs a slow window, not a GPU reset.
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform P {
+    uint mode;
+    uint value;
+    uint has_skip;
+    uint has_err;
+    uint max_iter;
+    uint tag;        // the recorded wait's number (verify_waits.cpp), written to the debug words when it gives up
+} p;
+
+#ifdef WAIT_ATOMIC
+#define RO
+#else
+#define RO readonly
+#endif
+layout(binding = 1) coherent RO buffer Flag { volatile uint v[]; } bflag;
+layout(binding = 2) coherent RO buffer Seq { volatile uint v[]; } bseq;
+layout(binding = 3) coherent RO buffer Skip { volatile uint v[]; } bskip;
+layout(binding = 4) coherent buffer Err { volatile uint v[]; } berr;
+// the wait that gave up: [0] its tag + 1, [1] the value it waited for, [2] the flag it last read, [3] how many gave up
+layout(binding = 5) coherent buffer Dbg { volatile uint v[]; } bdbg;
+
+// WAIT_ATOMIC (wait_spin_atomic): the words are in ordinary, GPU-cached host memory (RDNA4's RADV has no
+// device-uncached type): a plain load in a loop is served from the L2 and never sees the CPU's write, an atomic one
+// does (vk_hostmap_test's spin arm, RX 9070 XT: 8.7M polls a second)
+#ifdef WAIT_ATOMIC
+#define RD(b) atomicAdd(b.v[0], 0u)
+#else
+#define RD(b) b.v[0]
+#endif
+
+void main() {
+    if (p.has_skip != 0u && RD(bskip) == p.value) return;   // the stage was skipped
+    for (uint it = 0u; it < p.max_iter; ++it) {
+        const uint f = RD(bflag);
+        if (p.mode == 1u ? f == RD(bseq) : f >= p.value) {
+            memoryBarrierBuffer();   // the CUDA __threadfence_system() after the spin
+            return;
+        }
+    }
+    if (p.has_err != 0u) berr.v[0] = 1u;
+    bdbg.v[0] = p.tag + 1u;
+    bdbg.v[1] = p.value;
+    bdbg.v[2] = bflag.v[0];
+    bdbg.v[3] = bdbg.v[3] + 1u;
+}
