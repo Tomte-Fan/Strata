@@ -69,6 +69,13 @@ struct MtpState {
     void sampled_mode(bool on);
     double plain_ms() const { return cw[1] > 0 ? cw[1] : (cw0[1] > 0 ? cw0[1] : 16.6); }
     bool gate_closed() const;
+    // a new request on a gate that has been closed for 64 cycles or more: other text, so drafting gets `reopen` ms of moving average (about ten
+    // times that in lost time) to prove itself again.  Without it a few losing cycles on a cold cache kept a server on plain steps for the next
+    // loan_explore cycles, five short replies.  NCVK_MTP_REOPEN=0: only the exploring cycles open it
+    double reopen = 2.0;
+    bool robust = true;            // note_window: a window size's time starts from the table and one reading counts for at most 1.5 times the estimate (NCVK_MTP_ROBUST=0: as read)
+    uint64_t closed_run = 0;       // gated cycles since the gate last closed
+    void new_request();
     // the gain gate closes only on a card where a window of 2 rows costs more than gate_ratio plain steps (NCVK_MTP_GATE_RATIO).
     // RX 9070 XT 1.50 (spec runs): the gate gave 65.1-65.4 tok/s on nc-prompts8 against 64.0-64.6 without it.  RX 7900 XTX 1.30: the
     // gate cost: nc-prompts8 decode-only 103.6-103.8 with it, 105.0-107.1 without; look4 131.8-136.7 with, 139.9 without (2026-12-22)
