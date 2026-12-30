@@ -15,6 +15,12 @@
 // every 4096 prompt tokens, the end of each prompt and the end of each generation; a request resumes from the checkpoint with the longest
 // token prefix common to the new prompt (it must leave >= 1 token to forward, to get logits). A checkpoint is dropped when a later request
 // overwrote the KV beyond its common prefix.
+//
+// Drafting (--dmtp5 SHARD, or --spec 1 for the lookup alone): INFO says mtp=1 when the DMTP-5 drafter is loaded.  A greedy request
+// (temperature <= 0) runs the speculative cycle of ncvk_spec.hpp: the answer is the plain greedy one (a verify window gives the decode
+// step's bits), more tokens a step where drafts are accepted.  A sampled request decodes one token a step.  The drafter's window is filled
+// as the prompt's chunks run, and a checkpoint keeps it (with its position and h_prev), so a resumed request drafts with the whole window.
+// DONE's <mtp_acc> <mtp_drafted> count the DMTP-5 drafts; the lookup's are on stderr ("[ncvk] spec: ...").
 #include "ncvk_engine.hpp"
 
 namespace ncvk {

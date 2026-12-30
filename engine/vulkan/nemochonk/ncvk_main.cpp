@@ -2,9 +2,11 @@
 // for golden/KL, speed rows, and the strata-nemochonk entry points the server starts (--serve, --info, --version).
 //   strata-nemochonk --pack P.strata --prompts prompts.txt --gen N [--dump out.bin] [--chunk 1024] [--ctx 32768] [--pool-gib X] [--prof]
 //   strata-nemochonk --pack ... --bench-prefill 4096 [--bench-decode 64]
+//   strata-nemochonk spec | ident | ident2 | bench-window --model PACK --prompts P.json ...   (speculative decoding: ncvk_spec_cmd.cpp)
 // prompts.txt: one prompt per line: "<name> <id> <id> ..."
 #include "ncvk_engine.hpp"
 #include "ncvk_serve.hpp"
+#include "ncvk_spec.hpp"
 #include "ncx_pack.hpp"
 
 #include "strata/gpu/vulkan.hpp"
@@ -210,6 +212,11 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--prof") o.prof = true;
+        else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--dmtp5-lossy") o.lossy = true;
+        else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
+        else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else {
             // flags of the CUDA engine that this one has no use for (vision, drafter, second card, CPU experts ...): accepted and ignored, said on stderr
             std::string val;
@@ -237,6 +244,10 @@ int main(int argc, char** argv) {
     if (argc >= 2 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
         std::printf("strata-nemochonk %s (ncvk runtime, NemoChonk .strata v3.1, Vulkan)\n", NCVK_VERSION);
         return 0;
+    }
+    if (argc >= 2) {  // speculative decoding: spec / ident / ident2 / bench-window (ncvk_spec_cmd.cpp)
+        const std::string c = argv[1];
+        if (c == "spec" || c == "ident" || c == "ident2" || c == "bench-window") return ncvk::spec_main(argc, argv);
     }
     for (int i = 1; i < argc; ++i) { const std::string a = argv[i]; if (a == "--serve" || a == "--info" || a == "--model") return strata_entry(argc, argv); }
     for (int i = 1; i < argc; ++i) if (std::string(argv[i]) == "--selftest-topk") return selftest_topk() ? 1 : 0;
@@ -271,6 +282,11 @@ int main(int argc, char** argv) {
         else if (a == "--speed-tokens") speed_tokens = nx();
         else if (a == "--bench-decode") bench_decode = std::atoi(nx().c_str());
         else if (a == "--bench-pcie") bench_pcie_on = true;
+        else if (a == "--dmtp5") o.dmtp5 = nx();
+        else if (a == "--dmtp5-lossy") o.lossy = true;
+        else if (a == "--spec") o.spec = std::atoi(nx().c_str()) != 0;
+        else if (a == "--mtp-depth") o.mtp_depth = std::atoi(nx().c_str());
+        else if (a == "--dcut") o.dcut = static_cast<float>(std::atof(nx().c_str()));
         else { std::fprintf(stderr, "unknown arg %s\n", a.c_str()); return 2; }
     }
     try {
@@ -318,6 +334,25 @@ int main(int argc, char** argv) {
                     }
                     E.all_cb = nullptr;
                     std::printf("golden %s: %zu positions in %.1fs\n", name.c_str(), ids.size(), now_s() - g0);
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (E.o.spec && !df) {  // --spec 1 / --dmtp5: the same greedy tokens through the speculative cycle (LOOK, then DMTP-5 when loaded)
+                    static Look lk;
+                    SpecStats st;
+                    SpecOpts so;
+                    so.eos = -1;  // (gen tokens, as the plain loop below)
+                    std::vector<int32_t> gens;
+                    double tpf = 0;
+                    const double s0 = now_s();
+                    spec_generate(E, ids, gen, gens, true, lk, st, so, &tpf);
+                    const double s1 = now_s();
+                    std::printf("%s prompt %zu gen", name.c_str(), ids.size());
+                    for (auto g : gens) std::printf(" %d", g);
+                    std::printf("  | prefill %.2fs (%.1f tok/s) decode %.1f tok/s (speculative: windows %llu drafted %llu accepted %llu, dmtp5 %llu/%llu, look %llu/%llu)\n",
+                                tpf, ids.size() / tpf, (gens.size() - 1) / std::max(1e-9, (s1 - s0) - tpf), static_cast<unsigned long long>(st.windows),
+                                static_cast<unsigned long long>(st.drafted), static_cast<unsigned long long>(st.accepted), static_cast<unsigned long long>(st.mtp_accepted),
+                                static_cast<unsigned long long>(st.mtp_drafted), static_cast<unsigned long long>(st.look_accepted), static_cast<unsigned long long>(st.look_drafted));
                     std::fflush(stdout);
                     continue;
                 }
