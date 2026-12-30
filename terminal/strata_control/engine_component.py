@@ -1864,7 +1864,7 @@ def program_path(exe: Path, program: str) -> Path:
     return Path(exe).parent / (program + suffix)
 
 
-_VISION_PROGRAMS = frozenset({"strata-vision", "strata-vision-hip", "strata-vision-sycl"})
+_VISION_PROGRAMS = frozenset({"strata-vision", "strata-vision-hip", "strata-vision-sycl", "strata-vision-vulkan"})
 
 
 def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, full: bool = True) -> str:

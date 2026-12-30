@@ -15,6 +15,7 @@ from pathlib import Path
 from strata_control import engine_component
 from strata_control import reader_room
 from strata_control import hipblaslt_tuning
+from strata_control import vision_reader
 
 from serve import nemochonk_kind
 from serve.server_parts.base import LOOPBACK_NAMES
@@ -842,6 +843,20 @@ def _reader_in_component_engine_dir(path_str: str) -> bool:
         return False
 
 
+def _other_amd_reader(vision: dict, package: Path, old: str) -> None:
+    """The run config names the AMD reader of the other engine family (HIP / Vulkan: the person chose the other engine after setup), and `package`
+    has none of that name: its own reader on the card, else its CPU reader. Changes `vision` in place; with neither, nothing."""
+    readers = vision_reader.find(package, os.name == "nt")
+    if readers["gpu"] is not None and vision_reader.is_amd_reader(readers["gpu"]):
+        vision["exe"] = str(readers["gpu"])
+    elif readers["cpu"] is not None:
+        vision["exe"], vision["gpu"] = str(readers["cpu"]), False
+        vision.pop("cpu_exe", None)
+    else:
+        return
+    print(f"[strata] the engine in use has no {engine_component.reference_program(old)}; its own picture reader {vision['exe']} is used", flush=True)
+
+
 def with_current_reader(cfg: dict, package: Path) -> dict:
     """The picture reader (vision "exe", "cpu_exe") may be a component reference (`component:<id>/<reader>`) or an
     absolute path inside an engine package folder whose name carries an engine version: after an engine update or
@@ -867,6 +882,9 @@ def with_current_reader(cfg: dict, package: Path) -> dict:
                     if cand.is_file():
                         fixed[key] = str(cand)
                         break
+                else:
+                    if key == "exe" and vision_reader.is_amd_reader(old):
+                        _other_amd_reader(fixed, package, old)
             continue
         if os.path.isabs(old):
             base = old.replace("\\", "/").rsplit("/", 1)[-1]

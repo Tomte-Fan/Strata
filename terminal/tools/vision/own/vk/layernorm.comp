@@ -1,0 +1,28 @@
+// out = LayerNorm(x) * w + b into `kind` (0 float32, 1 float16), one workgroup a row of D (vit_gpu.cu k_layernorm: the mean, then the variance about it).
+#version 450
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint64_t x, w, b, out_; float eps; int D, kind; } pc;
+shared float red[256];
+float wg_sum(float s) {
+    red[gl_LocalInvocationID.x] = s;
+    barrier();
+    for (uint o = 128u; o > 0u; o >>= 1u) {
+        if (gl_LocalInvocationID.x < o) red[gl_LocalInvocationID.x] += red[gl_LocalInvocationID.x + o];
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+void main() {
+    const uint row = gl_WorkGroupID.x, D = uint(pc.D), base = row * D, lid = gl_LocalInvocationID.x;
+    F32 X = F32(pc.x); F32 W = F32(pc.w); F32 B = F32(pc.b);
+    float s = 0.0;
+    for (uint i = lid; i < D; i += 256u) s += X.v[base + i];
+    const float mean = wg_sum(s) / float(D);
+    float v = 0.0;
+    for (uint i = lid; i < D; i += 256u) { const float d = X.v[base + i] - mean; v += d * d; }
+    const float scale = inversesqrt(wg_sum(v) / float(D) + pc.eps);
+    for (uint i = lid; i < D; i += 256u) st_kind(pc.out_, base + i, (X.v[base + i] - mean) * scale * W.v[i] + B.v[i], pc.kind);
+}
