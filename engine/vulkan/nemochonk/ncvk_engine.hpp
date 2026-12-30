@@ -128,6 +128,14 @@ struct Opts {
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
+    bool spec = false;            // speculative decoding: the GDP history (kHistSlots states a layer) and the verify window's buffers
+    std::string dmtp5;            // the DMTP-5 drafter's shard (ncvk_mtp.cpp; turns spec on); loaded before the expert pool is sized
+    int mtp_depth = 0;            // drafts a cycle at most (0: the drafter's default, 3)
+    float dcut = -1.f;            // a chained draft only after one with at least this probability (< 0: the drafter's default, 0.35)
+    // LOSSY verify windows (--dmtp5-lossy or NCVK_WIN_LOSSY=1; off by default): a window's S8R trunk products take its rows in one pass
+    // with int8 activations (gemv_rows_q8) instead of each row in the decode step's order, so a window costs less but its rows are not
+    // the plain decode's bits: the drafted answer is no longer the plain answer.  Plain decode steps do not change.
+    bool lossy = false;
 };
 
 struct Prof {
@@ -196,6 +204,9 @@ struct Pool {
 };
 
 bool promo_pipe_wanted(double free_gib_after_fixed);  // ncvk_engine.cpp: the pipelined admissions are wanted (Engine::promo_pipe)
+// S8_K superblocks [N][K] -> the engine's S8R (int8 [N][K], then fp16 group scales [N][K/64]); ncvk_engine.cpp
+void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst);
+struct MtpState;                                       // ncvk_mtp.hpp
 
 class Engine {
 public:
@@ -208,6 +219,10 @@ public:
     std::unordered_map<std::string, Tensor> tens;
     std::vector<ExpertEntry> ents;  // [28*512]
     std::vector<float> prior;       // residency prior per expert (STRP prior, Section 2)
+    // the VRAM pool's first experts: by prior per byte (1, the default: more slots of the small slabs, more expected hits a GiB) or by
+    // prior (NCVK_SEED=0, the order before 2026-12-23).  seed_rank[g]: the expert's place in that order (-1: none)
+    int seed_mode = 1;
+    std::vector<int> seed_rank;
     std::string manifest_text;      // Section 0 JSON (manifest path only)
     const uint8_t* sec4 = nullptr;
     uint8_t* e8p = nullptr;
@@ -225,13 +240,20 @@ public:
     float *y1 = nullptr, *xall = nullptr;
     // matrix product Y[M][N] = X[M][K] . W[N][K]^T
     void mm(int code, const uint8_t* W, int N, int K, const float* X, float* Y, int M) {
+        if (vexact && M >= 2 && M <= kHistSlots) {  // a verify window: every row as the decode step computes it
+            if (vlossy && gemv_rows_q8(q, code, W, N, K, X, Y, M, lq_x, lq_s)) return;  // (a lossy window: its rows in one pass, int8 activations)
+            if (gemv_rows(q, code, W, N, K, X, Y, M)) return;
+            for (int m = 0; m < M; ++m) gemv(q, code, W, N, K, X + static_cast<size_t>(m) * K, Y + static_cast<size_t>(m) * N, 1);
+            return;
+        }
         if (M >= 16 && mm_dense(q, code, W, N, K, X, Y, M)) return;
         gemv(q, code, W, N, K, X, Y, M);
     }
     uint8_t *rf1_d = nullptr, *rf2_d = nullptr;
     size_t tiles_cap = 0;
     struct Pool* pool = nullptr;
-    void stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done);
+    // dst (not null): slab i goes to dst[i] when that is not null (a decode cache slot: Engine::pp_admit), else to its scratch slot
+    void stage_slots(const std::vector<std::pair<int, const ExpertEntry*>>& slots, gpu::Event done, const std::vector<uint8_t*>* dst = nullptr);
     std::vector<gpu::Event> ev_round, ev_copy_round;  // prefill MoE: per round, its kernels done / its expert copies done
     gpu::Event ev_dec = nullptr;                      // decode MoE: the staged misses landed
     size_t scratch_bytes = 0;
@@ -263,7 +285,10 @@ public:
     bool pipe_wanted = false;           // promo_pipe_wanted() at the ring's setup
     bool promo_pipe = false;
     int ring_half = 0;                  // the half the current (or last) decode step took
-    CopyEnt* promo_h = nullptr;         // [moe layer][10] admission copies of the step (pinned; bytes 0: none)
+    CopyEnt* promo_h = nullptr;         // [moe layer][promo_w] admission copies of the step (pinned; bytes 0: none)
+    int promo_w = 10;                   // admissions a layer and step: 10, or 80 with Opts::spec (a verify window misses up to 80 a layer)
+    int promo_fill = 10;                // with Opts::spec: the entries the fullest row of the step holds (the copy launches take that many)
+    int promo_n() const { return o.spec ? promo_fill : 10; }
     int ring_base() const { return promo_pipe ? ring_half * (nring / 2) : 0; }
     int ring_slots() const { return promo_pipe ? nring / 2 : nring; }
     uint64_t tick_no = 0;
@@ -274,10 +299,153 @@ public:
     gpu::Event ev_flush[kFlushEv] = {};  // the decode step's mid-step submits (one event per submit point of the step)
     void init_cache();
     void promote_step();
+    // PROMPT-END ADMISSIONS (NCVK_PP_ADMIT=K, 0: off; 80 by default): the last chunk of a prompt admits up to K of each MoE layer's missed
+    // experts into the decode cache: the last row's experts first, then the ones more of the chunk's last pp_admit_rows rows used.  Their
+    // slabs are copied over PCIe into a cache slot instead of a scratch slot (the copy the prompt makes anyway), the prompt's products read
+    // them there.  The answer's first decode steps route much as the prompt's last rows did; without it they miss and copy those experts
+    // over PCIe again
+    int pp_admit = 80;
+    int pp_admit_rows = 32;             // (NCVK_PP_ADMIT_ROWS) the candidates: the experts of the chunk's last rows
+    int pp_admit_pct = 50;              // (NCVK_PP_ADMIT_PCT) the victims: among the oldest this percent of the layer's slots
+    bool pp_admit_now = false;          // this prompt chunk is the last one: its MoE layers admit
+    // only a prompt read from position 0 (reset sets it; the server clears it when it resumes from a checkpoint): a resumed conversation's
+    // answer runs on the experts its last answer left in the cache.  RX 9070 XT, --spec 1, admitting on resumed prompts too: a 4-turn
+    // conversation 109.0-109.2 -> 108.4-108.9 tok/s, regenerate 98.6-99.1 -> 97.5-98.5 (2026-12-23)
+    bool pp_fresh = true;
+    long n_pp_admitted = 0;
+    // a cache slot for expert g (layer slot * 512 + id): the next LRU slot of its size that the current tick has not used and that is free
+    // or holds an expert of g's own layer not in `busy` (the experts of that layer the running chunk reads); its old expert goes back to RAM.
+    // Null: none
+    uint8_t* take_slot(int g, const std::vector<std::vector<int32_t>>* busy);
+    int adm_layer = -1;  // take_slot's victim list: for this layer, tick and slot size
+    uint64_t adm_tick = 0;
+    uint32_t adm_bytes = 0;
+    std::vector<int> adm_victims;
+    size_t adm_vi = 0;
     size_t pool_bytes = 0, trunk_bytes = 0, ram_bytes = 0;
     int n_ram = 0;
     std::vector<uint8_t*> exp_host;  // per expert: pinned RAM copy (RAM tier) or null
     int n_resident = 0;
+
+    // SPECULATIVE DECODING (Opts::spec).  A verify window runs T = 2..kHistSlots tokens (the last fed token, then the drafts) through the
+    // trunk at once with every product and reduction done as the decode step does it for one token (vexact: nc_gemv1m.comp, the hist GDP
+    // conv, per-row decode attention, nc_moe_vprep.comp + the decode expert products, the fused state norm), so row t's logits equal the
+    // decode step's bit for bit and the greedy answer does not change.  The GDP layers store their state after every token (record_hist);
+    // a partial accept copies the state after the last accepted token back in one launch (rollback); the DSA caches only need `past`.
+    static constexpr int kHistSlots = 8;
+    bool vexact = false;
+    bool vlossy = false;                                // (Opts::lossy) the window in progress is a lossy one (Engine::mm)
+    uint8_t* lq_x = nullptr;                            // (Opts::lossy) a window product's int8 activation rows [kHistSlots][K max]
+    float* lq_s = nullptr;                              // and their scales, one a run of 16
+    bool record_hist = false;
+    bool win_rows_moe = false;                          // the last window's MoE took the rows path (it fills the expert cache's history)
+    // the window's experts grouped by expert (nc_moe_vdedup.comp, nc_multi2t.comp; NCVK_WIN_NODEDUP=1: one item a token and expert)
+    VItem* vitems_d = nullptr;                          // [2][80]
+    int32_t *whist_d = nullptr, *whist_h = nullptr;     // [moe layer][160]: the window's routed ids [80], then their ring slots [80]
+    bool hist_win = false;
+    bool win_dedup = true;                              // the last window's MoE took the grouped path                              // the cache's history to read is the window's (whist_h), not a step's (hist_h)
+    // ring_cnt[8] (Opts::spec): [0] the step's ring slots taken, [1] the layer's item count, [2] layer-ring slots, [3] misses read from pinned
+    // RAM, [4..5] the layer ring's address, [6] layer-ring copies, [7] items (the last three: statistics).  The LAYER RING is the prompt's
+    // expert scratch (y1), free during a window: a miss past the step's ring is copied there and computed, and the next layer reuses it.
+    int n_lring = 0;
+    // window statistics (NCVK_WIN_STATS=1; a read after every window): windows, routed pairs, items, misses, layer-ring copies, RAM reads
+    bool win_stat = false;
+    double ws[7] = {};
+    uint32_t ws_prev[16] = {};
+    // LENT SLOTS (NCVK_WIN_LEND=0: off; lend_init).  A window's misses beyond the step's ring went to the layer ring, and the expert cache
+    // never admitted them: a drafting answer kept a colder cache than plain decode (RX 9070 XT, a conversation of file copies: 662 misses a
+    // window of 7.7 rows, 96 admitted).  Before a window the host lends each MoE layer and size class about as many least recently used
+    // slots of the cache as it missed lately (slots the last step used are not lent); their experts leave the directory; a missed slab of that layer and size is copied over PCIe
+    // straight into a lent slot and computed from there (nc_moe_vdedup.comp).  After the window a used slot keeps its new expert (admitted
+    // without a copy), an unused one gets its old expert back.  The experts' bits do not change, only where the window reads them.
+    int lend_k = 0, lend_c = 0, lend_stride = 0;
+    std::vector<uint32_t> lend_bytes;  // [C] the classes' slab sizes
+    std::vector<int> lend_kc;          // [C] a table row's length
+    uint8_t* lend_tab = nullptr;       // pinned: the table nc_moe_vdedup.comp reads (header, then addr[layer][C][K])
+    uint32_t *lend_cnt_d = nullptr, *lend_cnt_h = nullptr;  // [layer][C] takes
+    int32_t *lend_rec_d = nullptr, *lend_rec_h = nullptr;   // [layer][C][K] the expert that took a slot
+    struct Lent { int slot, expert; uint64_t last; };
+    std::vector<Lent> lent;            // [layer][C][K] (slot -1: none)
+    bool lend_live = false;
+    double ls_lent = 0, ls_used = 0, ls_win = 0, ls_want = 0, ls_demand = 0;  // statistics
+    void lend_init();
+    std::vector<double> lend_rate;     // [layer][C] misses a window row brought lately
+    double lend_margin = 1.25;         // lent = rate * T * margin + 1 (NCVK_WIN_LEND_MARGIN)
+    void lend_begin(int T);
+    void lend_end();
+    // (a test) NCVK_CACHE_CHECK=1: the expert cache's books against the card: every cached slot holds its expert's bytes (read back and
+    // compared with the RAM copy), the directory points where the books say.  Throws on the first bad slot.  slots_only: only these slots.
+    // The server checks every slot at a request's start and end; promote_step the miss ring before an admission and the admitted slots a
+    // step later; lend_end the slots a window took.  2: also the admitted slots after every MoE layer of the next step (with
+    // NCVK_PROMO_PIPE=0, whose admissions are done before the step).  Slow: a test of the books, not of speed
+    int cache_check_on = -1;
+    std::vector<int> ck_taken, ck_admitted;
+    bool cache_check_wanted() { if (cache_check_on < 0) cache_check_on = std::getenv("NCVK_CACHE_CHECK") ? std::atoi(std::getenv("NCVK_CACHE_CHECK")) : 0; return cache_check_on > 0; }
+    void cache_check(const char* where, const std::vector<int>* slots_only = nullptr);
+    // MEMORY ON LOAN TO THE EXPERT CACHE.  Some buffers are idle for long stretches; while they are, the decode expert cache carves slots
+    // of its size classes over them, and takes them back (their experts go back to RAM, the buffer's contents are copied back from pinned
+    // RAM where it has some) before the buffer is used again.  A group that is lent rarely is filled at once with the most used experts
+    // the cache does not hold (by the residency prior, from the RAM tier); the others start empty and fill with the step's admissions.
+    //  kLoanHist (NCVK_SPEC_LOAN=0: off): the GDP history of the verify windows (241.5 MiB), lent by a request that does not draft and,
+    //    with NCVK_HIST_LOAN=1, after hist_idle cycles without a window (taken back before the next one: ncvk_spec.cpp).
+    //  kLoanDraftWin (the same switch): the DMTP-5 drafter's weights for its context window (lin_e, lin_h, wk, wv), lent by a request that
+    //    does not draft.
+    //  kLoanDraftStep (the same switch): its weights for a draft step, its hot experts and its head (0.35 GiB): lent by a request that
+    //    does not draft, and while the DMTP-5 gain gate is closed (an exploring cycle takes them back: mtp_draft).
+    //    RX 9070 XT, 2026-12-22, 8 sampled chats x 200: the drafter's VRAM took 3394 -> 3108 resident experts and 67.7 -> 65.6 tok/s (a
+    //    plain server with 0.65 GiB more reserve: 65.5).  Lent: a --dmtp5 server against the plain one, sampled 66.2 / 68.5 -> 69.3 /
+    //    70.3 (with the KV bands and prompt rows lent in both), greedy chat 66.5 / 68.6 -> 69.1 / 70.3.  The rest of the gap stays: a
+    //    sampled-only server 68.6 / 69.6 with 58 slots fewer, where a plain server with 70 fewer gave 69.1; filling the lent slots at once
+    //    changed nothing.
+    //  kLoanPrompt (NCVK_PROMPT_LOAN=0 / 1: off / on; on by default on the RX 9070 XT): a prompt chunk's activation rows past the first 16 (about 0.7 MiB a row, 0.64 GiB with
+    //    1024-row chunks), used only by a prompt chunk (each takes them back); decode steps and verify windows read 8 rows at most.
+    //  kLoanKv0.. (NCVK_KV_LOAN=0 / 1: off / on, on by default on the RX 9070 XT; NCVK_KV_BAND=N positions a band, 8192): the attention layers' KV cache in bands (band 0 is never
+    //    lent): the bands past the conversation's end (kv_lend_from: reset, a resumed request), taken back as it grows into them (kv_need,
+    //    before a step's admissions).  20 KiB a position over the 8 attention layers: 160 MiB a band, 0.47 GiB of --ctx 32768.
+    //    kLoanPrompt and the KV bands: RX 9070 XT, 2026-12-22, plain server, every phase identical, decode tok/s off -> on: --ctx 32768
+    //    chat 68.5 -> 70.3, sampled 68.4 -> 70.3, conversation 65.8 -> 67.9, regenerate 67.2 -> 69.2, a 8599-token prompt 66.5 -> 68.2;
+    //    --ctx 65536 chat 66.1 -> 69.3, sampled 65.9 -> 69.2, conversation 63.3 -> 66.8, 8599-token prompt 64.0 -> 67.4.
+    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanKv0 = 4;
+    struct Loan { uint8_t* ptr; size_t bytes; uint8_t* host; };   // host: the contents to copy back (pinned), or null (none to keep)
+    struct LoanGroup { std::vector<Loan> loans; std::vector<int> slots; bool on = false, cache = false, fill = false; const char* name = ""; };
+    std::vector<LoanGroup> lg = std::vector<LoanGroup>(kLoanKv0);
+    int kv_band = 0;                    // positions a KV band (0: no KV bands); band b is group kLoanKv0 - 1 + b
+    bool hist_loan = false;             // NCVK_HIST_LOAN=1: the history is lent between windows too (SpecRun::cycle)
+    int hist_idle = 16;                 // (NCVK_HIST_IDLE) cycles without a window before it is lent
+    void kv_need(int upto);             // the bands below position upto back from the cache (waits for the device when one is lent)
+    void kv_lend_from(int pos);         // the bands from pos on lent to the cache
+    double loan_ms = 0;                 // the last take back with a copy
+    uint64_t loan_takes = 0, loan_gives = 0;
+    std::vector<int> prior_order;       // the experts by residency prior, most used first (the fill of a lent group)
+    uint8_t* dalloc_loan(size_t n, const void* src, int group);  // a buffer of a group (src: its contents, n bytes; null: none to keep)
+    float* dalloc_rows(size_t rows, size_t per_row);  // a prompt buffer of rows x per_row floats, its rows past 16 in kLoanPrompt
+    bool loan_ok() const;
+    void loan_give(int g);              // the group's slots into the cache
+    void loan_take(int g);              // and out of it (waits for the device)
+    float* hfin_raw = nullptr;                          // [kHistSlots][D] the window's final hidden rows, before the lm_head's rotation
+    std::vector<float*> gdp_S_hist, gdp_prev_hist;      // per GDP layer [kHistSlots][state]
+    CopyEnt* rb_ents = nullptr;                         // [slot][n_rb]: the copies that put the state after token `slot` back
+    int n_rb = 0;
+    uint32_t rb_max = 0;
+    uint8_t* vones = nullptr;                           // 128 flags of 1
+    int32_t* am_h = nullptr;                            // pinned [16]: the window's argmax per row
+    int win_pos0 = 0, win_T = 0;
+    void alloc_spec();
+    // one window: vt[0..T) at the current position; am_h[t] = argmax of row t's logits.  Then rollback(n_acc): keep vt[0..n_acc]
+    void verify(const int32_t* vt, int T);
+    void rollback(int n_acc);
+    void step_begin();                                  // the decode expert cache's work before a step or a window
+    // a window's expert layer gives the decode step's bits only on the no-sync path (every expert in VRAM or pinned RAM, the miss ring).
+    // Otherwise (some experts in pageable RAM, NCVK_NO_ASYNC, NCVK_SIMPLE_MOE) its rows differ from the decode step's from the first MoE
+    // layer on (RX 9070 XT, 2026-12-22, --ram-gib 16: ident T=4 11780/12288 final hidden floats differ), so drafting is turned off there.
+    bool window_moe_rows_ok() const { return uniform_flags && async_ok && ring_ents && ring_cnt && hist_d && ones_d; }
+    bool window_exact() const { return window_moe_rows_ok() && !std::getenv("NCVK_SIMPLE_MOE") && !gdp_S_hist.empty() && am_h; }
+    MtpState* mtp = nullptr;                            // the DMTP-5 drafter (Opts::dmtp5), or null
+    std::function<void(int pos0, int n)> chunk_cb;      // (the drafter's prompt catch-up) after a prompt chunk's blocks, the state flushed
+    std::function<void(int bi, int n)> tap_cb;          // (ident) after every block, the state flushed
+    std::function<void(const char* name, const float* p, size_t n)> sub_cb;  // (ident) named buffers inside a block (cur_block)
+    int cur_block = -1;
+    void sub(const char* name, const float* p, size_t n) { if (sub_cb) sub_cb(name, p, n); }
 
     // state
     int past = 0;
@@ -288,6 +456,7 @@ public:
     // activation buffers
     int CH = 1024;
     float *qin, *qi, *wi, *scores, *dpart, *dsc;
+    float *dpart_r = nullptr, *dsc_r = nullptr;  // (Opts::spec) a verify window's attention scratch, kHistSlots rows
     float *st_a, *st_b, *st_m, *xa, *xb, *xt, *proj, *co, *qn, *kn, *beta, *decay, *gout, *gu, *qd, *ikr, *ato, *glog, *wts, *zin, *eo, *zr, *zn, *ur, *us, *um, *uf, *hbuf, *xin, *obuf, *emb, *hfin, *logits;
     int32_t *ids_d, *idx_d, *rows_d, *pos_d, *am_d, *sel_d;
 
@@ -345,7 +514,7 @@ public:
 
     void run_block(int bi, int T, int pos0);
     // a decode step's state update (wide_write) waits for the norm that reads the new state and runs inside it (nc_norm mode 4)
-    struct PendWrite { const float* pre = nullptr; const float* upd = nullptr; float* out = nullptr; float w[3] = {}, g[3] = {}; bool on = false; } pw;
+    struct PendWrite { const float* pre = nullptr; const float* upd = nullptr; float* out = nullptr; float w[3] = {}, g[3] = {}; bool on = false; int T = 1; } pw;
     void state_write(const float* pre, const float* upd, float* out, const float w[3], const float g[3], int T);
     void state_read_rms(const float* st, const float a[3], const float* nw, float* out, int T);
     void state_flush();
@@ -353,6 +522,7 @@ public:
     void dsa_layer(int lid, int T);
     void moe_layer(int lid, int T);
     void moe_layer_simple(int lid, int T);
+    void moe_layer_rows(int lid, int T);   // a verify window's routed experts (ncvk_moe.cpp)
     void dense_ffn(int lid, int T);
 
     float* cur;  // state buffer currently holding the residual streams

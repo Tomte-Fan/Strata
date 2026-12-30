@@ -5,6 +5,7 @@
 //   mode 3 moe_combine_rms1 (decode): zr[d] = sum_j wts[j] eo[j][d] (d < 768) and zn = rmsnorm(zr) * w; one work-group
 //   mode 4 wide_write_rms: the state update of nc_elem mode 5 and then mode 0 on the new state, one row a work-group (D <= 4096,
 //          D % 256 == 0): out2[t][s] = g[s] x[t][s] + w[s] b[t] (b = the sublayer's output [T][D]), out[t] = rmsnorm(sum_s a[s] out2[t][s]) * nw
+// NROWS 1 (the nc_norm_r pipeline, a verify window): mode 3 for T tokens, work-group t on eo [t][10][768], wts [t][10], zr / zn [t][768]
 #version 460
 #include "nc_common.glsl"
 layout(local_size_x = 256) in;
@@ -15,6 +16,20 @@ layout(push_constant) uniform P {
     float w0, w1, w2, g0, g1, g2;
 } p;
 shared float red[32];
+#ifndef NROWS
+#define NROWS 0
+#endif
+#if NROWS
+#define M3X (p.x + uint64_t(gl_WorkGroupID.x) * 30720u)
+#define M3B (p.b + uint64_t(gl_WorkGroupID.x) * 40u)
+#define M3O (p.out_ + uint64_t(gl_WorkGroupID.x) * 3072u)
+#define M3O2 (p.out2 + uint64_t(gl_WorkGroupID.x) * 3072u)
+#else
+#define M3X p.x
+#define M3B p.b
+#define M3O p.out_
+#define M3O2 p.out2
+#endif
 
 float group_sum(float v, int slot0) {
     const int tid = int(gl_LocalInvocationID.x);
@@ -91,15 +106,15 @@ void main() {
         [[unroll]] for (int k = 0; k < 3; ++k) {
             const int d = tid + 256 * k;
             float acc = 0.0;
-            for (int j = 0; j < 10; ++j) acc += F32(p.b).v[j] * F32(p.x).v[j * 768 + d];
+            for (int j = 0; j < 10; ++j) acc += F32(M3B).v[j] * F32(M3X).v[j * 768 + d];
             v[k] = acc;
-            F32(p.out_).v[d] = acc;
+            F32(M3O).v[d] = acc;
             ss += acc * acc;
         }
         const float inv = inversesqrt(group_sum(ss, 0) / 768.0 + p.eps);
         [[unroll]] for (int k = 0; k < 3; ++k) {
             const int d = tid + 256 * k;
-            F32(p.out2).v[d] = v[k] * inv * (p.w != 0ul ? F32(p.w).v[d] : 1.0);
+            F32(M3O2).v[d] = v[k] * inv * (p.w != 0ul ? F32(p.w).v[d] : 1.0);
         }
     }
 }
