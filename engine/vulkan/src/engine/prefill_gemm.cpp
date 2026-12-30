@@ -345,6 +345,12 @@ void multiply(int32_t mode, const uint16_t* X, const uint16_t* W, float* Y, int6
 
 }  // namespace
 
+// the split-k scratch of `stream` (kSplitScratch bytes, made once, never freed) for prefill_hcd.cpp's product
+void* vk_split_scratch(void* stream, size_t* bytes) {
+    *bytes = kSplitScratch;
+    return split_scratch(stream);
+}
+
 // the destructor is gemm_host.cpp's (it has nothing to free here: an owned scratch is the caller's behind init's
 // own `init`... and `init` is this file's, so the free is here where the allocation is)
 
