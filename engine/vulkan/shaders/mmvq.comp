@@ -1,0 +1,505 @@
+// mmvq.comp - native_quantize_q8_1 and single-column native_mmvq (native_mmvq.cu:155, 2452-2540, 3094), the
+// dense GEMV seam.
+//
+// Two modes, one module, because they are one call pattern: a q8_1 image is produced by the first and consumed by
+// the second.
+//
+//   mode 0  quantize   one thread per activation element i of ncols * n_in contiguous elements; each warp's 32
+//                      lanes hold exactly one q8_1 block (n_in % 32 == 0 puts every warp start on a block
+//                      boundary) and shaders/q8_1_quant.glsl's q8_1_store writes it.  Columns are contiguous and
+//                      n_in is a multiple of 32, so the columns quantize as one vector exactly as CUDA does.
+//
+//   mode 2  swiglu     one thread per element: native_swiglu_quantize_q8_1 (native_mmvq.cu:176) - h =
+//                      (g / (1 + __expf(-g))) * up[i], quantized with the SAME block writer as mode 0.  This is the
+//                      shared expert's fused SwiGLU producer.
+//
+//   mode 1  gemv       one warp per weight row, the iq_gu.comp shape: row = workgroup * 8 + warp, column =
+//                      workgroup.y.  The dot decomposition is row_dot's (iq_kernels.cu:875), k = lane, lane + 32,
+//                      ... of nb * ipb calls with kbx = k / ipb and iqs = step * (k % ipb), summed with the
+//                      32-lane xor tree (warp_sum).  Weight and activation blocks are the vectors
+//                      iq_dots_impl.glsl already proves against the CUDA goldens (Q8_0, Q4_K, Q5_K, Q6_K and the
+//                      i-quants), so this module adds only the row wiring to a gated dot.
+//
+// Numerics: the summation order (which lane takes which dot, and the 16..1 butterfly) is this port's, not
+// native_mmvq.cu's kernel's, whose block/thread mapping differs per format and per n_in.  CUDA's own parity test
+// (src/kernels/native_dense_parity.cpp) holds the GEMV to a relative L1 bound against a double-precision
+// dequantized product, not to bits, so a defined order is the contract here too: tests/vk_mmvq_test.cpp pins the
+// device to bit-exactness against a host transcription of this order AND to the same relative L1 bound.
+//
+// The rows of a matrix allocated by NativeDense are contiguous, so the module binds nothing: weights, the q8_1
+// image and the output all arrive as u64 VkDeviceAddresses in the push constants (the host translates the
+// engine's device pointers with gpu::vulkan::device_address) and are read/written through GL_EXT_buffer_reference.
+//
+// Pins 32: the sum is CUDA's 32-lane xor tree; on a wave64 device an unpinned workgroup would reduce 64 lanes.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef STRATA_DOT4_HW   // the _dot4 twin: dp4a is the hardware 4x8-bit dot (iq_dots_impl.glsl)
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+// rows one workgroup takes in mode 1: one warp each
+#define MMVQ_ROWS 8
+
+layout(push_constant) uniform Pc {
+    int mode;         // 0 = quantize q8_1, 1 = GEMV
+    int fmt;          // mode 1: Strata type id (8, 12, 13, 14, 20, 23)
+    int nb;           // mode 1: weight blocks per row = n_in / qk
+    int ipb;          // mode 1: dot calls per weight block (Fmt<T>::ipb)
+    int step;         // mode 1: iqs of call 0 (Fmt<T>::step)
+    int n_in;         // mode 0: elements per column
+    int n_out;        // mode 1: weight rows
+    int ncols;        // columns: mode 0 quantizes ncols * n_in elements, mode 1 grid.y
+    uint row_bytes;   // mode 1: bytes per weight row
+    uint xbir;        // mode 1: activation bytes per column = (n_in / 32) * 36
+    uint64_t o_addr;  // mode 0: the f32 activations in;  mode 1: the f32 rows out
+    uint64_t q_addr;  // the block_q8_1 image (mode 0 out, mode 1 in)
+    uint64_t w_addr;  // mode 1: the weight rows
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+
+#include "q8_1_quant.glsl"
+// Two builds of this module.  mmvq_lds (-DMMVQ_LDS=1): mode 1 stages the columns' q8_1 image in shared memory, as
+// the 8 rows of a workgroup read the same activations, and reads them only there; the host takes it when they fit
+// (16 KB: one column of n_in up to 14563, a pair up to 7281).  mmvq: no shared memory at all, the activations read
+// from the global image - the other GEMVs and modes 0 and 2, at full occupancy.  One build doing both chose the read
+// per read, and that branch split the dots into a basic block per read (RADV then waited for each load in turn).
+#ifdef MMVQ_LDS
+#define IQ_Y_SHARED 4096
+#define IQ_Y_LDS_ONLY 1
+#endif
+#ifndef MMVQ_GENERIC_PAIR
+#define MMVQ_GENERIC_PAIR false
+#endif
+#include "iq_dots_impl.glsl"
+
+// Q6_K, two columns per workgroup: dot_q6_k's weight words (ql, qh, the two scales, d) decoded once, then each
+// column's activation dots.  Each column's operations are dot_q6_k's in its order, so a pair is bitwise two single
+// calls; the second column then costs its activation reads and dots only (the GEMV is ALU-bound: a second column
+// cost +47% of the first in vk-bench-mmvq).  Q6_K is most of the dense bytes of Qwen3.8-Flash-Next.
+// The same for IQ4_XS and IQ4_NL: dot_iq4_xs / dot_iq4_nl per column, in their order, the weight words and their
+// decode once.  Q4_K and Q5_K take the generic pair below: written the same way, their pairs were not bitwise the
+// single calls on RADV, one build or the other - the single dot's `d * sumf_d - dmin * sumf_m` tail is an fma the
+// compiler is free to form either way (no `precise`, which reproduces neither the host nor CUDA), and it chose
+// differently in the two shapes.  The three kept here end in a plain product.
+void dot_iq4_xs_pair(IQ w, IQ y, uint wrow, uint yb0, uint yb1, int kbx, int iqs, inout float s0, inout float s1) {
+    const uint wb = wrow + uint(kbx) * 136u;
+    const uint ya = yb0 + uint(kbx) * 288u + uint(iqs / 4) * 36u, yc = yb1 + uint(kbx) * 288u + uint(iqs / 4) * 36u;
+    int sa = 0, sb = 0;
+    for (int j = 0; j < 4; ++j) {
+        const ivec2 v = table16(iq_rd(w, wb + 8u + 4u * uint(iqs + j)));
+        sa = dp4a(v.x, int(iq_ry(y, ya + 4u + 4u * uint(j))), sa);
+        sa = dp4a(v.y, int(iq_ry(y, ya + 4u + 4u * uint(j + 4))), sa);
+        sb = dp4a(v.x, int(iq_ry(y, yc + 4u + 4u * uint(j))), sb);
+        sb = dp4a(v.y, int(iq_ry(y, yc + 4u + 4u * uint(j + 4))), sb);
+    }
+    const uint sl = iq_u8(w, wb + 4u + uint(iqs / 8));
+    const uint sh = iq_rd(w, wb + 2u) & 0xFFFFu;
+    const uint ls = ((sl >> (uint(iqs) & 4u)) & 0xFu) | (((sh >> (uint(iqs) / 2u)) & 3u) << 4u);
+    sa *= int(ls) - 32;
+    sb *= int(ls) - 32;
+    const float dw = unpack_f16(iq_rd(w, wb) & 0xFFFFu);
+    precise const float da = dw * unpack_f16(iq_ry(y, ya) & 0xFFFFu);
+    precise const float dc = dw * unpack_f16(iq_ry(y, yc) & 0xFFFFu);
+    precise const float r0 = da * float(sa);
+    precise const float r1 = dc * float(sb);
+    s0 += r0;
+    s1 += r1;
+}
+void dot_iq4_nl_pair(IQ w, IQ y, uint wrow, uint yb0, uint yb1, int kbx, int iqs, inout float s0, inout float s1) {
+    const uint wb = wrow + uint(kbx) * 18u;
+    const uint ya = yb0 + uint(kbx) * 36u, yc = yb1 + uint(kbx) * 36u;
+    int sa = 0, sb = 0;
+    for (int l = 0; l < 2; ++l) {
+        const ivec2 v = table16(iq_rd(w, wb + 2u + 4u * uint(iqs + l)));
+        sa = dp4a(v.x, int(iq_ry(y, ya + 4u + 4u * uint(iqs + l))), sa);
+        sa = dp4a(v.y, int(iq_ry(y, ya + 4u + 4u * uint(iqs + l + 4))), sa);
+        sb = dp4a(v.x, int(iq_ry(y, yc + 4u + 4u * uint(iqs + l))), sb);
+        sb = dp4a(v.y, int(iq_ry(y, yc + 4u + 4u * uint(iqs + l + 4))), sb);
+    }
+    const float dw = unpack_f16(iq_rd(w, wb) & 0xFFFFu);
+    precise const float da = dw * unpack_f16(iq_ry(y, ya) & 0xFFFFu);
+    precise const float dc = dw * unpack_f16(iq_ry(y, yc) & 0xFFFFu);
+    precise const float r0 = da * float(sa);
+    precise const float r1 = dc * float(sb);
+    s0 += r0;
+    s1 += r1;
+}
+
+void dot_q6_k_pair(IQ w, IQ y, uint wrow, uint yb0, uint yb1, int kbx, int iqs, inout float s0, inout float s1) {
+    const uint wb = wrow + uint(kbx) * 210u;
+    const uint ya = yb0 + uint(kbx) * 288u, yc = yb1 + uint(kbx) * 288u;
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    const int vl = int(iq_rd(w, wb + 4u * uint(iqs)));
+    const int vh = int(iq_rd(w, wb + 128u + 4u * uint(8 * (iqs / 16) + iqs % 8))) >> vh_shift;
+    float sumf0 = 0.0f, sumf1 = 0.0f;
+    for (int i = 0; i < 2; ++i) {
+        const int sc = int(iq_u8(w, wb + 192u + uint(scale_offset + 4 * i)));
+        const int sc8 = int(sc << 24u) >> 24;
+        const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+        const int vi = vsub4(vil | vih, 0x20202020);
+        const uint o8 = uint(bq8_offset + 2 * i) * 36u, oq = 4u + 4u * uint(iqs % 8);
+        const float d80 = unpack_f16(iq_ry(y, ya + o8) & 0xFFFFu);
+        const int u0 = int(iq_ry(y, ya + o8 + oq));
+        sumf0 = fma(d80, float(dp4a(vi, u0, 0) * sc8), sumf0);
+        const float d81 = unpack_f16(iq_ry(y, yc + o8) & 0xFFFFu);
+        const int u1 = int(iq_ry(y, yc + o8 + oq));
+        sumf1 = fma(d81, float(dp4a(vi, u1, 0) * sc8), sumf1);
+    }
+    // precise: the product rounds before the add, as dot_q6_k's returned value does (an fma here would differ)
+    const float d = unpack_f16(iq_rd(w, wb + 208u) & 0xFFFFu);
+    precise const float p0 = d * sumf0;
+    precise const float p1 = d * sumf1;
+    s0 += p0;
+    s1 += p1;
+}
+
+#ifdef MMVQ_MULTI
+// Q6_K over MMVQ_NC columns at once (the verify window's 8 rows): the weight words and their decode once, then each column's
+// dots in dot_q6_k's order and its rounded product, so each column is bitwise its single call.  The column count is a build
+// constant and a column past pc.ncols reads the last one (its sum is dropped): no branch between the loads (ACO waits for
+// each load of a basic block in turn).  The activations are whole words (36-byte q8_1 blocks): one aligned load a read,
+// not iq_rd's two (that alone took 8 columns of the 10240-row Q6_K from 188 to 107 us on the RX 7900 XTX).
+#define MMVQ_NC MMVQ_MULTI   // the variant's column count: mmvq_m1 / m2 / m4 / multi (8)
+void dot_q6_k_multi(IQ w, IQ y, uint wrow, int kbx, int iqs, inout float s[MMVQ_NC]) {
+    const uint wb = wrow + uint(kbx) * 210u;
+    const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
+    const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
+    const int vh_shift = 2 * ((iqs % 16) / 8);
+    const int vl = int(iq_rd(w, wb + 4u * uint(iqs)));
+    const int vh = int(iq_rd(w, wb + 128u + 4u * uint(8 * (iqs / 16) + iqs % 8))) >> vh_shift;
+    const int sc0 = int(iq_u8(w, wb + 192u + uint(scale_offset))) << 24 >> 24;
+    const int sc1 = int(iq_u8(w, wb + 192u + uint(scale_offset + 4))) << 24 >> 24;
+    const int vi0 = vsub4((vl & 0x0F0F0F0F) | ((vh << 4) & 0x30303030), 0x20202020);
+    const int vi1 = vsub4(((vl >> 4) & 0x0F0F0F0F) | (vh & 0x30303030), 0x20202020);
+    const float d = unpack_f16(iq_rd(w, wb + 208u) & 0xFFFFu);
+    const uint o80 = (uint(bq8_offset) * 36u) >> 2u, o81 = (uint(bq8_offset + 2) * 36u) >> 2u, oq = 1u + uint(iqs % 8);
+    [[unroll]] for (int c = 0; c < MMVQ_NC; ++c) {
+        const uint ya = (uint(min(c, pc.ncols - 1)) * pc.xbir + uint(kbx) * 288u) >> 2u;
+        float sumf = 0.0f;
+        sumf = fma(unpack_f16(y.v[ya + o80] & 0xFFFFu), float(dp4a(vi0, int(y.v[ya + o80 + oq]), 0) * sc0), sumf);
+        sumf = fma(unpack_f16(y.v[ya + o81] & 0xFFFFu), float(dp4a(vi1, int(y.v[ya + o81 + oq]), 0) * sc1), sumf);
+        precise const float p = d * sumf;
+        s[c] += p;
+    }
+}
+#endif
+
+#ifdef MMVQ_MULTI
+// Vector loads at 4-byte alignment (VUID 06314 asks the Aligned operand to cover the largest SCALAR, so a uvec2 / uvec3 /
+// uvec4 at Aligned 4 is legal): ACO issues one global_load_b64 / b96 / b128 where the word loads were two to four - what
+// hipcc merges the same reads into.  `base` is a device address, `off` a byte offset that is a multiple of 4.
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U2 { uvec2 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U3 { uvec3 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U4 { uvec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U1 { uint v; };
+// every load as base + u2u64(32-bit byte offset): the shape ac_nir_lower_global_access turns into a uniform base and a
+// 32-bit offset (global_load ... vN, s[base]); an array index (base + u2u64(i) * 4) keeps a 64-bit address per lane and
+// two VALU adds per load
+uint ld1(uint64_t base, uint off) { return U1(base + uint64_t(off)).v; }
+uvec2 ld2(uint64_t base, uint off) { return U2(base + uint64_t(off)).v; }
+uvec3 ld3(uint64_t base, uint off) { return U3(base + uint64_t(off)).v; }
+uvec4 ld4(uint64_t base, uint off) { return U4(base + uint64_t(off)).v; }
+// 8 bytes at a 2-byte aligned offset (a Q6_K block is 210 bytes, so every other superblock's words straddle): the three
+// words around them in one load and a shift (SPIR-V refuses a 32-bit load aligned below 4)
+uvec2 rd8(uint64_t base, uint a) {
+    const uvec3 t = ld3(base, a & ~3u);
+    return (a & 2u) == 0u ? t.xy : uvec2((t.x >> 16u) | (t.y << 16u), (t.y >> 16u) | (t.z << 16u));
+}
+// superblocks a step, HIP's `#pragma unroll UNR` (5 / 3 / 2 by the column count): the registers a step's loads hold
+#if MMVQ_NC <= 2
+#define RD_U 5
+#elif MMVQ_NC <= 3
+#define RD_U 3
+#else
+#define RD_U 2
+#endif
+// IQ4_NL's 16 values (rdna_mmvq.cu iq4_lut4) for the 4 nibbles in the low halves of idx's bytes
+uint iq4_lut4(uint idx) {
+    uint r = 0u;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        const uint k = (idx >> (8u * i)) & 15u;
+        const uint t = k < 8u ? (k < 4u ? 0xBFAD9881u : 0xF6EADDCFu) : (k < 12u ? 0x26190D01u : 0x71594535u);
+        r |= ((t >> (8u * (k & 3u))) & 0xFFu) << (8u * i);
+    }
+    return r;
+}
+// HIP's RDNA decode GEMV (kernels/cuda/rdna_mmvq.cu: rdna_q6k_kernel for Q6_K, rdna_kq_kernel for Q4_K / Q5_K / IQ4_XS), the
+// row's lane layout and arithmetic as HIP has them on gfx11 (lane L: group j = L >> 2 of 32 values, bytes (L & 3) * 8 .. +7 of
+// it, two dp4a a column a superblock, the sums fma'd superblock by superblock, then the xor tree 1, 2, 4, 8, 16), so a
+// column is bitwise HIP's at any column count.  A step takes RD_U superblocks: every load first (the weight words, then
+// each column's q8_1 scale and two words), then the arithmetic - written interleaved, ACO issued the activations after
+// the first waits, two memory round trips a step.  A step past the row's end reads the last superblock again and adds
+// nothing (no branch between the loads).  FMT is a literal at every call, so each body folds to its format.
+void rdna_rows(const int FMT, IQ w, IQ y, uint wrow, uint lane, uint ycol[MMVQ_NC], inout float s[MMVQ_NC]) {
+    const uint BB = FMT == 14 ? 210u : FMT == 12 ? 144u : FMT == 13 ? 176u : 136u;
+    const uint nsb = uint(pc.nb);
+    // Q6_K: n = L >> 4 (the half), qd = (L >> 2) & 3, l = (L & 3) * 8; the q8_1 block n * 4 + qd, word l / 4
+    const uint n6 = lane >> 4u, qd = (lane >> 2u) & 3u, l6 = (lane & 3u) * 8u;
+    // the K-quants: j = L >> 2, l0 = (L & 3) * 8; the q8_1 block j, word l0 / 4
+    const uint j = lane >> 2u, l0 = (lane & 3u) * 8u;
+    const uint xb = FMT == 14 ? n6 * 4u + qd : j, xi = (FMT == 14 ? l6 : l0) >> 2u;
+    for (uint sb0 = 0u; sb0 < nsb; sb0 += uint(RD_U)) {
+        uint wv[RD_U][8];
+        uint yd[RD_U][MMVQ_NC], y0[RD_U][MMVQ_NC], y1[RD_U][MMVQ_NC];
+        [[unroll]] for (uint u = 0u; u < uint(RD_U); ++u) {
+            const uint sb = min(sb0 + u, nsb - 1u);
+            const uint b = wrow + sb * BB;
+            if (FMT == 14) {
+                const uvec2 ql = rd8(pc.w_addr, b + n6 * 64u + (qd & 1u) * 32u + l6), qh = rd8(pc.w_addr, b + 128u + n6 * 32u + l6);
+                wv[u][0] = ql.x; wv[u][1] = ql.y; wv[u][2] = qh.x; wv[u][3] = qh.y;
+                wv[u][4] = ld1(pc.w_addr, (b + 192u + n6 * 8u + (l6 >> 4u) + 2u * qd) & ~3u);
+                wv[u][5] = ld1(pc.w_addr, (b + 208u) & ~3u);
+            } else if (FMT == 23) {
+                const uvec2 h = ld2(pc.w_addr, b);                         // d, scales_h; scales_l
+                const uvec2 q = ld2(pc.w_addr, b + 8u + 16u * j + (l0 & 15u));
+                wv[u][0] = h.x; wv[u][1] = h.y; wv[u][2] = q.x; wv[u][3] = q.y;
+            } else {
+                const uvec4 h = ld4(pc.w_addr, b);                         // dm, the 12 scale bytes
+                const uvec2 q = ld2(pc.w_addr, b + (FMT == 12 ? 16u : 48u) + (j >> 1u) * 32u + l0);
+                wv[u][0] = h.x; wv[u][1] = h.y; wv[u][2] = h.z; wv[u][3] = h.w;
+                wv[u][4] = q.x; wv[u][5] = q.y;
+                if (FMT == 13) { const uvec2 qh = ld2(pc.w_addr, b + 16u + l0); wv[u][6] = qh.x; wv[u][7] = qh.y; }
+            }
+        }
+        [[unroll]] for (uint u = 0u; u < uint(RD_U); ++u) {
+            const uint sb = min(sb0 + u, nsb - 1u);
+            [[unroll]] for (int c = 0; c < MMVQ_NC; ++c) {
+                const uint yb = (ycol[c] >> 2u) + (sb * 8u + xb) * 9u;
+                yd[u][c] = ld1(pc.q_addr, yb * 4u);
+                const uvec2 q = ld2(pc.q_addr, (yb + 1u + xi) * 4u);
+                y0[u][c] = q.x;
+                y1[u][c] = q.y;
+            }
+        }
+        [[unroll]] for (uint u = 0u; u < uint(RD_U); ++u) {
+            const bool live = sb0 + u < nsb;
+            int w0, w1;
+            float f1, f2 = 0.0f;
+            if (FMT == 14) {
+                const uint b = wrow + min(sb0 + u, nsb - 1u) * BB;
+                const uint sc_at = b + 192u + n6 * 8u + (l6 >> 4u) + 2u * qd;
+                const int sc = int(wv[u][4] >> (8u * (sc_at & 3u))) << 24 >> 24;
+                const float d = unpack_f16((wv[u][5] >> (8u * ((b + 208u) & 3u))) & 0xFFFFu);
+                const uint hs = 2u * qd, ns = qd >= 2u ? 4u : 0u;
+                w0 = vsub4(int(((wv[u][0] >> ns) & 0x0F0F0F0Fu) | (((wv[u][2] >> hs) & 0x03030303u) << 4u)), 0x20202020);
+                w1 = vsub4(int(((wv[u][1] >> ns) & 0x0F0F0F0Fu) | (((wv[u][3] >> hs) & 0x03030303u) << 4u)), 0x20202020);
+                f1 = d * float(sc);
+            } else if (FMT == 23) {
+                const uint hl = l0 >= 16u ? 4u : 0u;
+                w0 = int(iq4_lut4((wv[u][2] >> hl) & 0x0F0F0F0Fu));
+                w1 = int(iq4_lut4((wv[u][3] >> hl) & 0x0F0F0F0Fu));
+                const uint sh = wv[u][0] >> 16u;
+                const uint ls = ((((wv[u][1] >> (8u * (j >> 1u))) & 0xFFu) >> (4u * (j & 1u))) & 0xFu) | (((sh >> (2u * j)) & 3u) << 4u);
+                f1 = unpack_f16(wv[u][0] & 0xFFFFu) * float(int(ls) - 32);
+            } else {
+                const uint ns = 4u * (j & 1u);
+                uint v0 = (wv[u][4] >> ns) & 0x0F0F0F0Fu, v1 = (wv[u][5] >> ns) & 0x0F0F0F0Fu;
+                if (FMT == 13) {
+                    v0 |= ((wv[u][6] >> j) & 0x01010101u) << 4u;
+                    v1 |= ((wv[u][7] >> j) & 0x01010101u) << 4u;
+                }
+                w0 = int(v0);
+                w1 = int(v1);
+                // byte k of the 12 scale bytes (words 1..3)
+#define SB8(k) ((wv[u][1u + uint(k) / 4u] >> (8u * (uint(k) & 3u))) & 0xFFu)
+                uint sc, m;
+                if (j < 4u) { sc = SB8(j) & 63u; m = SB8(j + 4u) & 63u; }
+                else { sc = (SB8(j + 4u) & 0xFu) | ((SB8(j - 4u) >> 6u) << 4u); m = (SB8(j + 4u) >> 4u) | ((SB8(j) >> 6u) << 4u); }
+#undef SB8
+                f1 = unpack_f16(wv[u][0] & 0xFFFFu) * float(sc);
+                f2 = unpack_f16(wv[u][0] >> 16u) * float(m);
+            }
+            [[unroll]] for (int c = 0; c < MMVQ_NC; ++c) {
+                const float d8 = unpack_f16(yd[u][c] & 0xFFFFu);
+                int s1 = dp4a(w0, int(y0[u][c]), 0);
+                s1 = dp4a(w1, int(y1[u][c]), s1);
+                float t;
+                if (FMT == 12 || FMT == 13) {
+                    int s2 = dp4a(0x01010101, int(y0[u][c]), 0);
+                    s2 = dp4a(0x01010101, int(y1[u][c]), s2);
+                    // HIP: fmaf(d8, f1 * s1 - f2 * s2, acc), contracted by hipcc to fma(f1, s1, -(f2 * s2)).  Not `precise`:
+                    // RADV splits a precise fma into a multiply and an add (vk-mmvq measured it), a plain one stays fused
+                    const float p2 = f2 * float(s2);
+                    const float inner = fma(f1, float(s1), -p2);
+                    t = fma(d8, inner, s[c]);
+                } else {
+                    t = fma(f1 * d8, float(s1), s[c]);
+                }
+                s[c] = live ? t : s[c];
+            }
+        }
+    }
+}
+#endif
+
+// warp_sum (iq_kernels.cu:865): the 32-lane xor tree, offsets 16..1 (the module pins 32)
+float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+    return v;
+}
+
+// The lane's calls k = lane, lane + 32, ... in that order, U at a time with no test between them, so the compiler
+// issues U calls' loads together: one call's loads at a time left each wave a round trip to memory per call (RX 7900
+// XTX: Q6_K 2560 -> 12288 at 330 GB/s; four at a time 430 GB/s).  CALL(kbx, iqs) adds one call into the sum; IPB and
+// STEP are the format's constants (mmvq.cpp's FmtD), so kbx and iqs are shifts, not divisions.  Needs `total` % 32 == 0.
+// Call k = lane + 32 i is block i * (32 / IPB) + lane / IPB at iqs STEP * (lane % IPB) (IPB divides 32): written
+// that way, the block's part that is the same for the whole warp stays uniform, and its address math, scales and
+// d can be scalar.
+#define MMVQ_UNROLLED(U, CALL, IPB, STEP) \
+    for (int i = 0; i < it; i += U) \
+        [[unroll]] for (int u = 0; u < U; ++u) CALL((i + u) * (32 / (IPB)) + lane / (IPB), (STEP) * (lane % (IPB)));
+#define MMVQ_LANE_LOOP(CALL, IPB, STEP) { \
+    const int it = total >> 5; \
+    if (it % 4 == 0) { MMVQ_UNROLLED(4, CALL, IPB, STEP) } \
+    else if (it % 5 == 0) { MMVQ_UNROLLED(5, CALL, IPB, STEP) } \
+    else if (it % 2 == 0) { MMVQ_UNROLLED(2, CALL, IPB, STEP) } \
+    else { MMVQ_UNROLLED(1, CALL, IPB, STEP) } }
+
+// one row_dot call over the warp: the lane-strided dots, then the tree (each call's value is fixed by its dot's precise
+// tail, whatever the unrolling: iq_dots_impl.glsl)
+float row_dot(IQ w, IQ x, uint wrow, uint ybase, int lane) {
+    const int total = pc.nb * pc.ipb;
+    float s = 0.0f;
+#define C_Q6K(kbx, iqs) s += dot_q6_k(w, x, wrow, ybase, kbx, iqs)
+#define C_IQ4XS(kbx, iqs) s += dot_iq4_xs(w, x, wrow, ybase, kbx, iqs)
+#define C_IQ4NL(kbx, iqs) s += dot_iq4_nl(w, x, wrow, ybase, kbx, iqs)
+#define C_Q80(kbx, iqs) s += dot_q8_0(w, x, wrow, ybase, kbx, iqs)
+    if ((total & 31) == 0) {
+        if (pc.fmt == 14) MMVQ_LANE_LOOP(C_Q6K, 32, 1)
+        else if (pc.fmt == 23) MMVQ_LANE_LOOP(C_IQ4XS, 8, 4)
+        else if (pc.fmt == 20) MMVQ_LANE_LOOP(C_IQ4NL, 2, 2)
+        else if (pc.fmt == 8) MMVQ_LANE_LOOP(C_Q80, 4, 2)
+        else for (int k = lane; k < total; k += 32) s += iq_call(pc.fmt, w, x, wrow, ybase, k / pc.ipb, pc.step * (k % pc.ipb));
+    } else {
+        for (int k = lane; k < total; k += 32) s += iq_call(pc.fmt, w, x, wrow, ybase, k / pc.ipb, pc.step * (k % pc.ipb));
+    }
+    return warp_sum(s);
+}
+
+void main() {
+    if (pc.mode == 2) {
+        const int i = int(gl_GlobalInvocationID.x);
+        if (i >= pc.n_in * pc.ncols) return;             // n_in % 32 == 0: only whole warps return
+        const float g = FOUT(pc.o_addr).f[i];
+        // precise: the division stays div.rn (CUDA's), the product is rounded on its own (__fmul_rn) instead of
+        // contracting into q8_1_store's first add - swiglu_q8_1.comp's two lines
+        const precise float e = 1.0f + iq_expf(-g);
+        const precise float h = (g / e) * FOUT(pc.w_addr).f[i];
+        q8_1_store(h, FQ81(pc.q_addr), i);
+        return;
+    }
+    if (pc.mode == 0) {
+        const int i = int(gl_GlobalInvocationID.x);
+        if (i >= pc.n_in * pc.ncols) return;             // n_in % 32 == 0: only whole warps return
+        q8_1_store(FOUT(pc.o_addr).f[i], FQ81(pc.q_addr), i);
+        return;
+    }
+    const int warp = int(gl_LocalInvocationIndex) >> 5;
+    const int lane = int(gl_LocalInvocationIndex) & 31;
+    const int row = int(gl_WorkGroupID.x) * MMVQ_ROWS + warp;
+#ifdef MMVQ_MULTI
+    {   // up to MMVQ_NC columns in one workgroup (mmvq.cpp takes this module for 3..8 columns of these formats)
+        if (row >= pc.n_out) return;
+        const uint wrow = uint(row) * pc.row_bytes;
+        float sm[MMVQ_NC];
+        [[unroll]] for (int c = 0; c < MMVQ_NC; ++c) sm[c] = 0.0f;
+        const int it = (pc.nb * pc.ipb) >> 5;
+        // the other formats: each column's single call, in row_dot's order (call k = lane + 32 i, i ascending), the
+        // format chosen outside the lane loop and the column count fixed, so the weight words are read once (the
+        // compiler keeps them: IQ is readonly) and no branch sits between the loads
+        uint ycol[MMVQ_NC];
+        [[unroll]] for (int c = 0; c < MMVQ_NC; ++c) ycol[c] = uint(min(c, pc.ncols - 1)) * pc.xbir;
+        IQ w = IQ(pc.w_addr), y = IQ(pc.q_addr);
+#define M_COLS(DOT, IPB, STEP) \
+        for (int i = 0; i < it; ++i) { \
+            const int kbx = i * (32 / (IPB)) + lane / (IPB), iqs = (STEP) * (lane % (IPB)); \
+            [[unroll]] for (int c = 0; c < MMVQ_NC; ++c) sm[c] += DOT(w, y, wrow, ycol[c], kbx, iqs); \
+        }
+        if (pc.mode == 3) {   // HIP's RDNA kernels (rdna_rows): their xor tree, 1 up to 16
+            if (pc.fmt == 14) rdna_rows(14, w, y, wrow, uint(lane), ycol, sm);
+            else if (pc.fmt == 12) rdna_rows(12, w, y, wrow, uint(lane), ycol, sm);
+            else if (pc.fmt == 13) rdna_rows(13, w, y, wrow, uint(lane), ycol, sm);
+            else rdna_rows(23, w, y, wrow, uint(lane), ycol, sm);
+            [[unroll]] for (int c = 0; c < MMVQ_NC; ++c)
+                for (uint o = 1u; o <= 16u; o <<= 1u) sm[c] += subgroupShuffleXor(sm[c], o);
+            if (lane == 0)
+                [[unroll]] for (int c = 0; c < MMVQ_NC; ++c)
+                    if (c < pc.ncols) FOUT(pc.o_addr).f[uint(c) * uint(pc.n_out) + uint(row)] = sm[c];
+            return;
+        }
+        if (pc.fmt == 14) { for (int i = 0; i < it; ++i) dot_q6_k_multi(w, y, wrow, i, lane, sm); }
+        else if (pc.fmt == 12) { M_COLS(dot_q4_k, 16, 2) }
+        else if (pc.fmt == 13) { M_COLS(dot_q5_k, 16, 2) }
+        else if (pc.fmt == 23) { M_COLS(dot_iq4_xs, 8, 4) }
+        else if (pc.fmt == 20) { M_COLS(dot_iq4_nl, 2, 2) }
+        else { M_COLS(dot_q8_0, 4, 2) }
+        [[unroll]] for (int c = 0; c < MMVQ_NC; ++c) sm[c] = warp_sum(sm[c]);
+        if (lane == 0)
+            [[unroll]] for (int c = 0; c < MMVQ_NC; ++c)
+                if (c < pc.ncols) FOUT(pc.o_addr).f[uint(c) * uint(pc.n_out) + uint(row)] = sm[c];
+        return;
+    }
+#endif
+    // two or more columns: a pair per workgroup (grid.y = ceil(ncols / 2), mmvq.cpp's same rule)
+    const bool pair = pc.ncols >= 2;
+    const int col = pair ? 2 * int(gl_WorkGroupID.y) : int(gl_WorkGroupID.y);
+    const int nc = pair ? min(2, pc.ncols - col) : 1;
+    uint ybase = uint(col) * pc.xbir, ybase1 = ybase + pc.xbir;
+#ifdef MMVQ_LDS
+    {   // stage the column images, then read them there (the host chose this build because they fit)
+        const uint words = (uint(nc) * pc.xbir) >> 2u, w0 = ybase >> 2u;
+        for (uint i = gl_LocalInvocationIndex; i < words; i += 256u) iq_ysh[i] = IQ(pc.q_addr).v[w0 + i];
+        barrier();
+        ybase = 0u;
+        ybase1 = pc.xbir;
+    }
+#endif
+    if (row >= pc.n_out) return;                        // warp-uniform
+    if (nc == 2) {
+        float s0 = 0.0f, s1 = 0.0f;
+        const int total = pc.nb * pc.ipb;
+        const uint wrow = uint(row) * pc.row_bytes;
+        const int f = MMVQ_GENERIC_PAIR ? -1 : pc.fmt;
+        if ((f == 14 || f == 23 || f == 20) && (total & 31) == 0) {   // unrolled as row_dot (the pairs round their products)
+#define P_Q6K(kbx, iqs) dot_q6_k_pair(IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase, ybase1, kbx, iqs, s0, s1)
+#define P_IQ4XS(kbx, iqs) dot_iq4_xs_pair(IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase, ybase1, kbx, iqs, s0, s1)
+#define P_IQ4NL(kbx, iqs) dot_iq4_nl_pair(IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase, ybase1, kbx, iqs, s0, s1)
+            if (f == 14) MMVQ_LANE_LOOP(P_Q6K, 32, 1)
+            else if (f == 23) MMVQ_LANE_LOOP(P_IQ4XS, 8, 4)
+            else MMVQ_LANE_LOOP(P_IQ4NL, 2, 2)
+        } else if (f == 14 || f == 23 || f == 20) {
+            for (int k = lane; k < total; k += 32) {
+                const int kbx = k / pc.ipb, iqs = pc.step * (k % pc.ipb);
+                if (f == 14) dot_q6_k_pair(IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase, ybase1, kbx, iqs, s0, s1);
+                else if (f == 23) dot_iq4_xs_pair(IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase, ybase1, kbx, iqs, s0, s1);
+                else dot_iq4_nl_pair(IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase, ybase1, kbx, iqs, s0, s1);
+            }
+        } else {
+            // each column's call is its single call (bitwise); the weight words and their decode are the same
+            // in both, which the compiler reuses (IQ is readonly restrict)
+            for (int k = lane; k < total; k += 32) {
+                const int kbx = k / pc.ipb, iqs = pc.step * (k % pc.ipb);
+                s0 += iq_call(pc.fmt, IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase, kbx, iqs);
+                s1 += iq_call(pc.fmt, IQ(pc.w_addr), IQ(pc.q_addr), wrow, ybase1, kbx, iqs);
+            }
+        }
+        s0 = warp_sum(s0);
+        s1 = warp_sum(s1);
+        if (lane == 0) {
+            FOUT(pc.o_addr).f[uint(col) * uint(pc.n_out) + uint(row)] = s0;
+            FOUT(pc.o_addr).f[uint(col + 1) * uint(pc.n_out) + uint(row)] = s1;
+        }
+        return;
+    }
+    const float s = row_dot(IQ(pc.w_addr), IQ(pc.q_addr), uint(row) * pc.row_bytes, ybase, lane);
+    if (lane == 0) FOUT(pc.o_addr).f[uint(col) * uint(pc.n_out) + uint(row)] = s;
+}
