@@ -61,6 +61,12 @@ struct MtpState {
     uint32_t loan_explore = 512;
     int explore = 0;               // the gap between exploring cycles of a closed gate: 8 << explore
     int since_plain = 0;           // cycles since the last plain step (the gate takes one after 64)
+    // what drafting learned is kept apart for greedy and for sampled requests (Opts::spec_sampled): a sampled token matches a draft less often.
+    // The window times are the same for both.  sampled_mode() is called when a request starts
+    double gain_start = 0.0;
+    struct Learned { double cal_n[10] = {}, cal_a[10] = {}, gain = 0.0; int explore = 0; bool init = false; } other;
+    bool sampled = false;
+    void sampled_mode(bool on);
     double plain_ms() const { return cw[1] > 0 ? cw[1] : (cw0[1] > 0 ? cw0[1] : 16.6); }
     bool gate_closed() const;
     // the gain gate closes only on a card where a window of 2 rows costs more than gate_ratio plain steps (NCVK_MTP_GATE_RATIO).
