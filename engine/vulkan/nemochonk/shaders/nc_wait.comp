@@ -1,0 +1,20 @@
+// nc_wait.comp - a decode step's wait for its missed experts (ncvk_dma.cpp): one thread polls a word of pinned host memory until it reaches
+// `value`.  The copy queue writes the word after the layer's copies, or the host does when the layer missed nothing.  mode 0: atomic
+// loads (a plain load through a buffer reference is read once from the L0 and never again: `coherent volatile` on the block did not help),
+// for device-uncached memory (RDNA2, RDNA3).  mode 1: atomic adds of 0, for ordinary pinned memory (RDNA4's RADV has no uncached type, and a
+// plain load in a loop is served from the L2 there), as wait_spin.comp.  Bounded: after max_iter polls it writes 1 to *err and returns (the
+// host stops the engine).
+#version 460
+#include "nc_common.glsl"
+#extension GL_KHR_memory_scope_semantics : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Word { uint v; };
+layout(push_constant) uniform P { uint64_t word, err; uint value, max_iter, mode, pad; } p;
+void main() {
+    Word w = Word(p.word);
+    for (uint i = 0u; i < p.max_iter; ++i) {
+        const uint f = p.mode != 0u ? atomicAdd(w.v, 0u) : atomicLoad(w.v, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquire);
+        if (f >= p.value) { memoryBarrierBuffer(); return; }
+    }
+    Word(p.err).v = 1u;
+}

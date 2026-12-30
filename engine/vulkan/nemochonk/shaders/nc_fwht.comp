@@ -4,13 +4,16 @@
 //   mode 1 (fwht128_flagged): the blocks of rows whose byte flag[row] is set, in place
 //   mode 2 (fwht128_flagged_src<RELU2 = relu2>): X[row] = [relu2](src[row * src_stride]) and then the FWHT when flag[row] is set
 //          (flags: bit 0 rotate; row_mask 1 / 2 takes only the rows whose bit 1 is clear / set, 0xFFFFFFFF all of them)
+//   half (modes 0, 1): every value is left as FP16, a block's 128 halves in the first 256 of its 512 bytes (what a grouped tile of
+//          nc_mm / nc_mm_d2 reads with pc.T = 1: converted once here, not again by each of the N / 128 workgroups of a tile)
+//   relu2 (any mode): every value is relu2'd first, also those of rows that are not rotated
 #version 460
 #include "nc_common.glsl"
 layout(local_size_x = 64) in;
 layout(push_constant) uniform P {
     uint64_t X, src, flag;
     uint nblocks, row_mask;
-    int blocks_per_row, mode, relu2, src_stride;
+    int blocks_per_row, mode, relu2, src_stride, half16;
 } p;
 
 void main() {
@@ -25,13 +28,13 @@ void main() {
         rot = (f & 1u) != 0u;
         if (p.mode == 2 && p.row_mask != 0xFFFFFFFFu && ((f >> 1u) & 1u) != p.row_mask - 1u) return;
     }
-    if (p.mode != 2 && !rot) return;
+    if (p.mode != 2 && !rot && p.relu2 == 0 && p.half16 == 0) return;
     float v[8];
     const uint64_t dst = p.X + (uint64_t(b) * 128u + uint64_t(l * 8)) * 4u;
     const uint64_t sp = p.mode == 2 ? p.src + (uint64_t(row) * uint64_t(p.src_stride) + uint64_t(blk) * 128u + uint64_t(l * 8)) * 4u : dst;
     [[unroll]] for (int e = 0; e < 8; ++e) {
         v[e] = F32(sp).v[e];
-        if (p.mode == 2 && p.relu2 != 0) v[e] = relu2_clamped(v[e]);
+        if (p.relu2 != 0) v[e] = relu2_clamped(v[e]);
     }
     if (rot) {
         [[unroll]] for (int s = 1; s < 8; s <<= 1) {
@@ -47,6 +50,12 @@ void main() {
             }
         }
         [[unroll]] for (int e = 0; e < 8; ++e) v[e] *= 0.08838834764831845;
+    }
+    if (p.half16 != 0) {
+        subgroupBarrier();   // (every lane of the block has read its values before the first half lands on them)
+        const uint64_t hp = p.X + (uint64_t(b) * 512u + uint64_t(l * 16));
+        [[unroll]] for (int e = 0; e < 4; ++e) U32(hp).v[e] = packHalf2x16(vec2(v[2 * e], v[2 * e + 1]));
+        return;
     }
     [[unroll]] for (int e = 0; e < 8; ++e) F32(dst).v[e] = v[e];
 }

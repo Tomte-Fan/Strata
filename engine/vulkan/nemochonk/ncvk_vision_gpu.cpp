@@ -104,7 +104,7 @@ bool VisionGpu::load(const std::string& path, std::string& err) {
 
 int VisionGpu::max_patches() const {
     if (!mm_ok()) return 0;
-    const size_t c = static_cast<size_t>(e.CH);
+    const size_t c = static_cast<size_t>(std::min(e.Y1R, e.HB));
     // y1 holds four arrays of n x 2048, hbuf one; the largest set of weights at once (a layer's seven matrices, or the merger) the ring
     size_t need = std::max(merger.bytes, w_in.bytes + w_out.bytes);
     for (const Layer& L : layers) need = std::max(need, L.wq.bytes + L.wk.bytes + L.wv.bytes + L.wo.bytes + L.w1.bytes + L.w2.bytes + L.w3.bytes + 4096);

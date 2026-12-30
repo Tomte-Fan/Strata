@@ -634,8 +634,8 @@ static constexpr double kCalW = 20.0;  // the start counts as 20 drafts in each 
 namespace {
 struct CardTable { const char* match[3]; const char* name; double cw[9]; };
 const CardTable kCards[] = {
-    // RX 9070 XT (RADV GFX1201), 2026-12-22: spec runs (nc-prompts8, look4) for T = 1, 2, 4, 8, bench-window for the others
-    {{"GFX1201", "9070", nullptr}, "RX 9070 XT", {0, 14.7, 22.5, 29.0, 34.5, 43.5, 51.5, 57.5, 63.0}},
+    // RX 9070 XT (RADV GFX1201), 2026-12-29, the missed experts over the copy queue: bench-window look4 (T = 2, 3, 4, 6, 8), the others between
+    {{"GFX1201", "9070", nullptr}, "RX 9070 XT", {0, 13.0, 16.9, 17.6, 20.2, 23.4, 26.5, 31.2, 35.9}},
     // RX 7900 XTX (RADV NAVI31), 2026-12-22: bench-window nc-prompts8 p0 (T = 2, 4, 8: 12.2 / 16.5 / 30.0), plain step 9.9
     {{"NAVI31", "7900", nullptr}, "RX 7900 XTX", {0, 9.9, 12.2, 14.4, 16.5, 20.0, 23.5, 26.8, 30.0}},
 };
