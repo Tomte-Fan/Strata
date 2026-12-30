@@ -94,11 +94,12 @@ double LookModel::q(int b, int j) const {
     j = std::max(0, std::min(Engine::kHistSlots - 1, j));
     // (the prior of a later draft: its run of matched tokens is one longer)
     const double pr = j == 0 ? kLookPrior[b] : std::min(0.97, kLookPrior[b] + 0.15);
-    return (acc[b][j] + pr * kPriorN) / (dr[b][j] + kPriorN);
+    return (acc2[mode][b][j] + pr * kPriorN) / (dr2[mode][b][j] + kPriorN);
 }
 
 void LookModel::note(int b, int k, int n_acc) {
     b = std::max(0, std::min(kBins - 1, b));
+    auto &acc = acc2[mode], &dr = dr2[mode];
     // draft j was checked when drafts 0..j-1 were accepted (j <= n_acc), accepted when j < n_acc; old counts fade
     for (int j = 0; j < k && j < Engine::kHistSlots; ++j) {
         acc[b][j] *= 0.98;
@@ -248,6 +249,7 @@ void SpecRun::begin(const int32_t* prompt, int n, int32_t y0, bool mtp) {
         gpu::DeviceProp dp{};
         lm.start(gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "");
     }
+    lm.mode = pick ? 1 : 0;
     if (FILE* f = spec_log()) std::fprintf(f, "R %d %d\n", n, m ? 1 : 0);
     lk.reset(prompt, n);
     lk.append(&y, 1);
@@ -314,7 +316,12 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     if (k == 0) {  // no draft: a plain decode step
         E.forward(&y, 1, nullptr, 1);
         const int32_t y0 = y;
-        y = E.next_token_greedy();
+        if (pick) {
+            E.q.memcpy(rows, E.logits, static_cast<size_t>(E.V) * 4).wait();
+            y = pick(rows);
+        } else {
+            y = E.next_token_greedy();
+        }
         em[0] = y;
         lk.append(&y, 1);
         if (m) {
@@ -351,9 +358,23 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     for (int i = 0; i < k; ++i) vt[i + 1] = chain[i];
     E.verify(vt, T);
     int n_acc = 0;
-    while (n_acc < k && E.am_h[n_acc] == chain[n_acc]) ++n_acc;
-    for (int j = 0; j < n_acc; ++j) if (chain[j] == EOS) { n_acc = j; break; }
-    if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
+    int32_t bonus;
+    if (pick) {
+        // sampled: the plain loop's sampler on row 0, 1, ..: a row's token that equals the draft accepts it, the first other token is the
+        // window's last one.  One draw a token emitted and none after it, so the answer is the plain loop's for the same seed
+        const size_t V = static_cast<size_t>(E.V);
+        E.q.memcpy(rows, E.logits, static_cast<size_t>(T) * V * 4).wait();
+        for (;;) {
+            bonus = pick(rows + static_cast<size_t>(n_acc) * V);
+            if (n_acc >= k || bonus != chain[n_acc] || bonus == EOS || n_acc >= budget - 1) break;
+            ++n_acc;
+        }
+    } else {
+        while (n_acc < k && E.am_h[n_acc] == chain[n_acc]) ++n_acc;
+        for (int j = 0; j < n_acc; ++j) if (chain[j] == EOS) { n_acc = j; break; }
+        if (n_acc > budget - 1) n_acc = std::max(0, budget - 1);
+        bonus = E.am_h[n_acc];
+    }
     const double tp = now_s();
     st.t_verify += tp - tv0;
     st.win_ms[T] += 1e3 * (tp - tv0);
@@ -388,7 +409,6 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     E.rollback(n_acc);
     // the accepted drafts (none is EOS: the accept stops before one) and the window's next token (the bonus): n_acc + 1 <= budget tokens
     for (int j = 0; j < n_acc; ++j) em[j] = chain[j];
-    const int32_t bonus = E.am_h[n_acc];
     em[n_acc] = bonus;
     st.emitted += static_cast<uint64_t>(n_acc) + 1;
     if (n_acc > 0) lk.append(chain, n_acc);

@@ -7,6 +7,7 @@
 #include "ncvk_engine.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace ncvk {
@@ -26,7 +27,8 @@ struct LookModel {
     double cw[Engine::kHistSlots + 1] = {}, cw0[Engine::kHistSlots + 1] = {};
     int seen[Engine::kHistSlots + 1] = {};
     double sw = 0, sx = 0, sxx = 0, sy = 0, sxy = 0;  // decayed sums of the windows' (T - 1, ms)
-    double acc[kBins][Engine::kHistSlots] = {}, dr[kBins][Engine::kHistSlots] = {};
+    int mode = 0;                                     // 0: greedy requests, 1: sampled ones (their drafts are accepted less often: counted apart)
+    double acc2[2][kBins][Engine::kHistSlots] = {}, dr2[2][kBins][Engine::kHistSlots] = {};
     double margin = 0.03;
     mutable uint32_t n_choose = 0;
     const char* card = "default";
@@ -106,6 +108,10 @@ struct SpecRun {
     MtpState* m = nullptr;
     bool hfin_raw1 = false;
     int32_t y = 0;  // the last emitted token (not fed yet)
+    // a sampled request (Opts::spec_sampled): the host's sampler for one logits row [V], called once a token and in the answer's order, so it
+    // draws the random numbers a plain decode loop draws.  Empty: greedy
+    std::function<int32_t(const float* row)> pick;
+    float* rows = nullptr;    // (with pick) pinned [kHistSlots][V]: the window's logits rows on the host
     int since_win = 0;  // cycles since the last window (Engine::hist_loan)
     SpecRun(Engine& e, Look& l, SpecStats& s, const SpecOpts& o) : E(e), lk(l), st(s), so(o) {}
     void begin(const int32_t* prompt, int n, int32_t y0, bool mtp);
