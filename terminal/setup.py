@@ -9202,7 +9202,7 @@ def vision_component_ref(reader_path, eng: Path | None, *, exe_ref: str | None =
     if not same_dir:
         return raw
     stem = p.name[:-4] if p.name.lower().endswith(".exe") else p.name
-    if stem.lower() not in ("strata-vision", "strata-vision-hip", "strata-vision-sycl"):
+    if stem.lower() not in ("strata-vision", "strata-vision-hip", "strata-vision-sycl", "strata-vision-vulkan"):
         return raw
     comp_id, _ = engine_component.split_reference(eng_ref)
     return engine_component.program_reference(comp_id, stem)

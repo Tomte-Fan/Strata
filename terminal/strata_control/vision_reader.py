@@ -1,5 +1,5 @@
-"""Which picture reader an engine folder gets: the GPU one (`strata-vision-hip` on AMD, `strata-vision-sycl` on Intel Arc, `strata-vision --gpu`
-on a Mac) or the CPU one (`strata-vision`).
+"""Which picture reader an engine folder gets: the GPU one (`strata-vision-hip` on AMD, `strata-vision-vulkan` beside the AMD Vulkan engine,
+`strata-vision-sycl` on Intel Arc, `strata-vision --gpu` on a Mac) or the CPU one (`strata-vision`).
 
 An AMD engine package carries two programs for pictures.  `strata-vision` is the CPU reader: it needs nothing from the GPU
 runtime, so it starts on every PC.  `strata-vision-hip` is the same reader on the card (llama.cpp's HIP backend), a
@@ -17,6 +17,11 @@ ARM).  So a Mac reads on the GPU unless the person asks for the CPU.
 An Intel Arc engine folder (engine-sycl/) carries the CPU reader; `strata-vision-sycl` (llama.cpp's SYCL backend, tools/vision with
 STRATA_VISION_SYCL, built by `setup --backend sycl --vision gpu` on a PC that has the oneAPI compiler) is the GPU reader there.
 
+The AMD Vulkan engine folder (engine family "vulkan") carries the CPU reader and `strata-vision-vulkan` (Strata's own tower on the card
+through Mesa RADV, tools/vision with STRATA_VISION_VULKAN: no ROCm).  It picks the engine's card the way the engine does
+(STRATA_VULKAN_RENDER_NODE, else HIP_VISIBLE_DEVICES in HIP's numbering).  SPIR-V runs on every card RADV drives, so the package lists no
+architectures for it.  Measured on an RX 6900 XT (plain kernel), a 972-token picture: 0.79 s against 7.9 s on the CPU reader, cosine 0.999996.
+
 `choose` is the whole decision; setup.py calls it, and tools/test_vision_reader.py checks every branch.
 """
 from __future__ import annotations
@@ -28,7 +33,9 @@ from pathlib import Path
 CPU_READER = "strata-vision"
 GPU_READER = "strata-vision-hip"
 SYCL_READER = "strata-vision-sycl"
-GPU_READERS = (GPU_READER, SYCL_READER)       # the GPU reader of an engine folder: the first one it carries
+VULKAN_READER = "strata-vision-vulkan"
+GPU_READERS = (GPU_READER, SYCL_READER, VULKAN_READER)       # the GPU reader of an engine folder: the first one it carries
+AMD_READERS = (GPU_READER, VULKAN_READER)                     # the AMD GPU readers: they see the engine's card through HIP_VISIBLE_DEVICES
 
 #: Owner decision 2026-10-18: pictures are ON by default, and the reader runs on the CPU for a card under 24 GB (the GPU reader keeps about
 #: 1-1.4 GB of VRAM that the experts would use: a few % of decode, more on some PCs, #2406) and on the GPU for 24 GB and above - on every make
@@ -96,6 +103,21 @@ def find(folder: Path | str, windows: bool, *, mac: bool = False) -> dict:
     if mac:
         found["gpu"] = found["cpu"]
     return found
+
+
+def is_amd_reader(exe: object) -> bool:
+    """Is this program (a path or a "component:..." reference) an AMD GPU reader (HIP or Vulkan)?"""
+    name = re.split(r"[\\/:]", str(exe or ""))[-1].lower()
+    return name.removesuffix(".exe") in AMD_READERS
+
+
+def keeps_reader_room(exe: object) -> bool:
+    """Does the run config keep VRAM free for this GPU reader (setup's --vram-reserve-mib 700)?  Not for the Vulkan reader: it starts before the
+    engine and takes all of its memory at its warm-up, so the engine's budget already leaves it out.  And the 700 would replace the Vulkan engine's
+    own reserve of 1280 MiB (engine/src/program/generate.cpp kVkAutoReserveMib: the driver's allocations the engine does not count).  With 700, an RX
+    7900 XTX had 881 MiB free instead of 1461, and its decode fell from 75 to 21 tok/s (2026-12-09, Qwen3.8-Flash-Next IQ3_S, 32K)."""
+    name = re.split(r"[\\/:]", str(exe or ""))[-1].lower()
+    return name.removesuffix(".exe") != VULKAN_READER
 
 
 def gfx_of(text: object) -> str:
