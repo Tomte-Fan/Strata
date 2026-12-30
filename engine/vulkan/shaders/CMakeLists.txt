@@ -142,6 +142,8 @@ set(STRATA_SHADER_SOURCES
   pf_iq_dequant.comp
   # the prompt's selection: the block scores and the weighted radix top-k
   qsa_block.comp
+  # the prompt's block scores as an FP32 tiled product (HIP's STRATA_SELECT_SIMT=2) and the tail block
+  qsa_score_t.comp
   # the native decode chain: the fused hyper-connection read (down + up)
   fused_gr_read.comp
   # the verify window's small kernels (broadcast, row shift, strided rows, id map, patch, force, scatter)
@@ -172,6 +174,8 @@ set(STRATA_SHADER_SOURCES
   qsa_prompt_attn_cm.comp
   # the same with its operands in registers (int8 pools, 8 or fewer heads a KV head); _r16: RDNA3's B operand order
   qsa_prompt_attn_r.comp
+  # the same with one FLOAT16 image of q and p (HIP's PA_FAST), up to 16 heads a KV head; _rf16: RDNA3's operand order
+  qsa_prompt_attn_rf.comp
   # the prompt's expert products on cooperative matrices (iq_mmq.comp's int8 tiles on the matrix cores)
   iq_mmq_cm.comp
   # the IQ3_S / IQ3_XXS / IQ2_S gate/up products in FLOAT16 on the matrix cores (HIP's native_h11p_kernel design)
@@ -179,6 +183,9 @@ set(STRATA_SHADER_SOURCES
   # the prompt's FP16 GEMM on the matrix cores (pf_gemm.comp's mode 1; 128 x 128 tile, pf_gemm_cm256 128 x 256)
   pf_gemm_cm.comp
   pf_gemm_red.comp
+  # the hyper-connection read's up projection with gr_mix_r as its epilogue (HIP's gr_upmix): matrix cores / RDNA2 dot2
+  pf_upmix_cm.comp
+  pf_upmix_d2.comp
   # the prompt's GDN recurrence in chunks of 16 tokens on the FLOAT16 matrix cores (HIP's gfx12 chunked scan; gdn_chunk_prep: its T / P)
   gdn_chunk.comp
 )
@@ -207,6 +214,8 @@ set(mmvq_DEP "${CMAKE_CURRENT_SOURCE_DIR}/iq_tables.glsl" "${CMAKE_CURRENT_SOURC
 set(swiglu_q8_1_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q8_1_quant.glsl" "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
 # the KV writers' scales are the same round-to-nearest-even conversion
 set(kv_q8_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
+set(qsa_prompt_attn_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
+set(qsa_prompt_attn_f16_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
 set(kv_q4_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
 set(qsa_gate_DEP "${CMAKE_CURRENT_SOURCE_DIR}/fp64_exp.glsl")
 set(indexer_append_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
@@ -215,6 +224,8 @@ set(silu_DEP "${CMAKE_CURRENT_SOURCE_DIR}/fp64_exp.glsl")
 # vk-prefill caught exactly that: an f16_rne.glsl fix that did not reach pf_convert.spv)
 set(pf_convert_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
 set(pf_dequant_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
+set(pf_upmix_cm_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
+set(pf_upmix_d2_DEP "${CMAKE_CURRENT_SOURCE_DIR}/f16_rne.glsl")
 set(s2_expert_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q8_1_quant.glsl")
 set(df2_small_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q8_1_quant.glsl")
 set(df2_topk_DEP "${CMAKE_CURRENT_SOURCE_DIR}/q8_1_quant.glsl")
@@ -266,8 +277,8 @@ endforeach()
 # (name_dot4): mmvq_lds is mmvq.comp with the activations staged in shared memory (-DMMVQ_LDS=1).
 # df2_gemm.comp's shapes (DF2_CFG, see the shader): the plain build is DF2_CFG 2 (Q4, 2 subgroups x 2 rows).
 set(STRATA_DEFINE_VARIANTS "mmvq_lds\;mmvq\;-DMMVQ_LDS=1" "mmvq_multi\;mmvq\;-DMMVQ_MULTI=8" "mmvq_m1\;mmvq\;-DMMVQ_MULTI=1" "mmvq_m2\;mmvq\;-DMMVQ_MULTI=2" "mmvq_m4\;mmvq\;-DMMVQ_MULTI=4" "mmvq_m3\;mmvq\;-DMMVQ_MULTI=3" "mmvq_m5\;mmvq\;-DMMVQ_MULTI=5" "mmvq_m6\;mmvq\;-DMMVQ_MULTI=6" "df2_gemm_q4r1\;df2_gemm\;-DDF2_CFG=1"
-    "df2_gemm_q8r1\;df2_gemm\;-DDF2_CFG=3" "df2_gemm_q8r2\;df2_gemm\;-DDF2_CFG=4" "df2_gemm_q8r4\;df2_gemm\;-DDF2_CFG=5" "iq_gu_ed\;iq_gu\;-DIQ_GU_ED=1" "iq_gu_gs\;iq_gu\;-DIQ_GU_GS=1" "iq_down_gs\;iq_down\;-DIQ_DOWN_GS=1" "gdn_chunk_prep\;gdn_chunk\;-DGDN_PREP=1" "qsa_prompt_attn_r16\;qsa_prompt_attn_r\;-DBL=16" "iq_down_f42\;iq_down\;-DIQ_FMT=42" "rdna_gr_up\;rdna_gr\;-DRDNA_GR_UP=1" "sampler_split_merge\;sampler_split\;-DSAMPLER_MERGE=1" "df2_small_m0\;df2_small\;-DDF2_SMALL_MODE=0" "df2_small_m1\;df2_small\;-DDF2_SMALL_MODE=1" "df2_small_m2\;df2_small\;-DDF2_SMALL_MODE=2" "df2_small_m3\;df2_small\;-DDF2_SMALL_MODE=3" "df2_small_m4\;df2_small\;-DDF2_SMALL_MODE=4" "df2_small_m5\;df2_small\;-DDF2_SMALL_MODE=5" "df2_small_m6\;df2_small\;-DDF2_SMALL_MODE=6" "df2_small_m7\;df2_small\;-DDF2_SMALL_MODE=7"
-    "gr_q8_down_p1\;gr_q8\;-DGRQ8_CFG=1" "gr_q8_down_p2\;gr_q8\;-DGRQ8_CFG=2" "gr_q8_down_p4\;gr_q8\;-DGRQ8_CFG=4" "gr_q8_up_p1\;gr_q8\;-DGRQ8_CFG=17" "gr_q8_up_p2\;gr_q8\;-DGRQ8_CFG=18" "gr_q8_up_p4\;gr_q8\;-DGRQ8_CFG=20" "gr_q8_up_p8\;gr_q8\;-DGRQ8_CFG=24" "gr_q8_mid\;gr_q8\;-DGRQ8_CFG=40" "bf16_gemv_multi\;bf16_gemv\;-DBF16_MULTI=1" "kv_stream_reset\;kv_stream\;-DKV_MODE=0" "kv_stream_resolve\;kv_stream\;-DKV_MODE=1" "kv_stream_copy\;kv_stream\;-DKV_MODE=2" "wait_spin_atomic\;wait_spin\;-DWAIT_ATOMIC=1" "pf_gemm_cm256\;pf_gemm_cm\;-DCM_BN=256" "iq_mmq_big\;iq_mmq\;-DMMQ_BIG=1" "pf_gemm_big_d2\;pf_gemm_big\;-DPGB_D2=1")
+    "df2_gemm_q8r1\;df2_gemm\;-DDF2_CFG=3" "df2_gemm_q8r2\;df2_gemm\;-DDF2_CFG=4" "df2_gemm_q8r4\;df2_gemm\;-DDF2_CFG=5" "iq_gu_ed\;iq_gu\;-DIQ_GU_ED=1" "iq_gu_gs\;iq_gu\;-DIQ_GU_GS=1" "iq_down_gs\;iq_down\;-DIQ_DOWN_GS=1" "gdn_chunk_prep\;gdn_chunk\;-DGDN_PREP=1" "qsa_prompt_attn_r16\;qsa_prompt_attn_r\;-DBL=16" "qsa_prompt_attn_rf16\;qsa_prompt_attn_rf\;-DBL=16" "iq_down_f42\;iq_down\;-DIQ_FMT=42" "rdna_gr_up\;rdna_gr\;-DRDNA_GR_UP=1" "sampler_split_merge\;sampler_split\;-DSAMPLER_MERGE=1" "df2_small_m0\;df2_small\;-DDF2_SMALL_MODE=0" "df2_small_m1\;df2_small\;-DDF2_SMALL_MODE=1" "df2_small_m2\;df2_small\;-DDF2_SMALL_MODE=2" "df2_small_m3\;df2_small\;-DDF2_SMALL_MODE=3" "df2_small_m4\;df2_small\;-DDF2_SMALL_MODE=4" "df2_small_m5\;df2_small\;-DDF2_SMALL_MODE=5" "df2_small_m6\;df2_small\;-DDF2_SMALL_MODE=6" "df2_small_m7\;df2_small\;-DDF2_SMALL_MODE=7"
+    "gr_q8_down_p1\;gr_q8\;-DGRQ8_CFG=1" "gr_q8_down_p2\;gr_q8\;-DGRQ8_CFG=2" "gr_q8_down_p4\;gr_q8\;-DGRQ8_CFG=4" "gr_q8_up_p1\;gr_q8\;-DGRQ8_CFG=17" "gr_q8_up_p2\;gr_q8\;-DGRQ8_CFG=18" "gr_q8_up_p4\;gr_q8\;-DGRQ8_CFG=20" "gr_q8_up_p8\;gr_q8\;-DGRQ8_CFG=24" "gr_q8_mid\;gr_q8\;-DGRQ8_CFG=40" "bf16_gemv_multi\;bf16_gemv\;-DBF16_MULTI=1" "kv_stream_reset\;kv_stream\;-DKV_MODE=0" "kv_stream_resolve\;kv_stream\;-DKV_MODE=1" "kv_stream_copy\;kv_stream\;-DKV_MODE=2" "wait_spin_atomic\;wait_spin\;-DWAIT_ATOMIC=1" "pf_gemm_cm256\;pf_gemm_cm\;-DCM_BN=256" "iq_mmq_big\;iq_mmq\;-DMMQ_BIG=1" "pf_gemm_big_d2\;pf_gemm_big\;-DPGB_D2=1" "pf_hcd_cm\;pf_gemm_cm\;-DHCD=1" "pf_gemm_red_hcd\;pf_gemm_red\;-DHCD=1" "pf_gr_w4\;pf_gr\;-DGRW4=1")
 foreach(entry ${STRATA_DEFINE_VARIANTS})
   list(GET entry 0 vname)
   list(GET entry 1 vsrc)

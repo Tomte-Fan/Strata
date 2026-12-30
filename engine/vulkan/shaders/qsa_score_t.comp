@@ -1,0 +1,150 @@
+// qsa_score_t.comp - the QSA prompt's block scores as an FP32 tiled product: kernels/cuda/qsa_select.cu's
+// block_scores_simt2_kernel<32, 128> (HIP's STRATA_SELECT_SIMT=2) and block_scores_tail_kernel.
+//
+//   mode 0  tiles  32 queries x 128 blocks a workgroup: rows (query, indexer head) x columns (blocks), k = 128 through
+//                  shared memory in chunks of 32, the next chunk's loads in registers while this one is used; each thread
+//                  2 queries x 4 heads x 8 blocks.  Every score is one FP32 fma chain over k = 0..127 from 0, relu per head,
+//                  the heads added in order.  Blocks below the query's n_bid only.
+//   mode 1  tail   the block n_bid of each query (the incomplete one, its key `dead`): qsa_block.comp mode 0's arithmetic
+//                  for that block (the 32-lane xor tree; +1e9 when n_kv % 4 != 0), one subgroup a query.
+//
+// Why: qsa_block.comp's scorer (one subgroup a query, every key read again for every query) reads each pooled key once
+// per query, from the cache; a tile reads it once per 32 queries.  The values are FP32 in another summation order than
+// the xor tree (as HIP's SIMT and WMMA scorers): not the warp kernel's bits, so a score at the cut-off may land on the
+// other side.  The tail block keeps the warp kernel's bits.
+//
+// Push block: qsa_block.comp's; mode 0: pad0 = reach (the blocks the grid covers), cap = the number of queries.
+// Pins 32 (the tail's xor tree).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define IDX_DIM 128
+#define IDX_HEADS 4
+#define RB 4
+#define STEP_NKV 1
+#define STEP_NBID 2
+#define STEP_COUNT 4
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int reach;       // mode 0: the blocks the grid covers
+    int64_t max_blocks;
+    int64_t nq;      // mode 0: the queries (qsa_block.comp's `cap` slot)
+    uint64_t pooled, dead, q_idx, steps, dst;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 v; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+const uint QT = 32u, NB = 128u, KC = 32u;
+const uint ROWS = QT * IDX_HEADS;          // 128 rows: query-major, head-minor
+const uint RI = ROWS / 16u, CJ = NB / 16u; // 8 x 8 products a thread
+const uint QS = ROWS + 4u, KS = NB + 4u;
+const uint QL = ROWS * KC / 4u / 256u, KL = NB * KC / 4u / 256u;   // float4 loads a thread a chunk
+
+shared float Qs[KC * QS];
+shared float Ks[KC * KS];
+
+int step(int64_t qi, int which) { return I32(pc.steps).i[uint(qi * int64_t(STEP_COUNT) + int64_t(which))]; }
+
+void tiles() {
+    const uint tid = gl_LocalInvocationIndex, tx = tid & 15u, ty = tid >> 4u;
+    const int64_t q0 = int64_t(gl_WorkGroupID.y) * int64_t(QT), b0 = int64_t(gl_WorkGroupID.x) * int64_t(NB);
+    const int64_t qlast = min(q0 + int64_t(QT), pc.nq) - 1;
+    if (b0 >= int64_t(step(qlast, STEP_NBID))) return;   // n_bid rises with the position: nothing here to score
+    float acc[RI][CJ];
+    [[unroll]] for (uint i = 0u; i < RI; ++i)
+        [[unroll]] for (uint j = 0u; j < CJ; ++j) acc[i][j] = 0.0;
+    vec4 qv[QL], kv[KL];
+    // chunk kc's loads: query rows (q0 * 4 + r), pooled keys (b0 + c); zeros past the queries / the reach
+    [[unroll]] for (uint i = 0u; i < QL; ++i) {
+        const uint idx = tid + i * 256u, r = idx >> 3u, k4 = idx & 7u;
+        qv[i] = q0 + int64_t(r >> 2u) < pc.nq ? V4(pc.q_idx + uint64_t(((q0 * IDX_HEADS + int64_t(r)) * IDX_DIM + int64_t(k4 * 4u)) * 4)).v : vec4(0.0);
+    }
+    [[unroll]] for (uint i = 0u; i < KL; ++i) {
+        const uint idx = tid + i * 256u, c = idx >> 3u, k4 = idx & 7u;
+        kv[i] = b0 + int64_t(c) < int64_t(pc.reach) ? V4(pc.pooled + uint64_t(((b0 + int64_t(c)) * IDX_DIM + int64_t(k4 * 4u)) * 4)).v : vec4(0.0);
+    }
+    for (uint kc = 0u; kc < uint(IDX_DIM); kc += KC) {
+        [[unroll]] for (uint i = 0u; i < QL; ++i) {
+            const uint idx = tid + i * 256u, r = idx >> 3u, k4 = idx & 7u;
+            [[unroll]] for (uint e = 0u; e < 4u; ++e) Qs[(k4 * 4u + e) * QS + r] = qv[i][e];
+        }
+        [[unroll]] for (uint i = 0u; i < KL; ++i) {
+            const uint idx = tid + i * 256u, c = idx >> 3u, k4 = idx & 7u;
+            [[unroll]] for (uint e = 0u; e < 4u; ++e) Ks[(k4 * 4u + e) * KS + c] = kv[i][e];
+        }
+        barrier();
+        if (kc + KC < uint(IDX_DIM)) {   // the next chunk's loads, in flight during this chunk's products
+            const uint kn = kc + KC;
+            [[unroll]] for (uint i = 0u; i < QL; ++i) {
+                const uint idx = tid + i * 256u, r = idx >> 3u, k4 = idx & 7u;
+                qv[i] = q0 + int64_t(r >> 2u) < pc.nq ? V4(pc.q_idx + uint64_t(((q0 * IDX_HEADS + int64_t(r)) * IDX_DIM + int64_t(kn + k4 * 4u)) * 4)).v : vec4(0.0);
+            }
+            [[unroll]] for (uint i = 0u; i < KL; ++i) {
+                const uint idx = tid + i * 256u, c = idx >> 3u, k4 = idx & 7u;
+                kv[i] = b0 + int64_t(c) < int64_t(pc.reach) ? V4(pc.pooled + uint64_t(((b0 + int64_t(c)) * IDX_DIM + int64_t(kn + k4 * 4u)) * 4)).v : vec4(0.0);
+            }
+        }
+        [[unroll]] for (uint k = 0u; k < KC; ++k) {
+            float qr[RI], kr[CJ];
+            [[unroll]] for (uint m = 0u; m < RI; ++m) qr[m] = Qs[k * QS + ty * RI + m];
+            [[unroll]] for (uint g = 0u; g < CJ / 4u; ++g)
+                [[unroll]] for (uint e = 0u; e < 4u; ++e) kr[4u * g + e] = Ks[k * KS + g * 64u + tx * 4u + e];
+            [[unroll]] for (uint i = 0u; i < RI; ++i)
+                [[unroll]] for (uint j = 0u; j < CJ; ++j) acc[i][j] = fma(qr[i], kr[j], acc[i][j]);
+        }
+        barrier();
+    }
+    [[unroll]] for (uint qi = 0u; qi < RI / 4u; ++qi) {
+        const int64_t q = q0 + int64_t(ty * (RI / 4u) + qi);
+        if (q >= pc.nq) continue;
+        const int64_t n_bid = int64_t(step(q, STEP_NBID));
+        [[unroll]] for (uint j = 0u; j < CJ; ++j) {
+            const int64_t b = b0 + int64_t((j >> 2u) * 64u + tx * 4u + (j & 3u));
+            if (b >= n_bid || b >= pc.max_blocks) continue;
+            float sc = 0.0;
+            [[unroll]] for (uint h = 0u; h < uint(IDX_HEADS); ++h) {
+                const float d = acc[qi * 4u + h][j];
+                sc += d > 0.0 ? d : 0.0;
+            }
+            F32(pc.dst).f[uint(q * pc.max_blocks + b)] = sc;
+        }
+    }
+}
+
+// qsa_block.comp mode 0 for the block n_bid of query gl_WorkGroupID.x * 8 + subgroup
+void tail() {
+    const uint tid = gl_LocalInvocationIndex, lane = tid & 31u;
+    const int64_t qi = int64_t(gl_WorkGroupID.x) * 8 + int64_t(tid >> 5u);
+    if (qi >= pc.nq) return;
+    const int64_t n_kv = step(qi, STEP_NKV), n_bid = step(qi, STEP_NBID);
+    if (n_bid >= pc.max_blocks) return;
+    float k[4];
+    for (int j = 0; j < 4; ++j) k[j] = F32(pc.dead).f[lane * 4u + uint(j)];
+    float score = 0.0f;
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const uint m = uint(h * IDX_DIM) + lane * 4u;
+        float d = k[0] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m))] +
+                  k[1] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m + 1u))] +
+                  k[2] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m + 2u))] +
+                  k[3] * F32(pc.q_idx).f[uint(qi * int64_t(IDX_HEADS * IDX_DIM) + int64_t(m + 3u))];
+        for (int o = 16; o > 0; o >>= 1) d += subgroupShuffleXor(d, uint(o));
+        score += d > 0.0f ? d : 0.0f;
+    }
+    if (lane == 0u) {
+        if ((n_kv % int64_t(RB)) != 0) score += 1e9f;
+        F32(pc.dst).f[uint(qi * pc.max_blocks + n_bid)] = score;
+    }
+}
+
+void main() {
+    if (pc.mode == 0) tiles();
+    else tail();
+}

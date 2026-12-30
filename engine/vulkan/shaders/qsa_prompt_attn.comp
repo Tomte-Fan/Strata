@@ -40,7 +40,8 @@ layout(push_constant) uniform Pc {
     int kv_mode;     // 0 fp16, 1 int8 + scales
     int n_head;
     float scale;     // 1 / sqrt(HD)
-    int pad0, pad1;
+    int gated;       // 1: write the gated FP16 image to attn (o16) with row stride ld16, as qsa_prompt_attn_r.comp
+    int ld16;
     uint64_t q;      // [n_q, n_head, HD]
     uint64_t kp;     // k_pool (fp16) or k_q (int8)
     uint64_t vp;     // v_pool or v_q
@@ -49,7 +50,8 @@ layout(push_constant) uniform Pc {
     uint64_t table;  // page table
     uint64_t ids;    // [n_q, cap]
     uint64_t step;   // [n_q, 4]: word 3 = the query's width
-    uint64_t attn;   // [n_q, n_head, HD]
+    uint64_t attn;   // [n_q, n_head, HD] FLOAT32, or the gated image o16 [n_q][ld16] FLOAT16
+    uint64_t qf;     // gated: the query projection [n_q, n_head, 2 HD] (the gate in each head's second half)
 } pc;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
@@ -57,6 +59,8 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64V { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer U128V { uvec4 v[]; };
+
+#include "f16_rne.glsl"
 
 float f16at(uint64_t a, uint idx) {
     const uint w = U32(a).u[idx >> 1u];
@@ -232,6 +236,22 @@ void main() {
     }
 
     const uint64_t o_at = uint64_t(qi) * uint64_t(pc.n_head) * uint64_t(HD) + uint64_t(kvh) * uint64_t(G * HD);
+    if (pc.gated != 0) {   // gate_attn's (pf_qsa.comp mode 3) expression and rounding: the same bits as this attention followed by it
+        for (int h = 0; h < G; ++h) {
+            const float l = sl[h];
+            const float a = l > 0.0f ? acc[h] / l : 0.0f;
+            const uint64_t gh = uint64_t(qi) * uint64_t(pc.n_head) + uint64_t(kvh) * uint64_t(G) + uint64_t(h);
+            sq[uint(h) * uint(HD) + tid] = a * (1.0f / (1.0f + exp(-F32(pc.qf).f[uint(gh * uint64_t(2 * HD) + uint64_t(HD) + uint64_t(tid))])));
+        }
+        barrier();   // (the query rows are read no more: their array holds the gated rows)
+        if ((tid & 1u) == 0u) {   // two columns a word
+            for (int h = 0; h < G; ++h) {
+                const uint64_t at = uint64_t(qi) * uint64_t(pc.ld16) + (uint64_t(kvh) * uint64_t(G) + uint64_t(h)) * uint64_t(HD) + uint64_t(tid);
+                U32(pc.attn).u[uint(at >> 1u)] = f16_rtne_(sq[uint(h) * uint(HD) + tid]) | (f16_rtne_(sq[uint(h) * uint(HD) + tid + 1u]) << 16u);
+            }
+        }
+        return;
+    }
     for (int h = 0; h < G; ++h) {
         const float l = sl[h];
         F32(pc.attn).f[uint(o_at) + uint(h) * uint(HD) + tid] = l > 0.0f ? acc[h] / l : 0.0f;

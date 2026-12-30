@@ -9,12 +9,23 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+#ifdef HCD
+// pf_hcd_red (-DHCD=1): pf_hcd_cm's partials of [lo | inj]; columns below nd go to lo (stride nd), the rest to inj
+// (stride N - nd), beta 0
+layout(push_constant) uniform Pc {
+    int T, N, ldy, S;
+    float beta;
+    int nd;
+    uint64_t p, y, inj;
+} pc;
+#else
 layout(push_constant) uniform Pc {
     int T, N, ldy, S;
     float beta;    // 0 replaces, 1 adds Y once
     int pad;
     uint64_t p, y;
 } pc;
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
 
@@ -25,7 +36,13 @@ void main() {
     F32 p = F32(pc.p);
     float s = p.f[i];
     for (uint z = 1u; z < uint(pc.S); ++z) s += p.f[z * TN + i];
+#ifdef HCD
+    const uint nd = uint(pc.nd);
+    if (n < nd) F32(pc.y).f[t * nd + n] = s;
+    else F32(pc.inj).f[t * (N - nd) + (n - nd)] = s;
+#else
     F32 y = F32(pc.y);
     const uint o = t * uint(pc.ldy) + n;
     y.f[o] = pc.beta != 0.0f ? y.f[o] + s : s;
+#endif
 }
