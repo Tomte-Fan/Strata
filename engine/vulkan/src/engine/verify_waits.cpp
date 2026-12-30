@@ -98,7 +98,8 @@ bool gpu_wait(const char* what, WaitArg* w, void* stream) {
     if (!host_gpu_coherent(w->flag) || (w->seq && !host_gpu_coherent(w->seq)) ||
         (w->skip && !host_gpu_coherent(w->skip)) || (w->err && !host_gpu_coherent(w->err)))
         return false;
-    static strata::gpu::vulkan::Pipeline pipe = [] {
+    static strata::gpu::vulkan::PerCardOnce<strata::gpu::vulkan::Pipeline> per_card;
+    const strata::gpu::vulkan::Pipeline pipe = per_card.get([] {
         for (int i = 0; i < strata::gpu::vulkan::shader_count(); ++i)
             if (std::strcmp(strata::gpu::vulkan::shader_info(i).name,
                             strata::gpu::vulkan::cached_waits() ? "wait_spin_atomic" : "wait_spin") == 0) {
@@ -106,27 +107,32 @@ bool gpu_wait(const char* what, WaitArg* w, void* stream) {
                 return strata::gpu::vulkan::pipeline_module(i, err);
             }
         return strata::gpu::vulkan::Pipeline(nullptr);
-    }();
+    });
     if (pipe == nullptr) return false;
+    static std::mutex mu;   // two stages' windows may be recorded at once
+    std::lock_guard<std::mutex> lk(mu);
     // A wait that gives up (its poll bound, ~5 s on the RX 7900 XTX) lets the stream go on as if the flag had come: the
     // window then finishes on stale words and the host only sees a ring that never came.  The wait writes which one it
     // was to these mapped words (wait_spin.comp), and the process says so at exit.
     struct Dbg {
-        uint32_t* words = nullptr;
+        uint32_t* words[strata::gpu::vulkan::kCardSlots] = {};   // each card's own memory
         std::vector<std::string> tags;
         ~Dbg() {
-            if (words == nullptr || words[3] == 0) return;
-            const uint32_t t = words[0];
-            std::fprintf(stderr, "strata vulkan: %u GPU wait(s) gave up; the last: %s, waited for %u, read %u\n", words[3],
-                         t >= 1 && t <= tags.size() ? tags[t - 1].c_str() : "a wait recorded after the first 65536", words[1], words[2]);
+            for (const uint32_t* w : words) {
+                if (w == nullptr || w[3] == 0) continue;
+                const uint32_t t = w[0];
+                std::fprintf(stderr, "strata vulkan: %u GPU wait(s) gave up; the last: %s, waited for %u, read %u\n", w[3],
+                             t >= 1 && t <= tags.size() ? tags[t - 1].c_str() : "a wait recorded after the first 65536", w[1], w[2]);
+            }
         }
     };
     static Dbg dbg;
-    if (dbg.words == nullptr) {
+    uint32_t*& words = dbg.words[strata::gpu::vulkan::card()];
+    if (words == nullptr) {
         void* p = nullptr;
         if (strata::gpu::host_alloc_raw(&p, 64, 0) == kSuccess && p != nullptr) {
-            dbg.words = static_cast<uint32_t*>(p);
-            std::memset(dbg.words, 0, 64);
+            words = static_cast<uint32_t*>(p);
+            std::memset(words, 0, 64);
         }
     }
     // the waits a captured window records are tagged once; eager waits keep coming in a long session, so past the
@@ -143,7 +149,7 @@ bool gpu_wait(const char* what, WaitArg* w, void* stream) {
         w->seq != nullptr ? 1u : 0u, w->value, w->skip != nullptr ? 1u : 0u, w->err != nullptr ? 1u : 0u,
         w->timeout_ns != 0 ? uint32_t(std::min<unsigned long long>(w->timeout_ns / 1000ull + 1ull, 20000000ull)) : 20000000u,
         tag_no};
-    const void* dbg_bind = dbg.words != nullptr ? static_cast<const void*>(dbg.words) : static_cast<const void*>(w->flag);
+    const void* dbg_bind = words != nullptr ? static_cast<const void*>(words) : static_cast<const void*>(w->flag);
     const void* binds[5] = {w->flag, w->seq ? w->seq : w->flag, w->skip ? w->skip : w->flag, w->err ? (const void*) w->err : w->flag,
                             dbg_bind};
     strata::gpu::vulkan::Grid g, l;
@@ -170,8 +176,10 @@ void record(const char* what, WaitArg* w, void* stream) {
 // verify_kernels.cu:1331
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
     if (flag == nullptr) return;
+    static std::mutex mu;
     static std::map<std::pair<const uint32_t*, uint32_t>, WaitArg*> cache;
     const auto key = std::make_pair(flag, value);
+    std::unique_lock<std::mutex> lk(mu);
     auto it = cache.find(key);
     WaitArg* w = it != cache.end() ? it->second : nullptr;
     if (w == nullptr) {
@@ -180,6 +188,7 @@ void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream) {
         w->value = value;
         cache.emplace(key, w);
     }
+    lk.unlock();
     record("wait_flag_ge", w, stream);
 }
 

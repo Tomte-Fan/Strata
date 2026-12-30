@@ -136,6 +136,9 @@ inline bool linux_bdf_strict_iommu(const std::string& bdf_lower,
 ///   bridge (PHB / NODE / SYS topology).
 inline bool p2p_topology_safe(int dev0, int dev1) {
     if (dev0 < 0 || dev1 < 0 || dev0 == dev1) return true;
+#if defined(STRATA_GPU_VULKAN)
+    return false;   // no direct copies between cards on this engine: the host-staged path
+#endif
     if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && np[0] != '\0') {
         return std::atoi(np) == 0;
     }

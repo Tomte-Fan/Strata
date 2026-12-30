@@ -19,10 +19,16 @@
 //     refused with kErrorUnsupported rather than reading stale data.
 //   * Copies to or from device pointers stage through host-visible buffers (vkCmdCopyBuffer): device-local
 //     memory is never exposed to the CPU.  caps().unified_memory is false and host_view() says so.
+//   * SEVERAL CARDS (a layer split): each card has its own Vulkan device, maps and queues.  cudaMalloc and cudaHostAlloc
+//     memory belongs to the card that was current; another card stages copies of it and cannot bind it.  Host memory that
+//     kernels of two cards bind is registered (cudaHostRegister): each card imports the pages itself.  Driver memory is
+//     never shared between cards as a dma-buf: measured on an RX 6900 XT + RX 7900 XTX (2026-12-27), after one such
+//     import every submission of the importing card waited for the exporting card's running work (0.14 -> 55 ms beside
+//     a 60 ms spin).  Only semaphores cross.  A GPU polls words of its own card's memory only.
 //   * A device buffer a submitted command buffer may still reference is never destroyed early: frees ride
 //     on the retire list and are drained when the last outstanding fence retires.
 //
-// STREAMS / EVENTS / GRAPHS: the runtime drives one compute queue; streams are ordered, not concurrent (a
+// STREAMS / EVENTS / GRAPHS: the runtime drives one compute queue a card; streams are ordered, not concurrent (a
 // later item, never claimed here).  A stream records one command buffer; submit() ends it and queues it
 // with a fence, whose retirement runs the D2H landing memcpys and frees the staging.  An Event is a fence
 // queued after its stream's pending work, so queue order gives CUDA's "the event sees the preceding work".
@@ -987,6 +993,8 @@ constexpr int kFamilyCount = 6;
 // the runtime state
 // =========================================================================================================
 
+constexpr int kMaxCards = 8;                     // cards one process can use
+static_assert(kMaxCards == vulkan::kCardSlots, "vulkan.hpp's PerCard");
 constexpr size_t kVaHole = 256ull << 30;         // the PROT_NONE device-pointer reservation (256 GiB)
 constexpr uint64_t kStageChunk = 64ull << 20;    // staging chunk for copies
 // 128 B is the Vulkan MINIMUM maxPushConstantsSize (spec limits table), so no device check is needed and
@@ -1013,6 +1021,8 @@ struct PendingCopy {   // a D2H copy whose host half runs when its Submit's fenc
 
 struct DevAlloc { VkBuffer buf = VK_NULL_HANDLE; VkDeviceMemory mem = VK_NULL_HANDLE; uint64_t size = 0; uint64_t bda = 0; };
 
+struct Runtime;     // one card's runtime (below)
+
 struct HostAlloc {   // pinned host memory + its shadow device buffer (empty when no external_memory_host)
     void* base = nullptr;
     uint64_t size = 0;
@@ -1026,6 +1036,11 @@ struct HostAlloc {   // pinned host memory + its shadow device buffer (empty whe
     uint64_t gtt_chunk = 0;
     std::vector<VkBuffer> gbuf;
     std::vector<VkDeviceMemory> gmem;
+    std::vector<Runtime*> gcard;   // chunk i's card, when a plan spread them over several (host_cards_next); empty: the owner's
+    // ANOTHER CARD'S VIEW of memory some other card allocated or registered (adopt_host).  no_bind: that card's driver
+    // memory, which only its own kernels bind; copies of it are staged here
+    bool foreign = false;
+    bool no_bind = false;
 };
 
 struct Rec {   // one recorded operation; graph capture stores these and graph_launch replays them
@@ -1066,10 +1081,13 @@ struct Submit {   // one queued command buffer and everything that must outlive 
 // The handle types runtime.hpp forward-declared at strata::gpu scope (Stream, Event) are defined here, at
 // that same scope; their members are the impl value structs declared just above.
 struct EventImpl {
+    impl::Runtime* rt = nullptr;      // its card: the one current when it was created
+    VkSemaphore peer_sem[impl::kMaxCards] = {};   // tsem imported on the other cards that waited for it (peer_semaphore)
     VkFence fence = VK_NULL_HANDLE;   // queued after the recording stream's pending work (queue order = CUDA's rule)
     VkCommandBuffer cb = VK_NULL_HANDLE;   // the empty scratch cb the fence rides on (freed at event_destroy)
     VkCommandPool cb_pool = VK_NULL_HANDLE;   // the scratch pool `cb` came from (one per queue family)
     bool recorded = false;
+    bool lands = false;               // several cards: work before it had staged downloads, whose CPU half runs at retire
     bool timing = false;
     std::chrono::steady_clock::time_point when{};
     // a timing event's GPU timestamp: written by its own command buffer after everything queued before it.  The host
@@ -1095,8 +1113,10 @@ struct EventImpl {
 };
 
 struct StreamImpl {
+    impl::Runtime* rt = nullptr;                   // its card; null: the calling thread's current one
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;           // the open recording; nullptr = nothing recorded yet
+    bool peer_wait = false;                        // it waits for another card's event: a staged upload reads its host source after that
     bool wrote = false;                            // a recorded command wrote memory: the next one needs a barrier
     std::vector<VkDescriptorPool> dpools;          // sets for the open segment, owned by the next Submit
     VkQueue q = VK_NULL_HANDLE;                    // its own queue (stream_own_queue); null: the runtime's queue
@@ -1148,7 +1168,19 @@ struct StreamImpl {
 
 namespace impl {
 
+// ONE RUNTIME PER CARD.  g_rts[k] is card k as the engine numbers them (select_physical's order); a thread's current card
+// is t_rt, card 0 on a new thread, as CUDA's current device.  g_rt is the current card's runtime: a public entry point that
+// takes a stream, an event or a device pointer first makes that object's card current for its own duration (OnCard), so
+// the code below it never asks which card it is on.  A card's Vulkan device is made at its first use.
 struct Runtime {
+    std::atomic<bool> ready{false};
+    bool failed = false;        // its set-up was tried and refused (g_boot_mtx)
+    // with several cards: event timelines are made exportable, for the other cards to import
+    bool share_sem = false;
+    PFN_vkGetSemaphoreFdKHR pfnGetSemaphoreFd = nullptr;
+    PFN_vkImportSemaphoreFdKHR pfnImportSemaphoreFd = nullptr;
+    VkQueryPool ts_pool = VK_NULL_HANDLE;   // STRATA_VK_PROFILE's segment stamps
+    uint32_t ts_next = 0;
     // ---- instance & selection
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice phys = VK_NULL_HANDLE;
@@ -1260,8 +1292,21 @@ struct Runtime {
     std::mutex mtx;
 };
 
-Runtime g_rt;
-bool g_tried = false, g_ready = false;
+Runtime g_rts[kMaxCards];
+std::atomic<int> g_n_cards{0};   // set once, by boot()
+static thread_local Runtime* t_rt = &g_rts[0];
+inline Runtime& cur_rt() { return *t_rt; }
+#define g_rt cur_rt()
+#define g_ready cur_rt().ready
+struct OnCard {   // this card is the thread's current one until the end of the scope (null: no change)
+    Runtime* was = t_rt;
+    explicit OnCard(Runtime* r) { if (r != nullptr) t_rt = r; }
+    ~OnCard() { t_rt = was; }
+    OnCard(const OnCard&) = delete;
+    OnCard& operator=(const OnCard&) = delete;
+};
+inline Runtime* rt_of(const StreamImpl* s) { return s != nullptr ? s->rt : nullptr; }
+inline Runtime* rt_of(const EventImpl* e) { return e != nullptr ? e->rt : nullptr; }
 
 std::mutex& queue_lock(VkQueue q) {
     for (uint32_t i = 1; i < g_rt.n_queues; ++i)
@@ -1363,7 +1408,7 @@ AsyncFns* async_fns(StreamImpl* s) {
         delete a;
         return nullptr;
     }
-    a->th = std::thread([a] { a->run(); });
+    a->th = std::thread([a, r = t_rt] { t_rt = r; a->run(); });
     s->afn = a;
     return a;
 }
@@ -1371,6 +1416,7 @@ void async_fns_wait(StreamImpl* s) {
     if (s && s->afn) static_cast<AsyncFns*>(s->afn)->wait_all();
 }
 void async_fns_destroy(StreamImpl* s) {
+    OnCard on(rt_of(s));
     auto* a = static_cast<AsyncFns*>(s->afn);
     if (!a) return;
     {
@@ -1493,11 +1539,12 @@ std::vector<int> hip_render_minors() {
     return out;
 }
 
-// The first card ROCR_VISIBLE_DEVICES and then HIP_VISIBLE_DEVICES leave visible, as HIP numbers them: index into
-// hip_render_minors(), or -1 when neither is set (card 0) and -2 when a list names no card (not numbers, or past the last card).
-int hip_visible_first(size_t n_cards) {
+// The cards ROCR_VISIBLE_DEVICES and then HIP_VISIBLE_DEVICES leave visible, in order: indexes into hip_render_minors().  Every
+// card when neither is set; `bad` when a list names no card (not numbers, or past the last card).
+std::vector<int> hip_visible_cards(size_t n_cards, bool* bad) {
     std::vector<int> order;
     for (size_t i = 0; i < n_cards; ++i) order.push_back((int) i);
+    *bad = false;
     bool any = false;
     for (const char* name : {"ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"}) {
         const char* e = std::getenv(name);
@@ -1508,58 +1555,62 @@ int hip_visible_first(size_t n_cards) {
         while (*p) {
             char* end = nullptr;
             const long v = std::strtol(p, &end, 10);
-            if (end == p) return -2;   // a UUID or other form: not read here
+            if (end == p) { *bad = true; return {}; }   // a UUID or other form: not read here
             if (v >= 0 && v < (long) order.size()) next.push_back(order[(size_t) v]);
             p = end;
             while (*p == ',' || *p == ' ') ++p;
         }
         order = next;
     }
-    if (!any) return -1;
-    return order.empty() ? -2 : order.front();
+    *bad = any && order.empty();
+    return order;
 }
 
-bool select_physical() {
+// The cards of this process, g_rts[0..g_n_cards): the engine's card numbers.
+bool select_physical(VkInstance instance) {
     uint32_t n = 0;
-    vkEnumeratePhysicalDevices(g_rt.instance, &n, nullptr);
+    vkEnumeratePhysicalDevices(instance, &n, nullptr);
     if (n == 0) {
         g_init_error = "no Vulkan device is present; Strata's Vulkan backend needs an AMD GPU on the Mesa "
                        "RADV driver (/dev/dri/renderD*)";
         return false;
     }
     std::vector<VkPhysicalDevice> all(n);
-    vkEnumeratePhysicalDevices(g_rt.instance, &n, all.data());
+    vkEnumeratePhysicalDevices(instance, &n, all.data());
 
-    int want_node = -1;
+    std::vector<int> want;   // render minors, in card order
     bool by_node = false;
-    if (const char* e = std::getenv("STRATA_VULKAN_RENDER_NODE"); e && *e) {
-        const char* d = e;
-        while (*d && !std::isdigit(static_cast<unsigned char>(*d))) ++d;
-        if (*d) { want_node = std::atoi(d); by_node = true; }
+    if (const char* e = std::getenv("STRATA_VULKAN_RENDER_NODE"); e && *e) {   // renderD129, or a list: 128,129
+        for (const char* d = e; *d;) {
+            if (!std::isdigit(static_cast<unsigned char>(*d))) { ++d; continue; }
+            char* end = nullptr;
+            want.push_back((int) std::strtol(d, &end, 10));
+            d = end;
+        }
+        by_node = !want.empty();
     }
     std::string want_name;
     if (const char* e = std::getenv("STRATA_VULKAN_DEVICE"); e && *e)
         want_name = ustr(e);
-    // Without a STRATA_VULKAN_* choice the card is HIP's: the first one HIP_VISIBLE_DEVICES (ROCR_VISIBLE_DEVICES) leaves visible,
-    // else HIP's card 0, so the Terminal's card numbers and its monitor mean the same card under this engine as under HIP.
+    // Without a STRATA_VULKAN_* choice the cards are HIP's: those HIP_VISIBLE_DEVICES (ROCR_VISIBLE_DEVICES) leaves visible, in
+    // that order, so the Terminal's card numbers and its monitor mean the same card under this engine as under HIP.
     bool by_hip = false;
-    int hip_index = -1;
     if (!by_node && want_name.empty()) {
         const std::vector<int> minors = hip_render_minors();
-        const int first = hip_visible_first(minors.size());
-        if (first == -2)
+        bool bad = false;
+        std::vector<int> cards = hip_visible_cards(minors.size(), &bad);
+        if (bad) {
             std::fprintf(stderr, "strata vulkan: HIP_VISIBLE_DEVICES / ROCR_VISIBLE_DEVICES names no card this engine can read (a UUID, "
                                  "or a number past the last card): taking HIP's card 0; STRATA_VULKAN_RENDER_NODE picks one\n");
-        hip_index = first < 0 ? 0 : first;
-        if (hip_index < (int) minors.size() && minors[(size_t) hip_index] >= 0) {
-            want_node = minors[(size_t) hip_index];
-            by_node = true;
-            by_hip = true;
+            cards.assign(1, 0);
         }
+        for (int c : cards)
+            if (c < (int) minors.size() && minors[(size_t) c] >= 0) want.push_back(minors[(size_t) c]);
+        by_node = by_hip = !want.empty();
     }
 
-    struct Cand { VkPhysicalDevice pd; std::string node, name; };
-    std::vector<Cand> cands;
+    struct Cand { VkPhysicalDevice pd; int minor; std::string node, name; };
+    std::vector<Cand> usable;
     int skipped = 0;
     for (uint32_t i = 0; i < n; ++i) {
         // One props2 query, two chained structs: the DRM nodes (device extension, nofeatures - filled without
@@ -1573,29 +1624,33 @@ bool select_physical() {
         vkGetPhysicalDeviceProperties2(all[i], &p2);
         if (!vulkan::is_hardware_device(p2.properties.vendorID, p2.properties.deviceID, p2.properties.deviceName,
                                         drv.driverName, drm.hasRender == VK_TRUE)) { ++skipped; continue; }
-        if (by_node && !(drm.hasRender && static_cast<int>(drm.renderMinor) == want_node)) continue;
-        if (!want_name.empty() && ustr(p2.properties.deviceName).find(want_name) == std::string::npos) continue;
         char node[64] = "";
         if (drm.hasRender) std::snprintf(node, sizeof node, "/dev/dri/renderD%d", drm.renderMinor);
-        cands.push_back({all[i], node, p2.properties.deviceName});
+        usable.push_back({all[i], drm.hasRender ? static_cast<int>(drm.renderMinor) : -1, node, p2.properties.deviceName});
     }
-    if (cands.empty() && by_hip) {   // HIP's card is not a usable Vulkan device here: say so, then take what there is
-        std::fprintf(stderr, "strata vulkan: HIP's card %d (renderD%d) is not a usable Vulkan device; taking the first one\n", hip_index,
-                     want_node);
-        by_node = false;
-        for (uint32_t i = 0; i < n; ++i) {
-            VkPhysicalDeviceDrmPropertiesEXT drm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT};
-            VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
-            drm.pNext = &drv;
-            VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-            p2.pNext = &drm;
-            vkGetPhysicalDeviceProperties2(all[i], &p2);
-            if (!vulkan::is_hardware_device(p2.properties.vendorID, p2.properties.deviceID, p2.properties.deviceName,
-                                            drv.driverName, drm.hasRender == VK_TRUE)) continue;
-            char node[64] = "";
-            if (drm.hasRender) std::snprintf(node, sizeof node, "/dev/dri/renderD%d", drm.renderMinor);
-            cands.push_back({all[i], node, p2.properties.deviceName});
+    std::vector<Cand> cands;
+    if (by_node) {
+        for (size_t w = 0; w < want.size(); ++w) {
+            const auto it = std::find_if(usable.begin(), usable.end(), [&](const Cand& c) { return c.minor == want[w]; });
+            const bool twice = std::find(want.begin(), want.begin() + (std::ptrdiff_t) w, want[w]) != want.begin() + (std::ptrdiff_t) w;
+            if (it != usable.end() && !twice) cands.push_back(*it);
+            else if (it == usable.end() && want.size() > 1)
+                std::fprintf(stderr, "strata vulkan: renderD%d is not a usable Vulkan device; leaving it out\n", want[w]);
         }
+        if (cands.empty() && by_hip && !usable.empty()) {   // HIP's card is not a usable Vulkan device here: say so, then take what there is
+            std::fprintf(stderr, "strata vulkan: HIP's card (renderD%d) is not a usable Vulkan device; taking the first one\n", want[0]);
+            cands.push_back(usable.front());
+            by_node = false;
+        }
+    } else if (!want_name.empty()) {
+        for (const Cand& c : usable)
+            if (cands.empty() && ustr(c.name).find(want_name) != std::string::npos) cands.push_back(c);
+    } else {
+        cands = usable;
+        if (cands.size() > 1)
+            std::fprintf(stderr, "strata vulkan: %zu usable AMD devices, the first is %s (%s); set "
+                                 "STRATA_VULKAN_RENDER_NODE to pick\n",
+                         cands.size(), cands.front().name.c_str(), cands.front().node.c_str());
     }
     if (cands.empty()) {
         char buf[640];
@@ -1608,14 +1663,18 @@ bool select_physical() {
         g_init_error = buf;
         return false;
     }
-    if (cands.size() > 1 && !by_node && want_name.empty())
-        std::fprintf(stderr, "strata vulkan: %zu usable AMD devices, taking %s (%s); set "
-                             "STRATA_VULKAN_RENDER_NODE to pick\n",
-                     cands.size(), cands.front().name.c_str(), cands.front().node.c_str());
-    const Cand& c = cands.front();
-    g_rt.phys = c.pd;
-    g_rt.render_node = c.node;
-    g_rt.vendor_name = c.name;
+#if defined(STRATA_VK_NEMOCHONK)
+    cands.resize(1);   // the NemoChonk engine runs on one card
+#endif
+    if (cands.size() > (size_t) kMaxCards) cands.resize((size_t) kMaxCards);
+    for (size_t k = 0; k < cands.size(); ++k) {
+        g_rts[k].instance = instance;
+        g_rts[k].phys = cands[k].pd;
+        g_rts[k].render_node = cands[k].node;
+        g_rts[k].vendor_name = cands[k].name;
+        g_rts[k].default_stream.rt = &g_rts[k];
+    }
+    g_n_cards.store((int) cands.size());
     return true;
 }
 
@@ -1661,12 +1720,13 @@ void start_keep_awake() {
     VkPhysicalDeviceProperties pp{};
     vkGetPhysicalDeviceProperties(g_rt.phys, &pp);
     if (pp.vendorID != 0x1002 || !g_rt.budget_ext) return;
-    static KeepAwake ka;
+    static KeepAwake every[kMaxCards];
+    KeepAwake& ka = every[t_rt - g_rts];
     if (ka.t.joinable()) return;
-    ka.t = std::thread([] {
+    ka.t = std::thread([&ka, phys = g_rt.phys] {
         std::unique_lock<std::mutex> lk(ka.m);
         auto last_work = std::chrono::steady_clock::now();   // start-up, or the last second a request ran
-        while (!ka.cv.wait_for(lk, std::chrono::seconds(1), [] { return ka.stop; })) {
+        while (!ka.cv.wait_for(lk, std::chrono::seconds(1), [&ka] { return ka.stop; })) {
             const std::atomic<bool>* gate = g_keep_awake_gate.load(std::memory_order_acquire);
             const auto now = std::chrono::steady_clock::now();
             if (!gate || keep_awake_always() || gate->load(std::memory_order_relaxed)) last_work = now;
@@ -1674,7 +1734,7 @@ void start_keep_awake() {
             VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
             VkPhysicalDeviceMemoryProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
             p2.pNext = &budget;
-            vkGetPhysicalDeviceMemoryProperties2(g_rt.phys, &p2);
+            vkGetPhysicalDeviceMemoryProperties2(phys, &p2);
         }
     });
 }
@@ -1737,11 +1797,13 @@ VKAPI_ATTR VkBool32 VKAPI_CALL bind_watch_cb(VkDebugUtilsMessageSeverityFlagBits
     return VK_FALSE;
 }
 
-bool rt_init() {
-    if (g_tried) return g_ready;
-    std::lock_guard<std::mutex> lock(g_boot_mtx);
-    if (g_tried) return g_ready;
-    g_tried = true;
+void read_card();
+
+// The instance and the cards (their properties, not yet their devices), once a process; under g_boot_mtx.
+bool boot() {
+    static bool tried = false, ok = false;
+    if (tried) return ok;
+    tried = true;
 
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_2;
@@ -1781,15 +1843,16 @@ bool rt_init() {
         ici.enabledExtensionCount = 1;
         ici.ppEnabledExtensionNames = watch_ext;
     }
-    VkResult cr = vkCreateInstance(&ici, nullptr, &g_rt.instance);
+    VkInstance instance = VK_NULL_HANDLE;
+    VkResult cr = vkCreateInstance(&ici, nullptr, &instance);
     if (cr == VK_SUCCESS && bind_watch_addr() != 0) {
-        auto mk = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(g_rt.instance, "vkCreateDebugUtilsMessengerEXT"));
+        auto mk = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(vkGetInstanceProcAddr(instance, "vkCreateDebugUtilsMessengerEXT"));
         VkDebugUtilsMessengerCreateInfoEXT mi{VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
         mi.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT;
         mi.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_DEVICE_ADDRESS_BINDING_BIT_EXT;
         mi.pfnUserCallback = bind_watch_cb;
         VkDebugUtilsMessengerEXT msgr = VK_NULL_HANDLE;
-        const bool ok = mk != nullptr && mk(g_rt.instance, &mi, nullptr, &msgr) == VK_SUCCESS;
+        const bool ok = mk != nullptr && mk(instance, &mi, nullptr, &msgr) == VK_SUCCESS;
         std::fprintf(stderr, "strata vulkan: STRATA_VK_BIND_WATCH 0x%llx: %s\n", (unsigned long long) bind_watch_addr(),
                      ok ? "watching" : "the debug messenger could not be made");
     }
@@ -1799,9 +1862,17 @@ bool rt_init() {
                             ? "is a Vulkan loader (libvulkan.so.1) and an ICD installed?" : "loader reported failure");
         return false;
     }
-    if (!select_physical()) return false;
+    if (!select_physical(instance)) return false;
+    for (int k = 0; k < g_n_cards.load(); ++k) {
+        OnCard on(&g_rts[k]);
+        read_card();
+    }
+    ok = true;
+    return true;
+}
 
-    // ---- properties the runtime needs
+// ---- properties the runtime needs
+void read_card() {
     VkPhysicalDeviceSubgroupSizeControlProperties sgc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
     VkPhysicalDeviceShaderIntegerDotProductProperties idp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES};
     VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
@@ -1825,7 +1896,20 @@ bool rt_init() {
     g_rt.gfx = vulkan::gfx_from_radv_name(g_rt.vendor_name.c_str());
     if (!*g_rt.gfx.c_str()) g_rt.gfx = vulkan::gfx_from_pci(g_rt.props.deviceID);
     g_rt.cus = vulkan::cu_count_for_name(g_rt.vendor_name.c_str());
+    // VRAM: the DEVICE_LOCAL heap, budgeted through VK_EXT_memory_budget when the driver offers it.
+    {
+        uint32_t heap = 0;
+        for (uint32_t i = 0; i < g_rt.memprops.memoryTypeCount; ++i)
+            if (g_rt.memprops.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+                heap = g_rt.memprops.memoryTypes[i].heapIndex;
+                break;
+            }
+        g_rt.vram_total = g_rt.memprops.memoryHeaps[heap].size;
+    }
+}
 
+// The current card's logical device, queues, layouts and pipelines; under g_boot_mtx.
+bool open_card() {
     // ---- the compute queue
     uint32_t nq = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(g_rt.phys, &nq, nullptr);
@@ -1878,6 +1962,12 @@ bool rt_init() {
     if (g_rt.ext_external_memory_host) denable.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     g_rt.budget_ext = have_dev(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (g_rt.budget_ext) denable.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+
+    // several cards: event timelines cross between them as file descriptors (peer_semaphore)
+    if (g_n_cards.load() > 1) {
+        g_rt.share_sem = have_dev(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+        if (g_rt.share_sem) denable.push_back(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+    }
 
     // QUERY, then ENABLE: the query struct and the enable struct are different objects on purpose.  Passing the
     // queried struct itself into vkCreateDevice does not enable a pNext-chained feature reliably, so
@@ -2099,6 +2189,12 @@ bool rt_init() {
         g_rt.share_fams[1] = g_rt.cfamily;
     }
     g_rt.subgroup_control = pin_ok_feature;
+    if (g_rt.share_sem) {
+        g_rt.pfnGetSemaphoreFd = reinterpret_cast<PFN_vkGetSemaphoreFdKHR>(vkGetDeviceProcAddr(g_rt.dev, "vkGetSemaphoreFdKHR"));
+        g_rt.pfnImportSemaphoreFd =
+            reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(vkGetDeviceProcAddr(g_rt.dev, "vkImportSemaphoreFdKHR"));
+        g_rt.share_sem = g_rt.pfnGetSemaphoreFd != nullptr && g_rt.pfnImportSemaphoreFd != nullptr;
+    }
     if (g_rt.map_placed) {
         VkPhysicalDeviceMapMemoryPlacedPropertiesEXT mpp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAP_MEMORY_PLACED_PROPERTIES_EXT};
         VkPhysicalDeviceProperties2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -2119,17 +2215,6 @@ bool rt_init() {
         g_rt.pfnGetMemoryHostPointerProperties =
             reinterpret_cast<PFN_vkGetMemoryHostPointerPropertiesEXT>(
                 vkGetDeviceProcAddr(g_rt.dev, "vkGetMemoryHostPointerPropertiesEXT"));
-    }
-
-    // VRAM: the DEVICE_LOCAL heap, budgeted through VK_EXT_memory_budget when the driver offers it.
-    {
-        uint32_t heap = 0;
-        for (uint32_t i = 0; i < g_rt.memprops.memoryTypeCount; ++i)
-            if (g_rt.memprops.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
-                heap = g_rt.memprops.memoryTypes[i].heapIndex;
-                break;
-            }
-        g_rt.vram_total = g_rt.memprops.memoryHeaps[heap].size;
     }
 
     // the PROT_NONE VA hole every device pointer lives in (see the memory model at the top)
@@ -2237,6 +2322,17 @@ bool rt_init() {
     return true;
 }
 
+// The current card, ready for work: set up at its first use.
+bool rt_init() {
+    if (g_ready) return true;
+    std::lock_guard<std::mutex> lock(g_boot_mtx);
+    if (g_ready) return true;
+    if (g_rt.failed) return false;
+    if (boot() && open_card()) return true;
+    g_rt.failed = true;
+    return false;
+}
+
 // =========================================================================================================
 // pointer resolution
 // =========================================================================================================
@@ -2244,6 +2340,16 @@ bool rt_init() {
 bool in_hole(const void* p) {
     return g_rt.hole && reinterpret_cast<const char*>(p) >= g_rt.hole &&
            reinterpret_cast<const char*>(p) < g_rt.hole + kVaHole;
+}
+
+// the card whose device memory p points into (each card has a hole of its own), or null: not device memory
+Runtime* dev_owner(const void* p) {
+    if (in_hole(p)) return t_rt;
+    for (int k = 0; k < g_n_cards.load(std::memory_order_relaxed); ++k) {
+        const char* h = g_rts[k].ready.load(std::memory_order_acquire) ? g_rts[k].hole : nullptr;
+        if (h != nullptr && static_cast<const char*>(p) >= h && static_cast<const char*>(p) < h + kVaHole) return &g_rts[k];
+    }
+    return nullptr;
 }
 
 // The device allocation containing a pointer - interior arena pointers included (that is the point of
@@ -2265,8 +2371,10 @@ const DevAlloc* find_dev(const void* p, uint64_t* off_out, uint64_t* room_out) {
 // an offset that must meet minStorageBufferOffsetAlignment; a row pointer into a packed embedding table is 2100 B
 // in, so kernels that read a table carry the byte offset in a push constant and bind the base (embed_rows.comp,
 // gpu::vulkan::buffer_base).
+const HostAlloc* find_host(const void* p, uint64_t* off_out);   // below
 bool pointer_base(const void* p, const void** base_out, uint64_t* off_out) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    if (!in_hole(p)) (void) find_host(p, nullptr);   // another card's pinned memory gets its view here first
     std::shared_lock<std::shared_mutex> ml(g_rt.maps_mu);
     if (in_hole(p)) {
         auto it = g_rt.dev_map.upper_bound(a);
@@ -2291,27 +2399,27 @@ bool pointer_base(const void* p, const void** base_out, uint64_t* off_out) {
     return false;
 }
 
-const HostAlloc* find_host(const void* p, uint64_t* off_out) {
-    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    std::shared_lock<std::shared_mutex> ml(g_rt.maps_mu);
-    auto it = g_rt.host_map.upper_bound(a);
-    if (it == g_rt.host_map.begin()) return nullptr;
-    --it;
-    if (a >= it->first + it->second.size) return nullptr;
-    if (off_out) *off_out = a - it->first;
-    return &it->second;
-}
+bool adopt_host(uintptr_t a);   // below, with the rest of the host model
 
 HostAlloc* find_host_mut(const void* p, uint64_t* off_out) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
-    std::shared_lock<std::shared_mutex> ml(g_rt.maps_mu);
-    auto it = g_rt.host_map.upper_bound(a);
-    if (it == g_rt.host_map.begin()) return nullptr;
-    --it;
-    if (a >= it->first + it->second.size) return nullptr;
-    if (off_out) *off_out = a - it->first;
-    return &it->second;
+    for (int pass = 0; pass < 2; ++pass) {
+        {
+            std::shared_lock<std::shared_mutex> ml(g_rt.maps_mu);
+            auto it = g_rt.host_map.upper_bound(a);
+            if (it != g_rt.host_map.begin()) {
+                --it;
+                if (a < it->first + it->second.size) {
+                    if (off_out) *off_out = a - it->first;
+                    return &it->second;
+                }
+            }
+        }
+        if (pass != 0 || g_n_cards.load(std::memory_order_relaxed) < 2 || !adopt_host(a)) return nullptr;
+    }
+    return nullptr;
 }
+const HostAlloc* find_host(const void* p, uint64_t* off_out) { return find_host_mut(p, off_out); }
 
 void import_host_shadow(HostAlloc& h);   // defined below, with the rest of the host model
 
@@ -2323,7 +2431,7 @@ void import_host_shadow(HostAlloc& h);   // defined below, with the rest of the 
 // shadow is needed for exactly one thing - binding a host pointer to a kernel - so that is when it is made.
 bool ensure_host_shadow(HostAlloc& h) {
     if (h.buf != VK_NULL_HANDLE) return true;
-    if (!g_rt.ext_external_memory_host) return false;
+    if (h.no_bind || !g_rt.ext_external_memory_host) return false;
     import_host_shadow(h);
     return h.buf != VK_NULL_HANDLE;
 }
@@ -2520,6 +2628,12 @@ void import_host_shadow(HostAlloc& h) {
 
 void gtt_release(HostAlloc& h, bool keep);
 void destroy_host_shadow(HostAlloc& h) {
+    if (h.foreign) {   // imports: the memory and its mapping are the owner's
+        if (h.mem) vkprof_free(g_rt.dev, h.mem, nullptr);
+        if (h.buf) vkDestroyBuffer(g_rt.dev, h.buf, nullptr);
+        h = HostAlloc{};
+        return;
+    }
     if (h.gtt_chunk != 0) gtt_release(h, !h.owned);   // a registration hands the caller its bytes back
     if (h.driver && h.mem) vkUnmapMemory(g_rt.dev, h.mem);   // driver memory: this IS the allocation
     if (h.mem) vkprof_free(g_rt.dev, h.mem, nullptr);
@@ -2651,6 +2765,7 @@ bool anon_untouched(uintptr_t base, uint64_t bytes) {
 
 // chunk i back to ordinary anonymous memory at the same address; keep = carry the bytes over
 void gtt_release_chunk(HostAlloc& h, size_t i, bool keep) {
+    OnCard on(h.gcard.empty() ? t_rt : h.gcard[i]);
     const uint64_t at = uint64_t(i) * h.gtt_chunk;
     const uint64_t n = std::min<uint64_t>(h.gtt_chunk, h.size - at);
     char* addr = static_cast<char*>(h.base) + at;
@@ -2684,6 +2799,7 @@ void gtt_release(HostAlloc& h, bool keep) {
     for (size_t i = 0; i < h.gbuf.size(); ++i) gtt_release_chunk(h, i, keep);
     h.gbuf.clear();
     h.gmem.clear();
+    h.gcard.clear();
     h.gtt_chunk = 0;
 }
 
@@ -2718,6 +2834,17 @@ uint64_t gtt_backed(const HostAlloc& h) {
     return h.gtt_chunk == 0 ? 0 : std::min<uint64_t>(h.size, uint64_t(h.gbuf.size()) * h.gtt_chunk);
 }
 
+// Which card copies which part of the next large registration: {end offset, card}, ascending (host_cards_next).  A layer
+// split's expert arena: each layer's experts are the memory of the card that runs the layer, so every card's copy engine
+// reads its own directly.
+std::mutex g_plan_mu;
+std::vector<std::pair<uint64_t, int>> g_cards_plan;
+Runtime* plan_card(const std::vector<std::pair<uint64_t, int>>& plan, uint64_t at) {
+    for (const auto& p : plan)
+        if (at < p.first) return p.second >= 0 && p.second < g_n_cards.load() ? &g_rts[p.second] : t_rt;
+    return plan.empty() || plan.back().second < 0 || plan.back().second >= g_n_cards.load() ? t_rt : &g_rts[plan.back().second];
+}
+
 bool back_with_gtt(HostAlloc& h) {
     static const bool on = [] { const char* e = std::getenv("STRATA_VK_HOST_GTT"); return !(e && e[0] == '0'); }();
     const uintptr_t base = reinterpret_cast<uintptr_t>(h.base);
@@ -2727,7 +2854,19 @@ bool back_with_gtt(HostAlloc& h) {
     if (!anon_untouched(base, h.size)) return false;
     const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
                                        VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
-    size_t n_chunks = size_t((h.size + kGttChunk - 1) / kGttChunk);
+    std::vector<std::pair<uint64_t, int>> plan;
+    if (g_n_cards.load() > 1) {
+        std::lock_guard<std::mutex> lk(g_plan_mu);
+        plan = g_cards_plan;
+    }
+    for (const auto& p : plan) {   // every card of it ready and able, else the plain way
+        if (p.second < 0 || p.second >= g_n_cards.load()) { plan.clear(); break; }
+        OnCard on(&g_rts[p.second]);
+        if (!rt_init() || !g_rt.map_placed || (base % g_rt.placed_align) || (h.size % g_rt.placed_align)) { plan.clear(); break; }
+    }
+    // smaller chunks under a plan: the one that holds a boundary is one card's, the other stages its share of it
+    const uint64_t chunk = plan.empty() ? kGttChunk : std::min<uint64_t>(kGttChunk, 256ull << 20);
+    size_t n_chunks = size_t((h.size + chunk - 1) / chunk);
     {   // the budget: whole chunks while the host heap has room
         uint32_t heap = UINT32_MAX;
         for (uint32_t t = 0; t < g_rt.memprops.memoryTypeCount && heap == UINT32_MAX; ++t) {
@@ -2735,22 +2874,27 @@ bool back_with_gtt(HostAlloc& h) {
             if ((f & want) == want && !(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) heap = g_rt.memprops.memoryTypes[t].heapIndex;
         }
         const uint64_t room = heap == UINT32_MAX ? 0 : gtt_room(heap);
-        const size_t fit = size_t(std::min<uint64_t>(n_chunks, room / kGttChunk));
+        const size_t fit = size_t(std::min<uint64_t>(n_chunks, room / chunk));
         if (fit < n_chunks)
             std::fprintf(stderr, "strata vulkan: %.2f GiB of pinned memory, %.2f GiB of it backed by driver memory: the GPU's "
                                  "share of system memory (GTT, %.1f GiB left) is smaller; copies from the rest are staged by "
                                  "the CPU (raising the kernel's GTT limit, ttm.pages_limit, lets all of it be backed)\n",
-                         double(h.size) / 1073741824.0, double(uint64_t(fit) * kGttChunk) / 1073741824.0,
+                         double(h.size) / 1073741824.0, double(uint64_t(fit) * chunk) / 1073741824.0,
                          double(room) / 1073741824.0);
         if (fit == 0) return false;
         n_chunks = fit;
     }
-    h.gtt_chunk = kGttChunk;
+    h.gtt_chunk = chunk;
     h.gbuf.assign(n_chunks, VK_NULL_HANDLE);
     h.gmem.assign(n_chunks, VK_NULL_HANDLE);
+    if (!plan.empty()) {
+        h.gcard.resize(n_chunks);
+        for (size_t i = 0; i < n_chunks; ++i) h.gcard[i] = plan_card(plan, uint64_t(i) * chunk + chunk / 2);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     for (size_t i = 0; i < n_chunks; ++i) {
-        const uint64_t n = std::min<uint64_t>(kGttChunk, h.size - uint64_t(i) * kGttChunk);
+        const uint64_t n = std::min<uint64_t>(chunk, h.size - uint64_t(i) * chunk);
+        OnCard on_card(h.gcard.empty() ? t_rt : h.gcard[i]);
         VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bi.size = n;
         bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
@@ -2775,7 +2919,7 @@ bool back_with_gtt(HostAlloc& h) {
         }
         if (ok) {
             VkMemoryMapPlacedInfoEXT pi{VK_STRUCTURE_TYPE_MEMORY_MAP_PLACED_INFO_EXT};
-            pi.pPlacedAddress = reinterpret_cast<void*>(base + uint64_t(i) * kGttChunk);
+            pi.pPlacedAddress = reinterpret_cast<void*>(base + uint64_t(i) * chunk);
             VkMemoryMapInfoKHR mi{VK_STRUCTURE_TYPE_MEMORY_MAP_INFO_KHR};
             mi.pNext = &pi;
             mi.flags = VK_MEMORY_MAP_PLACED_BIT_EXT;
@@ -2796,6 +2940,7 @@ bool back_with_gtt(HostAlloc& h) {
             if (h.gbuf[i] != VK_NULL_HANDLE) vkDestroyBuffer(g_rt.dev, h.gbuf[i], nullptr);
             h.gbuf.resize(i);
             h.gmem.resize(i);
+            if (!h.gcard.empty()) h.gcard.resize(i);
             gtt_release(h, false);   // zeros then and zeros now
             std::fprintf(stderr, "strata vulkan: %.2f GiB of pinned memory could not be backed by driver memory "
                                  "(chunk %zu of %zu); its copies are staged by the CPU\n",
@@ -2811,11 +2956,96 @@ bool back_with_gtt(HostAlloc& h) {
     return true;
 }
 
+// ---- pinned memory on the other cards --------------------------------------------------------------------------------
+// CUDA's pinned memory is every card's.  Here an allocation belongs to the card whose driver made it.  Another card stages
+// its copies of it, and does not bind it.  (Sharing the allocation as a dma-buf gave direct copies, but then the kernel holds
+// back EVERY submission of the importing card while the exporting card runs one: with a 60 ms spin on an RX 7900 XTX an
+// unrelated fill on an RX 6900 XT took 55 ms, 0.14 ms without.  A layer split's cards must run at the same time.)
+// A large registration can be spread over the cards instead (host_cards_next): each copies its own part directly.
+// A plain registration (no driver memory behind it) is imported from its host pointer on each card, with no such tie:
+// memory that kernels of two cards bind is registered, not allocated.
+std::mutex g_adopt_mu;
+
+// The current card's view of the pinned range around `a`, when another card holds one.
+bool adopt_host(uintptr_t a) {
+    std::lock_guard<std::mutex> lk(g_adopt_mu);
+    for (int k = 0; k < g_n_cards.load(); ++k) {
+        Runtime& o = g_rts[k];
+        if (&o == t_rt || !o.ready.load(std::memory_order_acquire)) continue;
+        HostAlloc h;
+        {
+            std::shared_lock<std::shared_mutex> ml(o.maps_mu);
+            auto it = o.host_map.upper_bound(a);
+            if (it == o.host_map.begin()) continue;
+            --it;
+            const HostAlloc& s = it->second;
+            if (a >= it->first + s.size || s.foreign) continue;
+            h.base = s.base;
+            h.size = s.size;
+            h.no_bind = s.driver || s.gtt_chunk != 0;
+            if (!s.gcard.empty()) {   // the chunks that are this card's own memory (host_cards_next)
+                h.gtt_chunk = s.gtt_chunk;
+                h.gbuf.assign(s.gbuf.size(), VK_NULL_HANDLE);
+                for (size_t i = 0; i < s.gbuf.size(); ++i)
+                    if (s.gcard[i] == t_rt) h.gbuf[i] = s.gbuf[i];
+            }
+        }
+        h.foreign = true;
+        std::unique_lock<std::shared_mutex> ml(g_rt.maps_mu);
+        g_rt.host_map.emplace(reinterpret_cast<uintptr_t>(h.base), h);   // (another thread's view of it stays: g_adopt_mu orders them)
+        return true;
+    }
+    return false;
+}
+
+// can the copy engine of this card read [off, off + bytes) of a pinned range directly?
+bool host_direct(const HostAlloc& h, uint64_t off, uint64_t bytes) {
+    if (h.buf != VK_NULL_HANDLE) return off + bytes <= h.size;
+    if (bytes == 0 || off + bytes > gtt_backed(h)) return false;
+    if (h.foreign || !h.gcard.empty())   // each chunk it touches this card's
+        for (uint64_t i = off / h.gtt_chunk; i <= (off + bytes - 1) / h.gtt_chunk; ++i)
+            if (h.foreign ? h.gbuf[size_t(i)] == VK_NULL_HANDLE : h.gcard[size_t(i)] != t_rt) return false;
+    return true;
+}
+
+// the card that allocated or registered the pinned range starting at `a` (the current one when none did)
+Runtime* host_owner(const void* p) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+    auto owns = [a](Runtime& r) {
+        std::shared_lock<std::shared_mutex> ml(r.maps_mu);
+        auto it = r.host_map.find(a);
+        return it != r.host_map.end() && !it->second.foreign;
+    };
+    if (g_n_cards.load(std::memory_order_relaxed) < 2 || owns(g_rt)) return t_rt;
+    for (int k = 0; k < g_n_cards.load(); ++k)
+        if (g_rts[k].ready.load(std::memory_order_acquire) && owns(g_rts[k])) return &g_rts[k];
+    return t_rt;
+}
+
+// the other cards' views of the range starting at `a`, before its owner lets go of it
+void sync_all();
+void drop_views(const void* p) {
+    for (int k = 0; k < g_n_cards.load(std::memory_order_relaxed); ++k) {
+        if (&g_rts[k] == t_rt || !g_rts[k].ready.load(std::memory_order_acquire)) continue;
+        OnCard on(&g_rts[k]);
+        std::unique_lock<std::shared_mutex> ml(g_rt.maps_mu);
+        auto it = g_rt.host_map.find(reinterpret_cast<uintptr_t>(p));
+        if (it == g_rt.host_map.end() || !it->second.foreign) continue;
+        ml.unlock();
+        g_rt.n_syncs.fetch_add(1);
+        sync_all();
+        destroy_host_shadow(it->second);
+        g_rt.free_gen.fetch_add(1);
+        ml.lock();
+        g_rt.host_map.erase(it);
+    }
+}
+
 // the buffer and offset under host offset `off` of a pinned range, and the bytes from there to the end of that buffer
 bool host_span(const HostAlloc& h, uint64_t off, VkBuffer* buf, uint64_t* boff, uint64_t* room) {
     if (h.gtt_chunk != 0) {
         const size_t i = size_t(off / h.gtt_chunk);
-        if (i >= h.gbuf.size()) return false;
+        if (i >= h.gbuf.size() || h.gbuf[i] == VK_NULL_HANDLE || (!h.foreign && !h.gcard.empty() && h.gcard[i] != t_rt)) return false;
         *buf = h.gbuf[i];
         *boff = off % h.gtt_chunk;
         *room = std::min<uint64_t>(h.gtt_chunk, h.size - uint64_t(i) * h.gtt_chunk) - *boff;
@@ -2871,7 +3101,7 @@ struct StagePool {
     std::vector<StagedChunk> free_[2][kStageClasses];
     uint64_t pooled[2] = {0, 0};   // uploads, downloads
 };
-StagePool& stage_pool() { static StagePool p; return p; }
+StagePool& stage_pool() { static StagePool p[kMaxCards]; return p[t_rt - g_rts]; }
 int stage_class(uint64_t bytes) {
     int k = 0;
     while (k < kStageClasses - 1 && (1ull << (20 + k)) < bytes) ++k;
@@ -2892,11 +3122,8 @@ Error alloc_staging_raw(StagedChunk* s, uint64_t bytes, bool down) {
     // Uploads from CACHED memory on RX 9000 (gfx12): the Qwen4 Compact .strata prompt of 3,965 tokens 1,469 -> 1,380 ms (RX 9070 XT, two runs
     // each, 2026-12-19); RX 7900 XTX the same, RX 6900 XT ~30 ms of 3,460 faster, so the other cards keep write-combined uploads.
     // STRATA_VK_STAGE_UP_CACHED=1 / 0: cached / write-combined on every card.
-    static const bool up_cached = [] {
-        const char* e = std::getenv("STRATA_VK_STAGE_UP_CACHED");
-        if (e && *e) return e[0] == '1';
-        return g_rt.gfx.rfind("gfx12", 0) == 0;
-    }();
+    static const int up_env = [] { const char* e = std::getenv("STRATA_VK_STAGE_UP_CACHED"); return e && *e ? int(e[0] == '1') : -1; }();
+    const bool up_cached = up_env >= 0 ? up_env == 1 : g_rt.gfx.rfind("gfx12", 0) == 0;
     ai.memoryTypeIndex = down || up_cached ? mem_find_type(req, hv | VK_MEMORY_PROPERTY_HOST_CACHED_BIT) : UINT32_MAX;
     if (ai.memoryTypeIndex == UINT32_MAX) ai.memoryTypeIndex = mem_find_type(req, hv);
     if (ai.memoryTypeIndex == UINT32_MAX || vkprof_alloc(g_rt.dev, &ai, nullptr, &s->mem) != VK_SUCCESS ||
@@ -2986,29 +3213,27 @@ StreamImpl& STR(Stream s) { return s ? *s : g_rt.default_stream; }
 // segment retires, so the profile can tell GPU work from submit-to-fence latency.
 constexpr uint32_t kTsPairs = 4096;
 constexpr uint32_t kCmdStamps = 8192;   // a whole verify window (one segment with GPU-side waits)
-VkQueryPool g_ts_pool = VK_NULL_HANDLE;
-uint32_t g_ts_next = 0;
 int ts_begin(VkCommandBuffer cb) {
     if (!vkprof_on()) return -1;
-    if (g_ts_pool == VK_NULL_HANDLE) {
+    if (g_rt.ts_pool == VK_NULL_HANDLE) {
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
         qi.queryCount = 2 * kTsPairs;
-        if (vkCreateQueryPool(g_rt.dev, &qi, nullptr, &g_ts_pool) != VK_SUCCESS) return -1;
+        if (vkCreateQueryPool(g_rt.dev, &qi, nullptr, &g_rt.ts_pool) != VK_SUCCESS) return -1;
     }
-    const int slot = int(g_ts_next++ % kTsPairs);
-    vkCmdResetQueryPool(cb, g_ts_pool, 2u * uint32_t(slot), 2);
-    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_ts_pool, 2u * uint32_t(slot));
+    const int slot = int(g_rt.ts_next++ % kTsPairs);
+    vkCmdResetQueryPool(cb, g_rt.ts_pool, 2u * uint32_t(slot), 2);
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_rt.ts_pool, 2u * uint32_t(slot));
     return slot;
 }
 void ts_end(VkCommandBuffer cb, int slot) {
-    if (slot < 0 || g_ts_pool == VK_NULL_HANDLE) return;
-    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, 2u * uint32_t(slot) + 1u);
+    if (slot < 0 || g_rt.ts_pool == VK_NULL_HANDLE) return;
+    vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_rt.ts_pool, 2u * uint32_t(slot) + 1u);
 }
 void ts_read(int slot) {
-    if (slot < 0 || g_ts_pool == VK_NULL_HANDLE) return;
+    if (slot < 0 || g_rt.ts_pool == VK_NULL_HANDLE) return;
     uint64_t t[2] = {0, 0};
-    if (vkGetQueryPoolResults(g_rt.dev, g_ts_pool, 2u * uint32_t(slot), 2, sizeof t, t, sizeof(uint64_t),
+    if (vkGetQueryPoolResults(g_rt.dev, g_rt.ts_pool, 2u * uint32_t(slot), 2, sizeof t, t, sizeof(uint64_t),
                               VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || t[1] < t[0])
         return;
     g_vkprof.gpu_ns += (unsigned long long) (double(t[1] - t[0]) * double(g_rt.props.limits.timestampPeriod));
@@ -3124,9 +3349,26 @@ VkDescriptorSet take_set(StreamImpl* s) {
 // The device work of a dispatch: pipeline + push constants + up to kMaxBindings storage-buffer bindings.  A
 // binding naming memory the runtime does not own refuses the WHOLE launch (loud, with the reason) - never
 // records a half-bound kernel.
+bool ensure_module_pipeline(int idx, int32_t& result_out);   // below
+// A Pipeline names a module (kShaders' index), whichever card it was looked up on: the module to run on this card is its
+// own choice of the family (a card with and one without the 4x8-bit dot differ), else that module, built here on demand.
+int shader_here(int idx) {
+    if (g_rt.pipe_created[idx] || g_n_cards.load(std::memory_order_relaxed) < 2) return idx;
+    for (int f = 0; f < kFamilyCount; ++f) {
+        const int m = g_rt.family_module[f];
+        if (std::strcmp(kShaders[m].base, kShaders[idx].base) != 0 || !g_rt.pipe_created[m]) continue;
+        for (int k = 0; k < g_n_cards.load(); ++k)
+            if (g_rts[k].ready.load(std::memory_order_acquire) && g_rts[k].family_module[f] == idx) return m;
+    }
+    int32_t res = 0;
+    (void) ensure_module_pipeline(idx, res);
+    return idx;
+}
+
 bool record_dispatch(StreamImpl* s, const Rec& r, std::string* why) {
-    vulkan::PipelineImpl& pl = g_rt.pipelines[r.shader];
-    if (!g_rt.pipe_created[r.shader]) {
+    const int shader = shader_here(r.shader);
+    vulkan::PipelineImpl& pl = g_rt.pipelines[shader];
+    if (!g_rt.pipe_created[shader]) {
         if (why) *why = std::string("pipeline '") + kShaders[r.shader].name + "' is not available on this device";
         return false;
     }
@@ -3389,10 +3631,41 @@ bool gpu_events() {
 }
 // the host side of a GPU-side event: has its last record's work completed / wait for it
 bool ev_done(const EventImpl* e) {
+    OnCard on(rt_of(e));
     uint64_t now = 0;
     return vkGetSemaphoreCounterValue(g_rt.dev, e->tsem, &now) == VK_SUCCESS && now >= e->tval;
 }
+// the event's timeline on the current card, when another card's queue signals it; null: the host waits instead
+VkSemaphore peer_semaphore(EventImpl* e) {
+    VkSemaphore& mine = e->peer_sem[t_rt - g_rts];
+    if (mine != VK_NULL_HANDLE) return mine;
+    Runtime& o = *e->rt;
+    if (!o.share_sem || !g_rt.share_sem) return VK_NULL_HANDLE;
+    VkSemaphoreGetFdInfoKHR gi{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
+    gi.semaphore = e->tsem;
+    gi.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    int fd = -1;
+    if (o.pfnGetSemaphoreFd(o.dev, &gi, &fd) != VK_SUCCESS || fd < 0) return VK_NULL_HANDLE;
+    VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
+    ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    ci.pNext = &ti;
+    VkSemaphore s = VK_NULL_HANDLE;
+    if (vkCreateSemaphore(g_rt.dev, &ci, nullptr, &s) != VK_SUCCESS) { ::close(fd); return VK_NULL_HANDLE; }
+    VkImportSemaphoreFdInfoKHR im{VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
+    im.semaphore = s;
+    im.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+    im.fd = fd;
+    if (g_rt.pfnImportSemaphoreFd(g_rt.dev, &im) != VK_SUCCESS) {
+        ::close(fd);
+        vkDestroySemaphore(g_rt.dev, s, nullptr);
+        return VK_NULL_HANDLE;
+    }
+    mine = s;
+    return s;
+}
 void ev_wait_host(const EventImpl* e) {
+    OnCard on(rt_of(e));
     if (e->tsem == VK_NULL_HANDLE || e->tval == 0) return;
     VkSemaphoreWaitInfo wi{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO};
     wi.semaphoreCount = 1;
@@ -3504,6 +3777,7 @@ void retire_locked() {
 // into the new Submit and stays alive until its fence retires.  `force` (event_record) creates the queue
 // point even when nothing was recorded.
 void submit_stream(StreamImpl* s, bool force = false) {
+    OnCard on(rt_of(s));
     std::lock_guard<std::recursive_mutex> lk(s->mu);
     if (s->capturing) return;   // captured operations never touch the queue
     copy_workers().wait(s);     // the segment's staging copies (stage_upload) are in place before the GPU reads them
@@ -3638,6 +3912,7 @@ void submit_stream(StreamImpl* s, bool force = false) {
 
 // Reap retired submits from the front (one queue: completion order == submit order).
 void drain_stream(StreamImpl* s, bool block) {
+    OnCard on(rt_of(s));
     std::unique_lock<std::recursive_mutex> lk(s->mu);
     while (!s->outstanding.empty()) {
         const VkFence f = s->outstanding.front().fence;
@@ -3793,8 +4068,7 @@ Error exec_rec_inner(StreamImpl* s, const Rec& r) {
             static const bool direct = [] { const char* e = std::getenv("STRATA_VK_DIRECT_COPY"); return !e || e[0] != '0'; }();
             uint64_t hoff = 0;
             const HostAlloc* ha = direct ? find_host(host, &hoff) : nullptr;
-            if (ha != nullptr && (ha->buf != VK_NULL_HANDLE ? hoff + r.bytes <= ha->size
-                                                            : hoff + r.bytes <= gtt_backed(*ha))) {
+            if (ha != nullptr && host_direct(*ha, hoff, r.bytes)) {
                 VkCommandBuffer cb = begin_write(s);
                 for (uint64_t done = 0; done < r.bytes;) {   // one region per chunk the range crosses
                     VkBuffer hb = VK_NULL_HANDLE;
@@ -3808,6 +4082,13 @@ Error exec_rec_inner(StreamImpl* s, const Rec& r) {
                 g_rt.n_copies.fetch_add(1);
                 if (CopyStats::on()) { g_copy_stats.direct_n.fetch_add(1); g_copy_stats.direct_b.fetch_add(r.bytes); }
                 return kSuccess;
+            }
+            // A staged upload reads its source here, on the CPU.  Pinned memory that another card is still writing (the
+            // stream waits for that card's event) is read after the wait, as a DMA would.
+            if (to_dev && s->peer_wait && find_host(host, nullptr) != nullptr) {
+                submit_stream(s, true);
+                drain_stream(s, true);
+                s->peer_wait = false;
             }
             // A large copy in pieces, each its own submit, so the CPU's side of one piece (filling it, or landing
             // it at retire) runs while the copy engine moves the next; in one submit the two ran in turn.  RX 7900
@@ -3897,6 +4178,31 @@ Error exec_rec_inner(StreamImpl* s, const Rec& r) {
                 if (r.event->lazy_st != s) lazy_landed(r.event, true);
                 return kSuccess;
             }
+            if (r.event != nullptr && r.event->rt != nullptr && r.event->rt != t_rt) {   // another card's event
+                EventImpl* e = r.event;
+                submit_stream(s);
+                if (!e->recorded) return kSuccess;
+                if (e->tsem != VK_NULL_HANDLE && e->cap_owner == nullptr) {
+                    if (e->lands) {   // a staged download before it: its bytes reach the host memory at retire, on the CPU
+                        OnCard on(e->rt);
+                        sync_all();
+                        return kSuccess;
+                    }
+                    std::lock_guard<std::recursive_mutex> lk(e->rt->scratch_mu);
+                    if (ev_done(e)) return kSuccess;
+                    if (const VkSemaphore sem = peer_semaphore(e)) {
+                        s->ev_waits.emplace_back(sem, e->tval);
+                        s->peer_wait = true;
+                    } else {
+                        ev_wait_host(e);
+                    }
+                    return kSuccess;
+                }
+                OnCard on(e->rt);
+                if (e->cap_owner == nullptr && e->fence != VK_NULL_HANDLE) vkprof_wait(g_rt.dev, 1, &e->fence, VK_TRUE, UINT64_MAX);
+                else sync_all();   // recorded inside a graph: it has no queue point of its own
+                return kSuccess;
+            }
             if (r.event != nullptr && r.event->tsem != VK_NULL_HANDLE && r.event->cap_owner == nullptr) {
                 // an eager record (gpu_events): the next submit of this stream waits for its value on the GPU; the
                 // work recorded so far goes first, in its own segment, so it does not wait
@@ -3952,6 +4258,7 @@ Error exec_rec_inner(StreamImpl* s, const Rec& r) {
 }
 
 Error enqueue(Stream s, const Rec& r) {
+    OnCard on(rt_of(s));
     StreamImpl& st = STR(s);
     std::lock_guard<std::recursive_mutex> lk(st.mu);
     // STRATA_VK_TRACE=1: name every recorded command as it is recorded or replayed.  A capture that dies has no
@@ -4037,6 +4344,7 @@ float device_timestamp_period() { return impl::g_ready ? impl::g_rt.props.limits
 // (flags, event queries and stream syncs), as that one's does: a cross-stream event wait is a host wait here.  Call it
 // before the stream is used; a copy-family stream takes copies and host functions only (a dispatch is refused).
 bool stream_write_word(Stream s, uint32_t* host_word, uint32_t value) {
+    impl::OnCard on_card(impl::rt_of(s));
     static const bool on = [] { const char* e = std::getenv("STRATA_VK_FLAG_WRITE"); return !(e && e[0] == '0'); }();
     if (!on || !s || !impl::g_ready || !host_word) return false;
     StreamImpl* st = s;
@@ -4046,7 +4354,18 @@ bool stream_write_word(Stream s, uint32_t* host_word, uint32_t value) {
 
 void keep_awake_gate(const std::atomic<bool>* busy) { impl::g_keep_awake_gate.store(busy, std::memory_order_release); }
 
+#if defined(STRATA_VK_NEMOCHONK)
+void stream_skip_next_barrier(Stream s) {
+    impl::OnCard on(impl::rt_of(s));
+    if (!impl::g_ready) return;
+    StreamImpl& st = impl::STR(s);
+    std::lock_guard<std::recursive_mutex> lk(st.mu);
+    if (!st.capturing) st.skip_barrier = true;
+}
+#endif
+
 bool stream_own_queue(Stream s) {
+    impl::OnCard on_card(impl::rt_of(s));
     auto& rt = impl::g_rt;
     if (!impl::g_ready || s == nullptr || (rt.n_queues < 2 && rt.n_cqueues == 0)) return false;
     static const bool on = [] { const char* e = std::getenv("STRATA_VK_COPY_QUEUE"); return !(e && e[0] == '0'); }();
@@ -4085,16 +4404,17 @@ bool is_host_wait_only(const void* word) {
 bool host_gpu_coherent(const void* p) {
     if (!impl::g_ready || p == nullptr) return false;
     const impl::HostAlloc* h = impl::find_host(p, nullptr);
-    return h != nullptr && (h->dev_uncached || (cached_waits() && h->driver));
+    // Another card's word is never polled here: its driver memory is not bound, and a registration is cached.
+    return h != nullptr && !h->foreign && (h->dev_uncached || (cached_waits() && h->driver));
 }
 // No device-uncached memory type (RDNA4's RADV): the hand-off words are ordinary driver memory, which a GPU wait polls
 // with atomic reads (wait_spin_atomic).  STRATA_VK_CACHED_WAITS=1 turns it on (experiment).
 bool cached_waits() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_VK_CACHED_WAITS");
-        return impl::g_ready && !impl::g_rt.dev_coherent && e != nullptr && e[0] == '1';
+        return e != nullptr && e[0] == '1';
     }();
-    return on;
+    return on && impl::g_ready && !impl::g_rt.dev_coherent;
 }
 const char* device_render_node() { return impl::g_rt.render_node.c_str(); }
 const char* device_vendor_name() { return impl::g_rt.vendor_name.c_str(); }
@@ -4108,6 +4428,8 @@ namespace impl {
 // registry slot.  A family's selection is untouched: pipeline_for() never sees a test-created pipeline.
 bool ensure_module_pipeline(int idx, int32_t& result_out) {
     if (idx < 0 || idx >= kShaderCount) { result_out = -1; return false; }
+    static std::mutex build_mu;   // two cards' threads may ask at once
+    std::lock_guard<std::mutex> build_lock(build_mu);
     if (g_rt.pipe_result[idx] == -900) { result_out = -900; return false; }   // the device refused the pin
     if (g_rt.pipe_created[idx]) { result_out = g_rt.pipe_result[idx]; return true; }
     {   // a cooperative-matrix module where the device lacks what it declares: never handed to the driver
@@ -4164,10 +4486,10 @@ bool ensure_module_pipeline(int idx, int32_t& result_out) {
     r = vkCreateComputePipelines(g_rt.dev, VK_NULL_HANDLE, 1, &cp, nullptr, &g_rt.pipelines[idx].p);
     strata::core::progress_beat();   // an empty shader cache compiles for a minute or more: work, not a hang (the 60 s watchdog)
     vkDestroyShaderModule(g_rt.dev, st.module, nullptr);
+    if (r == VK_SUCCESS) g_rt.pipelines[idx].shader = idx;   // .family stays -1: not a family's chosen module
     g_rt.pipe_created[idx] = r == VK_SUCCESS;
     g_rt.pipe_result[idx] = static_cast<int32_t>(r);
     result_out = static_cast<int32_t>(r);
-    if (r == VK_SUCCESS) g_rt.pipelines[idx].shader = idx;   // .family stays -1: not a family's chosen module
     return r == VK_SUCCESS;
 }
 }  // namespace impl
@@ -4266,6 +4588,7 @@ Error dispatch_indirect(Stream s, Pipeline p, const void* pc, uint32_t pc_bytes,
 }
 
 bool device_address(const void* device_pointer, uint64_t* out) {
+    impl::OnCard on(impl::dev_owner(device_pointer));
     if (!impl::g_ready) return false;
     return impl::device_address_of(device_pointer, out);
 }
@@ -4275,6 +4598,7 @@ bool device_address(const void* device_pointer, uint64_t* out) {
 // a registered or imported host range, a GTT-chunked range - so a caller keeps its other route for those.
 bool host_device_address(const void* host_pointer, uint64_t* out, uint64_t* room) {
     if (!impl::g_ready || !impl::g_rt.bda || host_pointer == nullptr) return false;
+    (void) impl::find_host(host_pointer, nullptr);   // another card's allocation gets its view here first
     const uintptr_t a = reinterpret_cast<uintptr_t>(host_pointer);
     std::shared_lock<std::shared_mutex> ml(impl::g_rt.maps_mu);
     auto it = impl::g_rt.host_map.upper_bound(a);
@@ -4291,6 +4615,11 @@ bool host_device_address(const void* host_pointer, uint64_t* out, uint64_t* room
     return true;
 }
 
+void host_cards_next(const std::vector<std::pair<uint64_t, int>>& ends) {
+    std::lock_guard<std::mutex> lk(impl::g_plan_mu);
+    impl::g_cards_plan = ends;
+}
+
 bool host_backed_prefix(const void* host_pointer, uint64_t* bytes) {
     if (!impl::g_ready || host_pointer == nullptr || bytes == nullptr) return false;
     uint64_t off = 0;
@@ -4302,17 +4631,24 @@ bool host_backed_prefix(const void* host_pointer, uint64_t* bytes) {
 }
 
 bool buffer_base(const void* device_pointer, const void** base, uint64_t* offset) {
+    impl::OnCard on(impl::dev_owner(device_pointer));
     if (!impl::g_ready) return false;
     return impl::pointer_base(device_pointer, base, offset);
 }
 
 // The converse of address_is_dead: is this a VkDeviceAddress that some live allocation contains?
 bool address_is_live(uint64_t a) {
-    if (!impl::g_rt.bda || a == 0 || !impl::g_ready) return false;
-    return impl::bda_live(a);
+    if (a == 0) return false;
+    if (impl::g_ready && impl::g_rt.bda && impl::bda_live(a)) return true;
+    for (int k = 0; k < impl::g_n_cards.load(); ++k) {   // another card's (a layer split's plans)
+        impl::OnCard on(&impl::g_rts[k]);
+        if (impl::g_ready && impl::g_rt.bda && impl::bda_live(a)) return true;
+    }
+    return false;
 }
 
 bool allocation_range(const void* p, uint64_t* base, uint64_t* bytes) {
+    impl::OnCard on(impl::dev_owner(p));
     if (!impl::g_ready || p == nullptr) return false;
     uint64_t off = 0, room = 0;
     if (const impl::DevAlloc* d = impl::find_dev(p, &off, &room)) {
@@ -4331,14 +4667,19 @@ bool allocation_range(const void* p, uint64_t* base, uint64_t* bytes) {
     return false;
 }
 
+int card() { return int(impl::t_rt - impl::g_rts); }
+
 Stats stats() {
-    Stats st;
-    st.dispatches = impl::g_rt.n_dispatches.load();
-    st.submits = impl::g_rt.n_submits.load();
-    st.graph_recordings = impl::g_rt.n_prerec.load();
-    st.copies = impl::g_rt.n_copies.load();
-    st.host_syncs = impl::g_rt.n_syncs.load();
-    st.graph_replays = impl::g_rt.n_replays.load();
+    Stats st{};
+    for (int k = 0; k < impl::g_n_cards.load(); ++k) {
+        const impl::Runtime& r = impl::g_rts[k];
+        st.dispatches += r.n_dispatches.load();
+        st.submits += r.n_submits.load();
+        st.graph_recordings += r.n_prerec.load();
+        st.copies += r.n_copies.load();
+        st.host_syncs += r.n_syncs.load();
+        st.graph_replays += r.n_replays.load();
+    }
     return st;
 }
 
@@ -4371,20 +4712,29 @@ const char* error_string(Error e) {
 Error get_device(int* dev) {
     if (!dev) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
-    *dev = 0;
+    *dev = int(impl::t_rt - impl::g_rts);
     return kSuccess;
 }
 
 Error set_device(int dev) {
-    // One runtime, one selected device: picking a different Vulkan ordinal is not a thing here; the
-    // selection is by DRM render node through STRATA_VULKAN_RENDER_NODE before the first call.
-    if (dev == 0) return kSuccess;
-    return impl::fail(kErrorInvalidValue);
+    // the thread's current card, as cudaSetDevice: 0..device_count-1 in select_physical's order
+    if (dev == 0 && impl::t_rt == &impl::g_rts[0]) return kSuccess;   // (card 0 is set up by the first call that needs it)
+    if (dev < 0 || dev >= impl::kMaxCards) return impl::fail(kErrorInvalidValue);
+    {
+        std::lock_guard<std::mutex> lk(impl::g_boot_mtx);
+        impl::OnCard on(&impl::g_rts[0]);
+        if (!impl::boot() || dev >= impl::g_n_cards.load()) return impl::fail(kErrorInvalidValue);
+    }
+    impl::Runtime* was = impl::t_rt;
+    impl::t_rt = &impl::g_rts[dev];
+    if (impl::rt_init()) return kSuccess;
+    impl::t_rt = was;
+    return impl::fail(kErrorUnsupported);
 }
 
 Error device_count(int* n) {
     if (!n) return impl::fail(kErrorInvalidValue);
-    *n = impl::rt_init() ? 1 : 0;   // 0 with g_init_error worded for the device report when there is no device
+    *n = impl::rt_init() ? impl::g_n_cards.load() : 0;   // 0 with g_init_error worded for the device report when there is no device
     return kSuccess;
 }
 
@@ -4427,8 +4777,9 @@ Error mem_get_info(size_t* free_b, size_t* total_b) {
 }
 
 Error get_device_properties(DeviceProp* p, int dev) {
-    if (!p || dev != 0) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
+    if (!p || dev < 0 || dev >= impl::g_n_cards.load()) return impl::fail(kErrorInvalidValue);
+    impl::OnCard on(&impl::g_rts[dev]);   // its properties are read at start-up: no device is made for them
     std::snprintf(p->name, sizeof p->name, "%s", impl::g_rt.vendor_name.c_str());
     std::snprintf(p->gcnArchName, sizeof p->gcnArchName, "%s", impl::g_rt.gfx.c_str());   // "gfx1030" or ""
     p->major = 0;
@@ -4441,15 +4792,17 @@ Error get_device_properties(DeviceProp* p, int dev) {
 }
 
 Error device_integrated(int* v, int dev) {
-    if (!v || dev != 0) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
+    if (!v || dev < 0 || dev >= impl::g_n_cards.load()) return impl::fail(kErrorInvalidValue);
+    impl::OnCard on(&impl::g_rts[dev]);
     *v = impl::g_rt.integrated ? 1 : 0;
     return kSuccess;
 }
 
 Error device_sm_count(int* v, int dev) {
-    if (!v || dev != 0) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
+    if (!v || dev < 0 || dev >= impl::g_n_cards.load()) return impl::fail(kErrorInvalidValue);
+    impl::OnCard on(&impl::g_rts[dev]);
     *v = impl::g_rt.cus;
     return kSuccess;
 }
@@ -4472,7 +4825,7 @@ Error device_can_access_peer(int* v, int dev, int peer) {
     if (!v) return impl::fail(kErrorInvalidValue);
     (void) dev;
     (void) peer;
-    *v = 0;   // single-device runtime: peer access is never available and callers must not try to enable it
+    *v = 0;   // no direct copies between cards: callers go through pinned host memory, which every card sees (adopt_host)
     return kSuccess;
 }
 
@@ -4483,8 +4836,8 @@ Error device_enable_peer_access(int peer, unsigned flags) {
 }
 
 const char* device_gfx(int dev) {
-    if (dev != 0 || !impl::g_ready) return "";
-    return impl::g_rt.gfx.c_str();
+    if (dev < 0 || dev >= impl::kMaxCards || (dev == 0 && !impl::g_rts[0].ready)) return "";
+    return impl::g_rts[dev].gfx.c_str();   // "" past the last card
 }
 
 // ---- memory -----------------------------------------------------------------------------------------------
@@ -4495,6 +4848,7 @@ Error malloc_device_raw(void** p, size_t bytes) {
 }
 
 Error free_device(void* p) {
+    impl::OnCard on(impl::dev_owner(p));
     if (!impl::g_ready) return p ? impl::fail(kErrorInvalidValue) : kSuccess;
     if (!p) return kSuccess;
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
@@ -4511,8 +4865,13 @@ Error free_device(void* p) {
         impl::retire_locked();
         return kSuccess;
     }
-    const bool host = impl::g_rt.host_map.find(a) != impl::g_rt.host_map.end();
     ml.unlock();
+    bool host = false;
+    {
+        impl::OnCard own(impl::host_owner(p));
+        std::shared_lock<std::shared_mutex> hl(impl::g_rt.maps_mu);
+        host = impl::g_rt.host_map.find(a) != impl::g_rt.host_map.end();
+    }
     if (host) return free_host(p);   // cudaFree allows this
     return impl::fail(kErrorInvalidValue);   // interior or foreign pointer: CUDA refuses this too
 }
@@ -4523,7 +4882,10 @@ Error host_alloc_raw(void** p, size_t bytes, unsigned flags) {
 }
 
 Error free_host(void* p) {
-    if (!impl::g_ready || !p) return p ? impl::fail(kErrorInvalidValue) : kSuccess;
+    if (!p) return kSuccess;
+    impl::OnCard on(impl::host_owner(p));
+    if (!impl::g_ready) return impl::fail(kErrorInvalidValue);
+    impl::drop_views(p);
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     std::unique_lock<std::shared_mutex> ml(impl::g_rt.maps_mu);
     auto it = impl::g_rt.host_map.find(a);
@@ -4546,15 +4908,17 @@ Error free_host(void* p) {
 Error pointer_device(const void* p, int* dev) {
     if (!dev) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
-    if (!impl::in_hole(p)) return impl::fail(kErrorInvalidValue);   // host memory, or not this runtime's
-    *dev = 0;                                                        // one card at a time (get_device answers 0 too)
+    const impl::Runtime* o = impl::dev_owner(p);
+    if (o == nullptr) return impl::fail(kErrorInvalidValue);   // host memory, or not this runtime's
+    *dev = int(o - impl::g_rts);
     return kSuccess;
 }
 
 Error host_device_pointer_raw(void** dev, void* host) {
     if (!dev || !host) return impl::fail(kErrorInvalidValue);
     if (!impl::g_ready) return impl::fail(kErrorUnsupported);
-    if (!impl::find_host(host, nullptr)) return impl::fail(kErrorInvalidValue);
+    const impl::HostAlloc* h = impl::find_host(host, nullptr);
+    if (h == nullptr || h->no_bind) return impl::fail(kErrorInvalidValue);   // another card's driver memory: no address here
     *dev = host;   // identity: the CPU address and the device address are one (pinned / imported memory)
     return kSuccess;
 }
@@ -4568,6 +4932,7 @@ Error host_register(void* p, size_t bytes, unsigned flags) {
 }
 
 Error host_unregister(void* p) {
+    impl::OnCard on(impl::host_owner(p));
     if (!impl::g_ready || !p) return impl::fail(kErrorInvalidValue);
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     std::unique_lock<std::shared_mutex> ml(impl::g_rt.maps_mu);
@@ -4575,6 +4940,7 @@ Error host_unregister(void* p) {
     if (it == impl::g_rt.host_map.end()) return impl::fail(kErrorInvalidValue);
     if (it->second.owned) return impl::fail(kErrorInvalidValue);   // cudaHostAlloc'd: free_host is the way out
     ml.unlock();
+    impl::drop_views(p);
     impl::g_rt.n_syncs.fetch_add(1);
     impl::sync_all();
     impl::destroy_host_shadow(it->second);   // the caller's memory itself is left exactly as found
@@ -4586,6 +4952,7 @@ Error host_unregister(void* p) {
 
 Error memset_common(void* p, int value, size_t bytes, Stream s, bool block) {
     if (!bytes) return kSuccess;
+    impl::OnCard on(s ? s->rt : impl::dev_owner(p));
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
     impl::Rec r;
     r.kind = impl::Rec::kFill;
@@ -4604,6 +4971,7 @@ Error memset_async(void* p, int value, size_t bytes, Stream s) { return memset_c
 // poison_fill kernel, not vkCmdFillBuffer: it is the first device work the process ever runs, so the first device check's
 // "the queue works" is proven by the same path every later kernel takes.
 Error poison_fill(void* device_pointer, size_t bytes, Stream s) {
+    impl::OnCard on(s ? s->rt : impl::dev_owner(device_pointer));
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
     if (!device_pointer || !bytes) return impl::fail(kErrorInvalidValue);
     const uint32_t words = static_cast<uint32_t>((bytes + 3) / 4);
@@ -4623,11 +4991,103 @@ Error poison_fill(void* device_pointer, size_t bytes, Stream s) {
 
 // ---- copies ------------------------------------------------------------------------------------------------
 
+namespace impl {
+// `height` rows of `width` bytes between a card's memory and `host` (pinned, rows packed), or between two buffers of one
+// card (`host` null), in one copy command; the stream's card is the current one.
+Error copy_rows(Stream s, void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height) {
+    if (!rt_init()) return fail(kErrorUnsupported);
+    StreamImpl* st = &STR(s);
+    if (st->capturing) return fail(kErrorUnsupported);
+    uint64_t doff = 0, soff = 0;
+    const DevAlloc* d = find_dev(dst, &doff, nullptr);
+    const DevAlloc* f = find_dev(src, &soff, nullptr);
+    const HostAlloc* h = !d ? find_host(dst, &doff) : !f ? find_host(src, &soff) : nullptr;
+    if ((!d && !f) || ((!d || !f) && h == nullptr) || (width | dpitch | spitch | doff | soff) % 4) return fail(kErrorInvalidValue);
+    std::lock_guard<std::recursive_mutex> lk(st->mu);
+    std::vector<VkBufferCopy> regions;
+    regions.reserve(height);
+    VkBuffer hb = VK_NULL_HANDLE;
+    if (h != nullptr) {   // the bounce buffer: driver memory, one buffer
+        uint64_t bo = 0, room = 0;
+        const uint64_t at = d ? soff : doff, need = (d ? spitch : dpitch) * (height - 1) + width;
+        if (!host_direct(*h, at, need) || !host_span(*h, at, &hb, &bo, &room) || room < need) return fail(kErrorUnsupported);
+        (d ? soff : doff) = bo;
+    }
+    for (size_t r = 0; r < height; ++r) regions.push_back(VkBufferCopy{soff + r * spitch, doff + r * dpitch, width});
+    vkCmdCopyBuffer(begin_write(st), f ? f->buf : hb, d ? d->buf : hb, uint32_t(regions.size()), regions.data());
+    g_rt.n_copies.fetch_add(1);
+    return kSuccess;
+}
+
+// Rows from one card's memory to another's, after the work queued on `s` (a stream of either card, or null).  There are
+// no direct copies between cards here: the bytes go through a pinned buffer of each card, a part at a time, and the
+// call returns when they have arrived, so whatever is queued on `s` next comes after them.
+Error card_to_card(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, Stream s) {
+    constexpr size_t kVia = size_t(32) << 20;
+    static std::mutex mu;
+    static void* vias[kMaxCards] = {};
+    Runtime* const to = dev_owner(dst);
+    Runtime* const from = dev_owner(src);
+    if (!to || !from || width == 0 || height == 0) return fail(kErrorInvalidValue);
+    if (s != nullptr) {
+        if (s->capturing) return fail(kErrorUnsupported);
+        stream_synchronize(s);
+    } else {
+        OnCard on(from);
+        sync_all();
+    }
+    std::lock_guard<std::mutex> lk(mu);
+    static Stream lane[kMaxCards] = {};
+    for (Runtime* r : {from, to}) {
+        OnCard on(r);
+        if (!rt_init()) return fail(kErrorUnsupported);
+        if (Stream& l = lane[r - g_rts]; l == nullptr)
+            if (const Error e = stream_create(&l, 0); e != kSuccess) return e;
+        if (void*& v = vias[r - g_rts]; v == nullptr)
+            if (const Error e = host_alloc_raw(&v, kVia, 0); e != kSuccess) return e;
+    }
+    void* const out = vias[from - g_rts];
+    void* const in = vias[to - g_rts];
+    if (width > kVia) {   // a row longer than the buffer: in parts
+        for (size_t r = 0; r < height; ++r)
+            for (size_t at = 0; at < width; at += kVia) {
+                const size_t n = std::min(kVia, width - at);
+                const char* sp = static_cast<const char*>(src) + r * spitch + at;
+                char* dp = static_cast<char*>(dst) + r * dpitch + at;
+                Error e;
+                { OnCard on(from); e = copy_rows(lane[from - g_rts], out, n, sp, n, n, 1); }
+                if (e == kSuccess) e = stream_synchronize(lane[from - g_rts]);
+                if (e == kSuccess) { std::memcpy(in, out, n); OnCard on(to); e = copy_rows(lane[to - g_rts], dp, n, in, n, n, 1); }
+                if (e == kSuccess) e = stream_synchronize(lane[to - g_rts]);
+                if (e != kSuccess) return e;
+            }
+        return kSuccess;
+    }
+    for (size_t r = 0, step = std::min(height, kVia / width); r < height; r += step) {
+        const size_t n = std::min(step, height - r);
+        Error e;
+        { OnCard on(from); e = copy_rows(lane[from - g_rts], out, width, static_cast<const char*>(src) + r * spitch, spitch, width, n); }
+        if (e == kSuccess) e = stream_synchronize(lane[from - g_rts]);
+        if (e == kSuccess) { std::memcpy(in, out, width * n); OnCard on(to); e = copy_rows(lane[to - g_rts], static_cast<char*>(dst) + r * dpitch, dpitch, in, width, width, n); }
+        if (e == kSuccess) e = stream_synchronize(lane[to - g_rts]);
+        if (e != kSuccess) return e;
+    }
+    return kSuccess;
+}
+}  // namespace impl
+
 Error memcpy_common(void* dst, const void* src, size_t bytes, CopyKind k, Stream s, bool block) {
     if (!bytes) return kSuccess;
     if (!dst || !src) return impl::fail(kErrorInvalidValue);
+    impl::Runtime* const dst_rt = impl::dev_owner(dst);
+    impl::Runtime* const src_rt = impl::dev_owner(src);
+    impl::OnCard on(s ? s->rt : dst_rt ? dst_rt : src_rt);   // no stream: the default stream of the device pointer's card
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
-    const bool dst_dev = impl::in_hole(dst), src_dev = impl::in_hole(src);
+    const bool dst_dev = dst_rt != nullptr, src_dev = src_rt != nullptr;
+    if (dst_dev && src_dev && dst_rt != src_rt) {   // between two cards: a blocking copy through the host, no peer copies
+        if (k != kDeviceToDevice && k != kCopyDefault) return impl::fail(kErrorInvalidValue);
+        return impl::card_to_card(dst, bytes, src, bytes, bytes, 1, s);
+    }
     impl::Rec r;
     r.dst = dst;
     r.src = src;
@@ -4670,14 +5130,22 @@ Error memcpy_async(void* dst, const void* src, size_t bytes, CopyKind k, Stream 
     return memcpy_common(dst, src, bytes, k, s, false);
 }
 
-Error memcpy_2d_async(void*, size_t, const void*, size_t, size_t, size_t, CopyKind, Stream) {
-    // No 2D copy is spelled in Vulkan's buffer-copy model without a per-row staging loop; the engine's current
-    // paths never call it, so it reports instead of pretending (vulkan_compat marks the same).
-    return impl::fail(kErrorUnsupported);
+Error memcpy_2d_async(void* dst, size_t dpitch, const void* src, size_t spitch, size_t width, size_t height, CopyKind k, Stream s) {
+    // Between device buffers (a layer split's prompt taps, on one card or from one to another).  Host memory: refused, no
+    // path of the engine asks for it.
+    if (width == 0 || height == 0) return kSuccess;
+    impl::Runtime* const to = dst ? impl::dev_owner(dst) : nullptr;
+    impl::Runtime* const from = src ? impl::dev_owner(src) : nullptr;
+    if (!to || !from || (k != kDeviceToDevice && k != kCopyDefault)) return impl::fail(kErrorUnsupported);
+    if (width > dpitch || width > spitch) return impl::fail(kErrorInvalidValue);
+    if (to != from) return impl::card_to_card(dst, dpitch, src, spitch, width, height, s);
+    impl::OnCard on(s ? s->rt : to);
+    return impl::copy_rows(s, dst, dpitch, src, spitch, width, height);
 }
 
 Error memcpy_peer_async(void* dst, int dst_dev, const void* src, int src_dev, size_t bytes, Stream s) {
-    if (dst_dev != src_dev) return impl::fail(kErrorUnsupported);   // single-device runtime
+    for (int d : {dst_dev, src_dev})   // the pointers name their cards; a card that is not there is still an error
+        if (d < 0 || d >= std::max(1, impl::g_n_cards.load())) return impl::fail(kErrorUnsupported);
     return memcpy_async(dst, src, bytes, kCopyDefault, s);
 }
 
@@ -4688,12 +5156,14 @@ Error stream_create(Stream* s, unsigned flags) {
     if (!s) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
     *s = new StreamImpl();
+    (*s)->rt = impl::t_rt;
     std::lock_guard<std::mutex> lk(impl::g_rt.streams_mu);
     impl::g_rt.streams.push_back(*s);
     return kSuccess;
 }
 
 Error stream_destroy(Stream s) {
+    impl::OnCard on(impl::rt_of(s));
     if (!s) return kSuccess;   // cudaStreamDestroy(NULL) is success on CUDA too
     if (!impl::g_ready) return impl::fail(kErrorUnsupported);
     impl::g_rt.n_syncs.fetch_add(1);
@@ -4710,6 +5180,7 @@ Error stream_destroy(Stream s) {
 }
 
 Error stream_synchronize(Stream s) {
+    impl::OnCard on(impl::rt_of(s));
     if (!impl::g_ready) return kSuccess;
     g_last_error = kSuccess;
     impl::g_rt.n_syncs.fetch_add(1);
@@ -4720,6 +5191,7 @@ Error stream_synchronize(Stream s) {
 }
 
 Error stream_query(Stream s) {
+    impl::OnCard on(impl::rt_of(s));
     if (!impl::g_ready) return kSuccess;
     StreamImpl& st = impl::STR(s);
     if (st.replaying.load(std::memory_order_acquire) != 0) return kNotReady;   // graph_launch is still recording
@@ -4734,6 +5206,7 @@ Error stream_query(Stream s) {
 }
 
 Error stream_wait_event(Stream s, Event e, unsigned flags) {
+    impl::OnCard on(impl::rt_of(s));
     (void) flags;
     if (!e) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
@@ -4765,6 +5238,7 @@ Error stream_wait_event(Stream s, Event e, unsigned flags) {
 }
 
 Error launch_host_func(Stream s, HostFn fn, void* arg) {
+    impl::OnCard on(impl::rt_of(s));
     if (!fn) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
     impl::Rec r;
@@ -4789,17 +5263,19 @@ Error event_create(Event* e, unsigned flags) {
     // and the prompt ran 5213 -> 5418 tok/s with the marks on (16K, 2026-12-22).  An RX 7900 XTX streams no expert here
     // and was not faster (5490 eager, 5442 lazy).  On an RX 6900 XT the lazy GDN split was wrong (conv+gates 503 /
     // recurrence 155 ms against 105 / 559, the sum the same, cause not found).  STRATA_VK_LAZY_MARKS=1 / 0 forces it.
-    static const bool lazy_ok = [] {
+    static const int lazy_env = [] {
         const char* v = std::getenv("STRATA_VK_LAZY_MARKS");
-        if (v && v[0] != '\0') return v[0] != '0';
-        return std::strstr(impl::g_rt.props.deviceName, "GFX12") != nullptr;
+        return v && v[0] != '\0' ? int(v[0] != '0') : -1;
     }();
+    const bool lazy_ok = lazy_env >= 0 ? lazy_env == 1 : std::strstr(impl::g_rt.props.deviceName, "GFX12") != nullptr;
+    ev->rt = impl::t_rt;
     ev->lazy = lazy_ok && ev->timing && (flags & kEventLazyTiming) != 0;
     *e = ev;
     return kSuccess;
 }
 
 Error event_destroy(Event e) {
+    impl::OnCard on(impl::rt_of(e));
     if (!e) return kSuccess;
     if (impl::g_ready && e->fence) {
         vkprof_wait(impl::g_rt.dev, 1, &e->fence, VK_TRUE, UINT64_MAX);
@@ -4810,6 +5286,8 @@ Error event_destroy(Event e) {
     if (impl::g_ready && e->tsem != VK_NULL_HANDLE) {
         impl::ev_wait_host(e);
         vkDestroySemaphore(impl::g_rt.dev, e->tsem, nullptr);
+        for (int k = 0; k < impl::kMaxCards; ++k)
+            if (e->peer_sem[k] != VK_NULL_HANDLE) vkDestroySemaphore(impl::g_rts[k].dev, e->peer_sem[k], nullptr);
     }
     if (impl::g_ready && e->qp) impl::give_qpool(e->qp, 1);
     delete e;
@@ -4819,8 +5297,13 @@ Error event_destroy(Event e) {
 // CUDA's rule: the event sees everything queued on the stream before the record.  One queue gives it for
 // free: flush the stream's open work, then queue this event's own (empty) command buffer behind it.
 Error event_record(Event e, Stream s) {
+    impl::OnCard on(impl::rt_of(s));
     if (!e) return impl::fail(kErrorInvalidValue);
     if (!impl::rt_init()) return impl::fail(kErrorUnsupported);
+    if (e->rt != impl::t_rt) {   // an event belongs to a card; one never recorded may still move
+        if (e->recorded || e->fence || e->tsem || e->qp) return impl::fail(kErrorInvalidValue);
+        e->rt = impl::t_rt;
+    }
     StreamImpl& st = impl::STR(s);
     std::lock_guard<std::recursive_mutex> stream_lock(st.mu);
     if (st.capturing) {   // replay order on the single queue preserves it
@@ -4857,6 +5340,9 @@ Error event_record(Event e, Stream s) {
             VkSemaphoreTypeCreateInfo ti{VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO};
             ti.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
             ti.initialValue = 0;
+            VkExportSemaphoreCreateInfo xi{VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+            xi.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD_BIT;
+            if (impl::g_rt.share_sem) ti.pNext = &xi;   // several cards: another one's queue may wait for it (peer_semaphore)
             VkSemaphoreCreateInfo ci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
             ci.pNext = &ti;
             ok = vkCreateSemaphore(impl::g_rt.dev, &ci, nullptr, &e->tsem) == VK_SUCCESS;
@@ -4883,6 +5369,9 @@ Error event_record(Event e, Stream s) {
             impl::submit_stream(&st, true);
             e->when = std::chrono::steady_clock::now();
             e->recorded = true;
+            e->lands = false;
+            if (impl::g_n_cards.load(std::memory_order_relaxed) > 1)
+                for (const impl::Submit& sb : st.outstanding) e->lands = e->lands || !sb.d2h.empty();
             return kSuccess;
         }
     }
@@ -4932,6 +5421,7 @@ namespace impl {
 // a lazy timing event's stamp: its stream's open work submitted now, then that stream's submits retired (wait) or
 // polled.  Not the query's availability: the pool still holds the last record's stamp until the reset in the new one runs.
 bool lazy_landed(EventImpl* e, bool wait) {
+    OnCard on(rt_of(e->lazy_st));
     StreamImpl* st = e->lazy_st;
     submit_stream(st);
     drain_stream(st, wait);
@@ -4941,6 +5431,7 @@ bool lazy_landed(EventImpl* e, bool wait) {
 }  // namespace impl
 
 Error event_query(Event e) {
+    impl::OnCard on(impl::rt_of(e));
     if (!e) return impl::fail(kErrorInvalidValue);
     if (e->lazy && e->recorded && e->lazy_st != nullptr) return impl::lazy_landed(e, false) ? kSuccess : kNotReady;
     if (e->recorded && e->tsem != VK_NULL_HANDLE && e->cap_owner == nullptr && e->fence == VK_NULL_HANDLE)
@@ -4950,6 +5441,7 @@ Error event_query(Event e) {
 }
 
 Error event_synchronize(Event e) {
+    impl::OnCard on(impl::rt_of(e));
     if (!e) return impl::fail(kErrorInvalidValue);
     if (e->lazy && e->recorded && e->lazy_st != nullptr) {
         impl::g_rt.n_syncs.fetch_add(1);
@@ -4971,7 +5463,9 @@ Error event_synchronize(Event e) {
 Error event_elapsed_ms(float* ms, Event a, Event b) {
     if (!ms || !a || !b) return impl::fail(kErrorInvalidValue);
     if (!a->recorded || !b->recorded || !a->timing || !b->timing) return impl::fail(kErrorUnsupported);
+    impl::OnCard on(impl::rt_of(a));
     if (!impl::g_ready) return impl::fail(kErrorUnsupported);
+    if (a->rt != b->rt) return impl::fail(kErrorInvalidValue);   // two cards' clocks
     for (EventImpl* x : {a, b})
         if (x->lazy && x->lazy_st != nullptr) impl::lazy_landed(x, true);
     if (a->fence) vkprof_wait(impl::g_rt.dev, 1, &a->fence, VK_TRUE, UINT64_MAX);
@@ -5004,6 +5498,7 @@ struct GraphExecImpl {
     VkCommandPool pre_pool = VK_NULL_HANDLE;
     std::vector<VkDescriptorPool> pre_dpools;
     StreamImpl* pre_stream = nullptr;
+    impl::Runtime* pre_rt = nullptr;   // pre_stream's card (the stream may be gone by the time this is freed)
     uint64_t pre_gen = 0;
     bool pre_bad = false;   // holds a node a kept recording cannot (a host-side step): replay as before
     ~GraphExecImpl();
@@ -5014,7 +5509,7 @@ Error begin_capture(Stream s) {
     if (!s) return impl::fail(kErrorUnsupported);   // CUDA refuses capture of the legacy default stream
     StreamImpl& st = impl::STR(s);
     if (st.capturing) return impl::fail(kErrorInvalidValue);
-    static uint64_t gen = 0;
+    static std::atomic<uint64_t> gen{0};
     st.capturing = true;
     st.recs = new std::vector<impl::Rec>();
     st.cap_owner = &st;
@@ -5065,6 +5560,7 @@ namespace {
 // Free a graph's kept recording once nothing in flight uses it (its stream drained: the queue is in order).
 void drop_prerec(GraphExecImpl* x) {
     if (x->pre_cb == VK_NULL_HANDLE) return;
+    impl::OnCard on(x->pre_rt);
     if (impl::g_ready && x->pre_stream != nullptr) {
         // only a live stream (a destroyed one was synchronized on its way out, and its memory is gone)
         bool live = x->pre_stream == &impl::g_rt.default_stream;
@@ -5134,6 +5630,7 @@ bool prerec_enabled() {
 }  // namespace
 
 bool graph_launch_queues_only(GraphExec x, Stream s) {
+    impl::OnCard on(impl::rt_of(s));
     if (x == nullptr || s == nullptr || !impl::g_ready || !prerec_enabled() || x->pre_bad) return false;
     const StreamImpl& st = impl::STR(s);
     if (st.capturing || st.xfer || impl::g_rt.device_lost) return false;
@@ -5144,6 +5641,7 @@ bool graph_launch_queues_only(GraphExec x, Stream s) {
 }
 
 Error graph_launch(GraphExec x, Stream s) {
+    impl::OnCard on(impl::rt_of(s));
     if (!x) {
         std::fprintf(stderr, "strata vulkan: graph_launch with NO exec (the window was never captured)\n");
         return impl::fail(kErrorInvalidValue);
@@ -5217,6 +5715,7 @@ Error graph_launch(GraphExec x, Stream s) {
                     x->pre_pool = st.pool;
                     x->pre_dpools.swap(st.dpools);
                     x->pre_stream = &st;
+                    x->pre_rt = impl::t_rt;
                     x->pre_gen = gen;
                     st.cb = VK_NULL_HANDLE;
                     impl::g_rt.n_prerec.fetch_add(1);

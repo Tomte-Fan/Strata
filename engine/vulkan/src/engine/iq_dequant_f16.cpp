@@ -76,7 +76,8 @@ uint64_t addr(const void* p, const char* what) {
 
 // One device buffer with the five codebooks, filled from the generated header on first use.
 uint64_t tables() {
-    static uint64_t at = 0;
+    static strata::gpu::vulkan::PerCard<uint64_t> per_card;
+    uint64_t& at = per_card.here();
     if (at != 0) return at;
     std::vector<uint8_t> t(kTableBytes, 0);
     std::memcpy(t.data() + kIq2sOff, iq2s_grid, sizeof(iq2s_grid));

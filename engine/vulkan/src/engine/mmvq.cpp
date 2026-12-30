@@ -73,7 +73,7 @@ bool fmt_of(int t, FmtD* f) {
 }
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;

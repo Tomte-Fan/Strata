@@ -40,7 +40,7 @@ using strata::gpu::Stream;
 using namespace strata::gpu::vulkan;
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
@@ -112,7 +112,8 @@ bool env_on(const char* name) {
 // once for the most rows and blocks: 64 x 64 x 64 entries of 8 bytes, 2 MiB.
 void* split_scratch(void* stream) {
     static std::mutex mu;
-    static std::map<void*, void*> slots;
+    static PerCard<std::map<void*, void*>> slots_;
+    auto& slots = slots_.here();
     std::lock_guard<std::mutex> lock(mu);
     auto it = slots.find(stream);
     if (it != slots.end()) return it->second;

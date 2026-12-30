@@ -90,12 +90,12 @@ struct Tables {
     void* dummy = nullptr;   // bound where the caller passes no table (16 zero bytes)
     uint64_t e8p_a = 0, trit_a = 0;
 };
-Tables g_tab;
+PerCard<Tables> g_tabs;
 std::mutex g_tab_mu;
 
 const Tables& tables() {
-    if (g_tab.e8p == nullptr) need(q4s_init(-1), "q4s", "the E8P / trit tables could not be made");
-    return g_tab;
+    if (g_tabs.here().e8p == nullptr) need(q4s_init(-1), "q4s", "the E8P / trit tables could not be made");
+    return g_tabs.here();
 }
 
 struct PcGemv {
@@ -174,7 +174,8 @@ void grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, const 
 // a prompt's group table on the device: one per stream, grown as needed (a free waits for the queue, as native_expert_i8's scratch)
 void* table_for(void* stream, size_t bytes) {
     struct Buf { void* p = nullptr; size_t bytes = 0; };
-    static std::map<void*, Buf> per_stream;
+    static PerCard<std::map<void*, Buf>> per_stream_;
+    auto& per_stream = per_stream_.here();
     static std::mutex mu;
     std::lock_guard<std::mutex> lk(mu);
     Buf& b = per_stream[stream];
@@ -205,15 +206,14 @@ static_assert(sizeof(PcMm) == 64, "q4s_mm.comp's push block");
 // The prompt's tiles: on the FP16 matrix cores (q4s_mm: RX 7000 / 9000), else in FP16 dot2 (q4s_mm_d2: RDNA2's
 // VK_VALVE_shader_mixed_float_dot_product), else none.  STRATA_VK_Q4S_MM=0: the prompt's experts on the decode kernels (q4s_gemv).
 bool mm_cm() {
-    static const bool v = device_has_coopmat(false, true);
-    return v;
+    return device_has_coopmat(false, true);
 }
 bool mm_on() {
-    static const bool v = [] {
+    static PerCardOnce<bool> per_card;
+    return per_card.get([] {
         const char* e = std::getenv("STRATA_VK_Q4S_MM");
         return !(e && e[0] == '0') && (mm_cm() || device_has_mixed_dot2());
-    }();
-    return v;
+    });
 }
 // The prompt's tiles on the FP16 matrix cores (q4s_mm2.comp, HIP's k_q4s_hw arithmetic): the weights as exact integers in FP16.
 //   1 q4s_mm2: 128 rows x 64 entries a workgroup; each 64-value group's products are scaled by the row's scale in FP32 (the
@@ -223,15 +223,15 @@ bool mm_on() {
 // STRATA_VK_Q4S_MM2=0 / 1 / 2 picks one.  The default is 2 on RX 9000 (gfx12) and 1 elsewhere (measured 2026-12-22, Qwen4 Compact
 // 16K prompt, gemm gate/up stage: RX 9070 XT 724 ms with 1, 676 ms with 2; RX 7900 XTX 645 ms with 1, 647 ms with 2).
 int mm2_mode() {
-    static const int v = [] {
+    static PerCardOnce<int> per_card;
+    return per_card.get([] {
         const char* e = std::getenv("STRATA_VK_Q4S_MM2");
-        const bool gfx12 = std::string(strata::gpu::device_gfx(0)).rfind("gfx12", 0) == 0;
+        const bool gfx12 = std::string(strata::gpu::vulkan::gfx_here()).rfind("gfx12", 0) == 0;
         const int want = e ? std::atoi(e) : gfx12 ? 2 : 1;
         if (want <= 0 || !mm_cm()) return 0;
         if (want == 1 && !(coopmat_layout().ok && coopmat_layout().elems == 8)) return 0;
         return want >= 2 ? 2 : 1;
-    }();
-    return v;
+    });
 }
 bool mm2_on() { return mm2_mode() != 0; }
 struct PcMm2 {
@@ -355,9 +355,9 @@ void mm_grouped(const unsigned long long* grp_ptr, const int32_t* grp_start, con
 }  // namespace
 
 bool q4s_init(int device) {
-    (void) device;   // one device a process on this backend
+    (void) device;   // the caller's current card: its tables are kept per card
     std::lock_guard<std::mutex> lk(g_tab_mu);
-    if (g_tab.e8p != nullptr) return true;
+    if (g_tabs.here().e8p != nullptr) return true;
     uint8_t e8p_host[2048];
     strata::q4lite::build_e8p_codebook(e8p_host);
     uint32_t trit_host[512] = {};
@@ -385,11 +385,11 @@ bool q4s_init(int device) {
         if (d) gpu::free_device(d);
         return false;
     }
-    g_tab.trit = t;
-    g_tab.dummy = d;
-    g_tab.e8p_a = ea;
-    g_tab.trit_a = ta;
-    g_tab.e8p = e;
+    g_tabs.here().trit = t;
+    g_tabs.here().dummy = d;
+    g_tabs.here().e8p_a = ea;
+    g_tabs.here().trit_a = ta;
+    g_tabs.here().e8p = e;
     return true;
 }
 

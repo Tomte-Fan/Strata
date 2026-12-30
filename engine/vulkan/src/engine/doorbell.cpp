@@ -31,7 +31,7 @@ using strata::gpu::Stream;
 using namespace strata::gpu::vulkan;
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
@@ -102,6 +102,31 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
     const Error e = dispatch((Stream) stream, module_pipe("doorbell"), &pc, sizeof pc, binds, 8, g, Grid{256, 1, 1});
     if (e != kSuccess) {
         std::fprintf(stderr, "doorbell_ring: dispatch failed (%d)\n", int(e));
+        std::exit(1);
+    }
+}
+
+// verify_kernels.cu's handoff_publish (STRATA_SPLIT_OVERLAP): the payload into mapped memory, then the next stage's flag.
+// The flag is the READING card's memory (a GPU only polls its own card's), so between two cards no launch can raise it: the
+// host does, once this stream has finished (Verifier::run).  A host function in the window would do it too, but a captured
+// window runs those on the thread that launches it, which has this window's layers to serve.
+void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
+                     uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop) {
+    if (na + nb + nc <= 0 || dst == nullptr || counter == nullptr || flag == nullptr) {
+        std::fprintf(stderr, "handoff_publish: invalid arguments\n");
+        std::exit(1);
+    }
+    if (na > 0) copy_from_mapped(dst, a, na, stream);
+    if (nb > 0) copy_from_mapped(dst + na, b, nb, stream);
+    if (nc > 0) copy_from_mapped(dst + na + nb, c, nc, stream);
+    void* own = nullptr;
+    if (strata::gpu::host_device_pointer_raw(&own, flag) != kSuccess) return;   // the host's to raise
+    const PcBell pc{3, 0, 0, drop != nullptr ? 1 : 0, 0, 0};
+    const void* w = drop != nullptr ? drop : flag;
+    const void* binds[8] = {flag, flag, w, flag, flag, flag, flag, flag};
+    const Error e = dispatch((Stream) stream, module_pipe("doorbell"), &pc, sizeof pc, binds, 8, Grid{1, 1, 1}, Grid{256, 1, 1});
+    if (e != kSuccess) {
+        std::fprintf(stderr, "handoff_publish: dispatch failed (%d)\n", int(e));
         std::exit(1);
     }
 }

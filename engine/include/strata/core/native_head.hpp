@@ -1,5 +1,9 @@
 #pragma once
 
+#if defined(STRATA_GPU_VULKAN)
+#include <map>
+#include <mutex>
+#endif
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -123,6 +127,15 @@ private:
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;
     int type_ = -1;
+#if defined(STRATA_GPU_VULKAN)
+    /// The table as the current card's kernels read it: pinned memory is one card's there, so a layer split's other cards
+    /// get a pinned copy each, made at the first use.
+    const void* table() const;
+    mutable std::mutex copies_mu_;
+    mutable std::map<int, void*> copies_;
+#else
+    const void* table() const { return dev_; }
+#endif
 };
 void set_native_embed(const NativeEmbed* e);
 const NativeEmbed* native_embed();

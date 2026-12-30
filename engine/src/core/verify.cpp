@@ -7436,6 +7436,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         // The overlapped split: no host sync between the stages.  The next stage's GPU starts on this stage's flag;
         // this thread goes straight to serving the next stage's layers, and syncs this stage once the chain is done.
         if (!nl.join(err)) return false;
+#if defined(STRATA_GPU_VULKAN)
+        // No GPU can write a word the other card's GPU polls (handoff_publish): this thread, which has nothing else to do
+        // until the next stage's first layer, raises it when the hand-off is out.
+        if (const cudaError_t he = cudaStreamSynchronize(cs_); he != cudaSuccess) {
+            err = std::string("verify: ") + cudaGetErrorString(he);
+            return false;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (hdrop_h_ == nullptr || *(volatile uint32_t*) hdrop_h_ == 0) *(volatile uint32_t*) hflag_out_h_ = 1u;
+#endif
         nl.handed = true;
         ++windows;
         if (tap_fwd_landing_ != nullptr) forward_stage_taps(T, true);
