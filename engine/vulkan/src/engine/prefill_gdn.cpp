@@ -19,6 +19,7 @@
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
+#include "strata/kernels/coopmat.hpp"
 
 #include <climits>
 #include <cmath>
@@ -275,6 +276,134 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream) {
     recurrence_impl(state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T, stream, 0, /*with_out=*/false);
+}
+
+// STRATA_VK_GDN_FUSE: the conv and the chunked recurrence as HIP's gfx12 fused path (gdn_fused_impl, on by default in its gfx12
+// table through STRATA_GDN_CHUNKED=1): gdn_conv16 (conv + SiLU + q/k L2 norm, written as FLOAT16 into the FP32 h buffer), the
+// history (pf_gdn mode 2), gdn_chunk_prep16 (T and P from the FLOAT16 h), then gdn_w12 (the scan with its elementwise steps
+// in registers, the norm and the z gate fused).  Four launches in place of seven, half the h traffic, and a scan with two
+// barriers a chunk where gdn_chunk.comp takes shared memory round trips for every elementwise step.  It runs where the
+// chunked scan runs (chunked_on: FLOAT16 matrices, a chunk of 64 tokens or more, STRATA_GDN_CHUNKED not 0) and the
+// device's accumulator and B operand orders are one of the two gdn_w12.comp is written for (RDNA4's, RDNA3's).
+// 1 on, 0 off (gdn_conv + gdn_recurrence as before); unset: see gdn_fuse_default.  The numerics are the chunked scan's
+// (FLOAT16 operands); h itself is rounded to FLOAT16 here, as HIP's is (vk-pgdn bounds both against the serial scan).
+int g_gdn_fuse_force = -1;   // vk_prefill_gdn_test: 0 / 1 in place of the variable
+namespace {
+// 8 (RDNA4) or 16 (RDNA3): the element orders gdn_w12.comp assumes, checked against cm_probe's maps; 0 otherwise
+int w12_layout() {
+    static const int bl = [] {
+        using strata::kernels::coopmat_layout;
+        if (!device_has_coopmat(false, true) || !coopmat_layout().ok || coopmat_layout().elems != 8) return 0;
+        const int b = strata::kernels::coopmat_b_layout();
+        if (b != 8 && b != 16) return 0;
+        const auto& L = coopmat_layout();
+        for (uint32_t l = 0; l < 32; ++l)
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint32_t rc = L.rc[l * 8 + i];
+                if ((rc & 15u) != (l & 15u) || (rc >> 4) != (b == 8 ? 8u * (l >> 4) + i : 2u * i + (l >> 4))) return 0;
+            }
+        return b;
+    }();
+    return bl;
+}
+// On by default for q4_lite, where it was measured faster (2026-12-22, Qwen4-35B-A3B Compact, gdn conv+gates plus
+// gdn recurrence of the second 16K prompt): RX 9070 XT 243 -> 143 ms, RX 7900 XTX 234 -> 183 ms.  flash_next shares the
+// shaders but was not measured: STRATA_VK_GDN_FUSE=1 there.  No coopmat (RX 6000): w12_layout() is 0, never used.
+bool gdn_fuse_default() {
+    static const bool on = std::string_view(strata::core::kGeometryName) == "q4_lite";
+    return on;
+}
+bool aligned16(const void* p) {
+    uint64_t a = 0;
+    return device_address(p, &a) && (a % 16u) == 0;
+}
+}  // namespace
+
+bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* conv_w, float* hbuf, float* state, const float* gate,
+                               const float* beta, const float* z, const float* gamma, float eps, float l2eps, float* y,
+                               uint16_t* y16, int64_t T, void* stream, int64_t ld16, bool* out_bf16, int64_t qkv_ld,
+                               int64_t z_ld, bool qkv_bf16, bool z_bf16) {
+    static const int env_v = [] { const char* e = std::getenv("STRATA_VK_GDN_FUSE"); return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e); }();
+    const int env = g_gdn_fuse_force >= 0 ? g_gdn_fuse_force : env_v;
+    if (env < 0 ? !gdn_fuse_default() : env == 0) return false;
+    if (qkv_bf16 || z_bf16 || T > INT_MAX / C || !chunked_on(T)) return false;
+    const int bl = w12_layout();
+    if (bl == 0) return false;
+    if (ld16 <= 0) ld16 = (int64_t) HV * S;
+    if (qkv_ld <= 0) qkv_ld = C;
+    if (z_ld <= 0) z_ld = (int64_t) HV * S;
+    if (qkv_ld != C) return false;   // pf_gdn mode 2 (the history) reads rows of C
+    if ((ld16 % 8) != 0 || (z_ld % 4) != 0 || !aligned16(hbuf) || !aligned16(y16) || !aligned16(z)) return false;
+    if (out_bf16 != nullptr) *out_bf16 = false;
+    // 1. conv + SiLU + L2 as FLOAT16 into hbuf
+    struct PcConv {
+        int32_t T, C, HK, qkv_ld;
+        float eps;
+        int32_t pad0;
+        uint64_t hist, qkv, w, h16;
+    } pk{};
+    static_assert(sizeof(PcConv) == 56, "gdn_conv16.comp's push block");
+    pk.T = int32_t(T);
+    pk.C = C;
+    pk.HK = HK;
+    pk.qkv_ld = int32_t(qkv_ld);
+    pk.eps = l2eps;
+    pk.hist = addr(history, "gdn_conv16");
+    pk.qkv = addr(qkv, "gdn_conv16");
+    pk.w = addr(conv_w, "gdn_conv16");
+    pk.h16 = addr(hbuf, "gdn_conv16");
+    Grid gc;
+    gc.x = uint32_t(C / 128);
+    gc.y = uint32_t((T + 63) / 64);
+    Error e = dispatch((Stream) stream, module_pipe("gdn_conv16"), &pk, sizeof pk, nullptr, 0, gc, Grid{128, 1, 1});
+    // 2. the history after the chunk (pf_gdn mode 2; the conv above read the old one)
+    if (e == kSuccess) {
+        PcGdn ph{};
+        ph.mode = 2;
+        ph.HV = HV;
+        ph.C = C;
+        ph.T = T;
+        ph.HK = HK;
+        ph.a = addr(history, "gdn_conv16/hist");
+        ph.b = addr(qkv, "gdn_conv16/hist");
+        Grid g1;
+        g1.x = uint32_t((C + 127) / 128);
+        e = dispatch((Stream) stream, module_pipe("pf_gdn"), &ph, sizeof ph, nullptr, 0, g1, Grid{128, 1, 1});
+    }
+    // 3. T and P, 4. the scan
+    PcChunk cc{};
+    cc.T = int32_t(T);
+    cc.HV = HV;
+    cc.HK = HK;
+    cc.C = C;
+    cc.ld16 = int32_t(ld16);
+    cc.eps = eps;
+    cc.pad0 = int32_t(z_ld);   // gdn_w12.comp's zld
+    cc.state = addr(state, "gdn_w12");
+    cc.h = addr(hbuf, "gdn_w12");
+    cc.gate = addr(gate, "gdn_w12");
+    cc.beta = addr(beta, "gdn_w12");
+    cc.z = addr(z, "gdn_w12");
+    cc.gamma = addr(gamma, "gdn_w12");
+    cc.tp = addr(y, "gdn_w12");
+    cc.y16 = addr(y16, "gdn_w12");
+    if (e == kSuccess) {
+        Grid gp;
+        gp.x = uint32_t(HK);
+        gp.y = uint32_t((T + 15) / 16);
+        e = dispatch((Stream) stream, module_pipe("gdn_chunk_prep16"), &cc, sizeof cc, nullptr, 0, gp, Grid{128, 1, 1});
+    }
+    if (e == kSuccess) {
+        Grid gs;
+        gs.x = uint32_t(HV);
+        e = dispatch((Stream) stream, module_pipe(bl == 8 ? "gdn_w12" : "gdn_w12_16"), &cc, sizeof cc, nullptr, 0, gs,
+                     Grid{256, 1, 1});
+    }
+    if (e != kSuccess) {
+        std::fprintf(stderr, "prefill/gdn_conv_recurrence_fused: dispatch failed (%d)\n", int(e));
+        std::exit(1);
+    }
+    return true;
 }
 
 }  // namespace strata::prefill

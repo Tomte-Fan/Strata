@@ -1,0 +1,65 @@
+// pf_comb4.comp - the prompt's MoE combine on 16-byte rows (moe_combine; kernels.cu's moe_combine4_kernel):
+//
+//   bo[t, d] = sum_k w[t, k] * Dm[slot[t, k], d] + shared[t, d] * sigmoid(sg[t])
+//
+// pf_moe.comp's combine (mode 4) takes one element a thread over a 64-bit grid-stride index, a 64-bit division and
+// remainder by N an element.  Here one workgroup takes a token, a thread a vec4 of columns: the token's KU rows and
+// weights are read once, and every load and store is 16 bytes.
+//
+// THE SAME BITS AS pf_moe's combine: each element keeps its expression and order, s = fma(w_k, Dm_k, s) for
+// k = 0 .. KU-1, then bo = s + shared * sigm(sg).  vk-pgr compares the two bit for bit.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#ifndef GEO_N                   // the compiled geometry (shaders/CMakeLists.txt passes -DGEO_* for a shape other than Flash-Next)
+#define GEO_N 2560
+#endif
+#ifndef GEO_KU
+#define GEO_KU 10
+#endif
+#define N GEO_N
+#define KU GEO_KU
+#define N4 (N / 4)
+#define NV ((N4 + 255) / 256)   // vec4s a thread
+
+layout(push_constant) uniform Pc {   // prefill_moe.cpp PcComb4, 64 bytes
+    int T, t0, pad0, pad1;
+    uint64_t Dm, slot, w, shared_, sg, bo;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }   // __expf, as pf_moe.comp writes it
+float sigm(float x) { return 1.0f / (1.0f + iq_expf(-x)); }
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint t = uint(pc.t0) + gl_WorkGroupID.x;
+    if (t >= uint(pc.T)) return;
+    uint r[KU];
+    float wk[KU];
+    [[unroll]] for (uint k = 0u; k < uint(KU); ++k) {
+        r[k] = uint(I32(pc.slot).i[t * uint(KU) + k]);
+        wk[k] = F32(pc.w).f[t * uint(KU) + k];
+    }
+    const float g = sigm(F32(pc.sg).f[t]);
+    F32x4 Dm4 = F32x4(pc.Dm), Sh4 = F32x4(pc.shared_), Bo4 = F32x4(pc.bo);
+    [[unroll]] for (uint j = 0u; j < uint(NV); ++j) {
+        const uint d4 = tid + 256u * j;
+        if (d4 < uint(N4)) {
+            vec4 s = vec4(0.0f);
+            [[unroll]] for (uint k = 0u; k < uint(KU); ++k) {
+                const vec4 v = Dm4.v[r[k] * uint(N4) + d4];
+                s = vec4(fma(wk[k], v.x, s.x), fma(wk[k], v.y, s.y), fma(wk[k], v.z, s.z), fma(wk[k], v.w, s.w));
+            }
+            const vec4 sv = Sh4.v[t * uint(N4) + d4];
+            Bo4.v[t * uint(N4) + d4] = vec4(s.x + sv.x * g, s.y + sv.y * g, s.z + sv.z * g, s.w + sv.w * g);
+        }
+    }
+}

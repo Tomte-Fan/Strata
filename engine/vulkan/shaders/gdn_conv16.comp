@@ -1,0 +1,87 @@
+// gdn_conv16.comp - the prompt GDN layer's causal conv + SiLU + q/k L2 norm in one pass, written as FLOAT16: HIP's
+// gdn_conv_l2_h16_kernel (src/prefill/gdn_wmma12.inc), the first launch of its gfx12 fused path.  Half the traffic of
+// pf_gdn.comp's three launches (the FP32 conv, its L2 pass over the q / k heads); the scan's operands are FLOAT16 anyway.
+//
+// One workgroup a (head of 128 channels, tile of 64 tokens), a thread a channel; each tile starts from the three tokens
+// before it (the chunk's, or the history's).  The arithmetic is pf_gdn.comp's modes 1 and 3 term for term (the same
+// conv expression, the same xor tree and four partials for the norm), so the FP32 values are theirs before the
+// rounding to FLOAT16 (round to nearest: f16vec2, not packHalf2x16).  The history's advance stays pf_gdn.comp's mode 2,
+// launched after this.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#ifdef STRATA_DOT4_HW   // the build's _dot4 twin (no dp4a here)
+#extension GL_EXT_integer_dot_product : require
+#endif
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int T;
+    int C;        // the conv channels (h16's row)
+    int HK;       // k heads: workgroups x < 2 HK are q / k heads (normalized)
+    int qkv_ld;   // qkv's row stride in floats
+    float eps;
+    int pad0;
+    uint64_t hist, qkv, w, h16;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+shared float part[16 * 4];
+
+float iq_expf(float x) { return exp2(x * 1.4426950408889634f); }   // __expf, as pf_gdn.comp
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint c = gl_WorkGroupID.x * 128u + tid;
+    const uint T = uint(pc.T), C = uint(pc.C), ld = uint(pc.qkv_ld);
+    const uint t0 = gl_WorkGroupID.y * 64u;
+    if (t0 >= T) return;
+    const uint t1 = min(t0 + 64u, T);
+    F32 Q = F32(pc.qkv), Hs = F32(pc.hist), W = F32(pc.w);
+    U32 H = U32(pc.h16);
+    float v[3];
+    [[unroll]] for (int k = 0; k < 3; ++k) {
+        const int t = int(t0) - 3 + k;
+        v[k] = t >= 0 ? Q.f[uint(t) * ld + c] : Hs.f[c * 3u + uint(t + 3)];
+    }
+    float v0 = v[0], v1 = v[1], v2 = v[2];
+    const float w0 = W.f[c * 4u], w1 = W.f[c * 4u + 1u], w2 = W.f[c * 4u + 2u], w3 = W.f[c * 4u + 3u];
+    const bool norm = gl_WorkGroupID.x < uint(2 * pc.HK);   // q and k heads; v channels are not normalized
+    for (uint tb = t0; tb < t1; tb += 16u) {
+        const uint n = min(16u, t1 - tb);
+        float val[16];
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+            val[j] = 0.0;
+            if (j < n) {
+                const float x = Q.f[(tb + j) * ld + c];
+                const float s = v0 * w0 + v1 * w1 + v2 * w2 + x * w3;
+                val[j] = s / (1.0f + iq_expf(-s));
+                v0 = v1; v1 = v2; v2 = x;
+            }
+        }
+        if (norm) {
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                float sq = val[j] * val[j];
+                for (int o = 16; o > 0; o >>= 1) sq += subgroupShuffleXor(sq, uint(o));
+                if ((tid & 31u) == 0u) part[j * 4u + (tid >> 5u)] = sq;
+            }
+            barrier();
+            [[unroll]] for (uint j = 0u; j < 16u; ++j) {
+                const float ss = part[j * 4u] + part[j * 4u + 1u] + part[j * 4u + 2u] + part[j * 4u + 3u];
+                val[j] = val[j] * (1.0f / sqrt(ss + pc.eps));
+            }
+            barrier();
+        }
+        [[unroll]] for (uint j = 0u; j < 16u; ++j) {   // channel pairs: the even lane writes both halves
+            const float other = subgroupShuffleXor(val[j], 1u);
+            if (j < n && (tid & 1u) == 0u) H.u[((tb + j) * C + c) >> 1u] = packFloat2x16(f16vec2(val[j], other));
+        }
+    }
+}
