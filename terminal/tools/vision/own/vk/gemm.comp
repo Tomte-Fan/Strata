@@ -1,0 +1,42 @@
+// Y[b][m][n] = sum_k X[b][m][k] * W[b][n][k]   (W row-major [n][k]: a weight matrix, or K / V^T in the attention), float32 accumulation.
+// The plain product: every card (the RX 6000 have no matrix cores) and every float32 operand (the patch embedding).  flags bit 0: X and W float16 (else
+// float32); bit 1: Y float16 (else float32).  64 x 64 outputs a workgroup of 16 x 16 invocations, 4 x 4 each (rows ty + 16 i, columns tx + 16 j), k in steps
+// of 16 staged in shared memory as float32.
+#version 450
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform Pc { uint64_t x, w, y; int M, N, K, ldx, ldw, ldy, bsx, bsw, bsy, flags; } pc;
+shared float As[16][68];
+shared float Ws[16][68];
+void main() {
+    const uint tid = gl_LocalInvocationID.x, tx = tid & 15u, ty = tid >> 4u;
+    const uint M = uint(pc.M), N = uint(pc.N), K = uint(pc.K);
+    const uint m0 = gl_WorkGroupID.y * 64u, n0 = gl_WorkGroupID.x * 64u, b = gl_WorkGroupID.z;
+    const uint xb = b * uint(pc.bsx), wb = b * uint(pc.bsw), yb = b * uint(pc.bsy);
+    const int kin = (pc.flags & 1) != 0 ? 1 : 0, kout = (pc.flags & 2) != 0 ? 1 : 0;
+    float acc[4][4];
+    for (uint i = 0u; i < 4u; ++i)
+        for (uint j = 0u; j < 4u; ++j) acc[i][j] = 0.0;
+    for (uint k0 = 0u; k0 < K; k0 += 16u) {
+        for (uint l = 0u; l < 4u; ++l) {
+            const uint idx = tid + l * 256u, r = idx >> 4u, c = idx & 15u, k = k0 + c;
+            const uint m = m0 + r, n = n0 + r;
+            As[c][r] = (m < M && k < K) ? ld_kind(pc.x, xb + m * uint(pc.ldx) + k, kin) : 0.0;
+            Ws[c][r] = (n < N && k < K) ? ld_kind(pc.w, wb + n * uint(pc.ldw) + k, kin) : 0.0;
+        }
+        barrier();
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            float a[4], w[4];
+            for (uint i = 0u; i < 4u; ++i) a[i] = As[kk][ty + 16u * i];
+            for (uint j = 0u; j < 4u; ++j) w[j] = Ws[kk][tx + 16u * j];
+            for (uint i = 0u; i < 4u; ++i)
+                for (uint j = 0u; j < 4u; ++j) acc[i][j] = fma(a[i], w[j], acc[i][j]);
+        }
+        barrier();
+    }
+    for (uint i = 0u; i < 4u; ++i)
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint m = m0 + ty + 16u * i, n = n0 + tx + 16u * j;
+            if (m < M && n < N) st_kind(pc.y, yb + m * uint(pc.ldy) + n, acc[i][j], kout);
+        }
+}

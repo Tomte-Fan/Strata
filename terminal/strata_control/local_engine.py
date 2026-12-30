@@ -29,7 +29,8 @@ ADD_TIMEOUT_S = 10.0
 LOCAL_SUFFIX = "-local"
 #: the files a build folder contributes: the entrypoint, its runtime libraries beside it, the picture readers, its build record
 _LIB = re.compile(r"\.(so(\.\d+)*|dll|dylib)$", re.IGNORECASE)
-_HELPERS = ("strata-vision", "strata-vision.exe", "strata-vision-hip", "strata-vision-hip.exe", "strata-vision-sycl", "strata-vision-sycl.exe")
+_HELPERS = ("strata-vision", "strata-vision.exe", "strata-vision-hip", "strata-vision-hip.exe", "strata-vision-sycl", "strata-vision-sycl.exe",
+            "strata-vision-vulkan")
 
 
 class AddBuildError(ValueError):
