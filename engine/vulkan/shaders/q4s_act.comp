@@ -18,12 +18,30 @@ layout(local_size_x = 256) in;
 #define Q4S_FWHT 0
 #endif
 
+#ifndef Q4S_ACT_TILES
+#define Q4S_ACT_TILES 0
+#endif
+
+#if Q4S_ACT_TILES
+// Q4S_ACT_TILES 1 (q4s_act_t): the act step over q4s_mm2's tiles ({blob, first entry, entries}, 16 bytes), a workgroup a tile, so that a
+// group with thousands of entries is spread over the card (the group-a-workgroup kernel takes 7 ms for one group of 12288 entries on
+// the RX 7900 XTX)
+layout(push_constant) uniform P {
+    uint64_t x, y;  // gu (the gate/up products), the activations
+    uint64_t tiles;
+    int n;          // n_ff
+    int ntiles;
+} p;
+struct Tile { uint64_t blob; int row0, nrows; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Tiles { Tile t[]; };
+#else
 layout(push_constant) uniform P {
     uint64_t x;     // FWHT: the input; act: gu (the gate/up products)
     uint64_t y;     // FWHT: the output; act: the activations
     int n;          // FWHT: blocks of 128; act: n_ff
     int cap_groups, flags, pad;   // act: flags 1: the group count binding is live
 } p;
+#endif
 
 layout(std430, binding = 1) readonly buffer GBLOB { uint64_t gblob[]; };
 layout(std430, binding = 2) readonly buffer GSTART { int gstart[]; };
@@ -76,6 +94,29 @@ void main() {
     const uint64_t off = (uint64_t(blk) * 128ul + uint64_t(lane) * 4ul) * 4ul;
     const vec4 v = F32x4(p.x + off).v[0];
     F32x4(p.y + off).v[0] = fwht128(v, lane);
+#elif Q4S_ACT_TILES
+    if (int(gl_WorkGroupID.x) >= p.ntiles) return;
+    const Tile tl = Tiles(p.tiles).t[gl_WorkGroupID.x];
+    const uint64_t blob = tl.blob;
+    const uint n_ff = uint(p.n), n128 = n_ff >> 7u;
+    const uint flags = (U32(blob + 4ul).v[0] >> 16u) & 65535u;
+    const int sxd_off = I32(blob + 16ul).v[0];
+    const bool has_sxd = (flags & 1u) != 0u && sxd_off >= 0;
+    const uint64_t sxd = blob + 256ul + uint64_t(max(sxd_off, 0));
+    for (uint it = gl_SubgroupID; it < uint(tl.nrows) * n128; it += gl_NumSubgroups) {   // (entry, 128-block) items
+        const uint e = uint(tl.row0) + it / n128, b = it % n128;
+        const uint64_t g_row = p.x + uint64_t(e) * uint64_t(2u * n_ff) * 4ul;
+        const uint64_t a_row = p.y + uint64_t(e) * uint64_t(n_ff) * 4ul;
+        const uint idx = b * 128u + lane * 4u;
+        const vec4 gt = F32x4(g_row + uint64_t(idx) * 4ul).v[0];
+        const vec4 up = F32x4(g_row + uint64_t(n_ff + idx) * 4ul).v[0];
+        vec4 v = vec4(silu(gt.x) * up.x, silu(gt.y) * up.y, silu(gt.z) * up.z, silu(gt.w) * up.w);
+        if (has_sxd) {
+            F16 s = F16(sxd);
+            v /= vec4(float(s.v[idx]), float(s.v[idx + 1u]), float(s.v[idx + 2u]), float(s.v[idx + 3u]));
+        }
+        F32x4(a_row + uint64_t(idx) * 4ul).v[0] = fwht128(v, lane);
+    }
 #else
     const int ng = (p.flags & 1) != 0 ? min(gng[0], p.cap_groups) : p.cap_groups;
     const uint n_ff = uint(p.n), n128 = n_ff >> 7u;
