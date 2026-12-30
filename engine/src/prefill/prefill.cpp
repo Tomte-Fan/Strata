@@ -5289,6 +5289,22 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
                                  "on its fused kernels, which are faster than the share from 1,000 tokens up. "
                                  "STRATA_PREFILL_CPU_SHARE=auto turns it on.\n");
         }
+    } else if (applies && by_default && cpu_share_explicit() == -2.0) {
+        // An RX 6800 / 6900 (gfx1030, no matrix cores, so no fused kernels): the prompt kernels of 2026-12-29 outrun the share there.  Fresh
+        // prompts through the server, share on (the default until then) -> off, Qwen3.8-Flash-Next IQ3_S, RX 6900 XT, medians of 5: 367 tokens
+        // 1,366 -> 1,338 ms, 787 1,846 -> 1,832, 1,382 2,424 -> 1,845, 1,899 2,862 -> 2,107, 2,517 3,338 -> 2,596, 3,492 3,496 -> 3,398.
+        // Other cards without the fused kernels are not measured and keep it.
+        cudaDeviceProp prop{};
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1030")) {
+            by_default = false;
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "prefill: the CPU share is off by default on this card: its own prompt kernels are faster. "
+                                     "STRATA_PREFILL_CPU_SHARE=auto turns it on.\n");
+            }
+        }
     }
 #endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
