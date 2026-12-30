@@ -3,9 +3,7 @@
 // captured graphs read at replay, exactly the CUDA shape - so cvec.hpp's contracts (covers() at load time,
 // a flag switch between requests only, bit-identical stock runs) carry over unchanged.
 //
-// The runtime is single-device (runtime.cpp's device-selection note), so the CUDA per-device table array
-// keeps its shape - cvec_replicate / cvec_set_enabled keep their loops honest for the day that changes -
-// but only slot 0 is ever filled and cur_device() is 0.
+// The tables are kept per card, as in cvec.cu: cvec_replicate uploads them to the current card.
 #include "strata/kernels/cvec.hpp"
 
 #include "strata/gpu/runtime.hpp"
@@ -29,7 +27,12 @@ struct DevTables { void* dir = nullptr; void* s = nullptr; void* on = nullptr; }
 DevTables g_dev[kDevices];
 std::vector<float> g_dir_host, g_s_host;
 
-int cur_device() { return 0; }   // single-device runtime (set_device selects, never adds)
+int cur_device() { return gpu::vulkan::card(); }
+struct OnCard {   // card d for a scope
+    const int prev = cur_device();
+    explicit OnCard(int d) { gpu::set_device(d); }
+    ~OnCard() { gpu::set_device(prev); }
+};
 
 bool upload_here(std::string& err) {
     DevTables& t = g_dev[cur_device()];
@@ -58,6 +61,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
     for (int d = 0; d < kDevices; ++d) {   // a new vector replaces the old one on every device
         if (g_dev[d].dir == nullptr) continue;
+        const OnCard on(d);
         gpu::device_synchronize();
         gpu::free_device(g_dev[d].dir);
         gpu::free_device(g_dev[d].s);
@@ -89,6 +93,7 @@ void cvec_set_enabled(bool on) {
     const int v = on ? 1 : 0;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
+        const OnCard here(d);
         gpu::device_synchronize();   // nothing in flight may still read the flag
         if (gpu::memcpy_sync(g_dev[d].on, &v, sizeof(int), gpu::kHostToDevice) != gpu::kSuccess) {
             std::fprintf(stderr, "control vector: the flag update failed to reach the device\n");
@@ -112,7 +117,8 @@ namespace {
 // A binding must be a resolvable pointer even when the kernel must never read it (write == 0 leaves
 // bo/inj unused, CUDA's nullptr path) - one tiny device float stands in, bound instead.
 void* null_bind() {
-    static void* p = nullptr;
+    static gpu::vulkan::PerCard<void*> per_card;
+    void*& p = per_card.here();
     if (p == nullptr && gpu::malloc_device_raw(&p, 1024) != gpu::kSuccess) {
         std::fprintf(stderr, "cvec_apply: the dummy binding allocation failed\n");
         std::exit(1);

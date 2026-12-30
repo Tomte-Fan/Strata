@@ -128,7 +128,7 @@ bool native_expert_i8_floor_gated() noexcept { return false; }
 // streams: unchanged).  STRATA_I8_FEWROWS=<n> sets a limit by hand.
 int native_expert_i8_few_rows_limit() noexcept {
     if (i8_switch() == 0) return 0;
-    static const int dflt =
+    const int dflt =
         std::string_view(strata::core::kGeometryName) == "q4_lite" && strata::gpu::vulkan::device_has_coopmat(false, true) ? 0 : kI8FewRowsDefault;
     return i8_fewrows_limit(std::getenv("STRATA_I8_FEWROWS"), dflt);
 }

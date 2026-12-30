@@ -7880,11 +7880,21 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
 #else
     const bool deferred = false;
 #endif
+#if defined(STRATA_GPU_VULKAN)
+    if (layer_cards.size() == (size_t) n_layers) {   // a layer split: each layer's experts are backed by the card that copies them
+        std::vector<std::pair<uint64_t, int>> ends;
+        for (int64_t l = 0; l < n_layers; ++l) ends.emplace_back(l + 1 < n_layers ? arena_off(l + 1, 0) : arena_bytes, layer_cards[(size_t) l]);
+        strata::gpu::vulkan::host_cards_next(ends);
+    }
+#endif
     PinnedArena* a = by_need ? new PinnedArena(arena_bytes + (uint64_t) blob, PinnedArena::ByNeed{}, need_ranges,
                                                max_pinned_bytes, shared_arena_file, pack_hash)
                    : deferred ? new PinnedArena(want + (uint64_t) blob, bounds, PinnedArena::Deferred{})
                               : new PinnedArena(want + (uint64_t) blob, bounds, max_pinned_bytes,
                                                 shared_arena_file, pack_hash);
+#if defined(STRATA_GPU_VULKAN)
+    strata::gpu::vulkan::host_cards_next({});
+#endif
     if (!a->valid()) {
         const std::string why = a->note;
         delete a;

@@ -45,7 +45,7 @@ constexpr int HV = (int) strata::core::kCompiledGeometry.ssm_v_heads;         //
 constexpr int S = (int) strata::core::kCompiledGeometry.ssm_state_size;       // 128 (the head width)
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
@@ -118,12 +118,13 @@ int g_gdn_chunked_force = -1;   // vk_prefill_gdn_test: 0 / 1 in place of the va
 namespace {
 bool chunked_on(int64_t T) {
     static const int env_v = [] { const char* e = std::getenv("STRATA_GDN_CHUNKED"); return e == nullptr || e[0] == '\0' ? -1 : std::atoi(e); }();
-    static const bool by_default = (std::string_view(strata::core::kGeometryName) == "q4_lite" ||
-                                    std::string_view(strata::core::kGeometryName) == "flash_next") &&
-                                   device_has_coopmat(false, true);
+    static const bool measured = std::string_view(strata::core::kGeometryName) == "q4_lite" ||
+                                 std::string_view(strata::core::kGeometryName) == "flash_next";
+    const bool by_default = measured && device_has_coopmat(false, true);
     const int env = g_gdn_chunked_force >= 0 ? g_gdn_chunked_force : env_v;
     if ((env < 0 ? !by_default : env == 0) || T < 64) return false;
-    static const bool ok = [] {
+    static PerCardOnce<bool> per_card;
+    return per_card.get([] {
         for (int i = 0; i < shader_count(); ++i)
             if (std::strcmp(shader_info(i).name, "gdn_chunk") == 0) {
                 std::string err;
@@ -132,8 +133,7 @@ bool chunked_on(int64_t T) {
                 return false;
             }
         return false;
-    }();
-    return ok;
+    });
 }
 
 }  // namespace
@@ -291,7 +291,8 @@ int g_gdn_fuse_force = -1;   // vk_prefill_gdn_test: 0 / 1 in place of the varia
 namespace {
 // 8 (RDNA4) or 16 (RDNA3): the element orders gdn_w12.comp assumes, checked against cm_probe's maps; 0 otherwise
 int w12_layout() {
-    static const int bl = [] {
+    static PerCardOnce<int> per_card;
+    return per_card.get([] {
         using strata::kernels::coopmat_layout;
         if (!device_has_coopmat(false, true) || !coopmat_layout().ok || coopmat_layout().elems != 8) return 0;
         const int b = strata::kernels::coopmat_b_layout();
@@ -303,8 +304,7 @@ int w12_layout() {
                 if ((rc & 15u) != (l & 15u) || (rc >> 4) != (b == 8 ? 8u * (l >> 4) + i : 2u * i + (l >> 4))) return 0;
             }
         return b;
-    }();
-    return bl;
+    });
 }
 // On by default for q4_lite, where it was measured faster (2026-12-22, Qwen4-35B-A3B Compact, gdn conv+gates plus
 // gdn recurrence of the second 16K prompt): RX 9070 XT 243 -> 143 ms, RX 7900 XTX 234 -> 183 ms.  flash_next shares the

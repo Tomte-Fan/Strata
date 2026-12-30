@@ -56,9 +56,10 @@ bool run_probe(int mode, const void* a, size_t ab_bytes, const void* b, void* ou
 }  // namespace
 
 const CoopmatLayout& coopmat_layout() {
-    static CoopmatLayout L;
-    static std::once_flag once;
-    std::call_once(once, [] {
+    static PerCard<CoopmatLayout> layouts;
+    static PerCard<std::once_flag> once;
+    CoopmatLayout& L = layouts.here();
+    std::call_once(once.here(), [&L] {
         float m[257] = {};
         if (!run_probe(0, nullptr, 0, nullptr, m, sizeof m)) return;
         const int elems = int(m[256]);
@@ -116,13 +117,13 @@ int operand_layout(int mode) {
 }  // namespace
 
 int coopmat_b_layout() {
-    static const int kind = operand_layout(3);
-    return kind;
+    static PerCardOnce<int> kind;
+    return kind.get([] { return operand_layout(3); });
 }
 
 int coopmat_a_layout() {
-    static const int kind = operand_layout(4);
-    return kind;
+    static PerCardOnce<int> kind;
+    return kind.get([] { return operand_layout(4); });
 }
 
 bool coopmat_product_s8(const int8_t a[256], const int8_t b[256], int32_t c[256]) {

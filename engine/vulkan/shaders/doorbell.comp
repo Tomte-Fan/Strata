@@ -6,6 +6,7 @@
 //   mode 2  doorbell_publish_res      the same publish, but the payload is copied only when an expert the router
 //                                     chose is NOT resident in VRAM (the residency table says so): a resident
 //                                     expert is computed on the GPU, so the CPU pool does not need its input
+//   mode 3  handoff_publish's flag    the word set to 1, unless the test word at binding 3 is nonzero (has_w)
 //
 // THE DESTINATIONS ARE MAPPED PINNED HOST MEMORY, so they are BINDINGS, not push-constant device addresses:
 // this runtime folds a host import's shadow buffer into a descriptor (`copy_*_mapped.comp`'s route), while
@@ -81,6 +82,10 @@ void main() {
     }
     if (t == 0u) {
         memoryBarrierBuffer();
+        if (pc.mode == 3) {
+            if (pc.has_w == 0 || bids.v[0] == 0) bseq.v[0] = 1u;
+            return;
+        }
         bseq.v[0] = bseq.v[0] + 1u;
     }
 }
