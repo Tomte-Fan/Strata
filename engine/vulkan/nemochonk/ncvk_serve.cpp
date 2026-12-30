@@ -3,6 +3,9 @@
 
 #include "ncvk_mtp.hpp"
 #include "ncvk_spec.hpp"
+#include "ncvk_vision.hpp"
+#include "ncx_vision.hpp"
+#include "ncx_vision_cpu.hpp"
 #include "../nc_sampling.hpp"   // nc_random_seed: a request with no seed= gets a fresh one, as the CUDA / HIP / Metal engines (upstream c2d9fb78b)
 
 #include <algorithm>
@@ -18,8 +21,43 @@ namespace ncvk {
 
 namespace {
 
+// one picture of a request: what its file holds (the same tokens with another picture are another prompt) and its [IMG] tokens
+struct ImgSig {
+    uint64_t hash = 0, bytes = 0;
+    size_t n_tokens = 0;
+    bool same_file(const ImgSig& o) const { return hash == o.hash && bytes == o.bytes; }
+};
+
+bool hash_file(const std::string& path, ImgSig& s) {  // FNV-1a, as ncx_serve.inc
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    s.hash = 14695981039346656037ull;
+    s.bytes = 0;
+    std::vector<uint8_t> buf(1 << 16);
+    size_t n;
+    while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+        s.bytes += n;
+        for (size_t i = 0; i < n; ++i) { s.hash ^= buf[i]; s.hash *= 1099511628211ull; }
+    }
+    const bool ok = !std::ferror(f);
+    std::fclose(f);
+    return ok;
+}
+
+std::string pct_decode(const std::string& s) {
+    std::string o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && std::isxdigit(static_cast<unsigned char>(s[i + 1])) && std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            o.push_back(static_cast<char>(std::strtol(s.substr(i + 1, 2).c_str(), nullptr, 16)));
+            i += 2;
+        } else o.push_back(s[i]);
+    }
+    return o;
+}
+
 struct Ckpt {
     std::vector<int> toks;      // tokens covered by the state (size == past)
+    std::vector<ImgSig> imgs;   // the pictures whose [IMG] tokens lie in toks (whole pictures only)
     std::vector<float> blob;    // per GDP layer: ssm state, conv tails
     uint64_t used = 0;
     // (a drafting server) the DMTP-5 drafter's state at the same position: its window (INT8 K / V and scales, 4.2 MiB at W = 8192), its
@@ -216,9 +254,36 @@ int run_serve(Engine& e, const ServeOpts& so) {
     const bool serve_mtp = serve_spec && e.mtp && e.mtp->loaded;
     if (e.o.spec && !serve_spec)
         std::fprintf(stderr, "[ncvk] serve: drafting off: the verify window is exact only when every expert is in VRAM or pinned RAM (more --ram-gib)\n");
-    std::printf("INFO engine=ncvk-serve-0 arch=nemochonk backend=vulkan gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=0 prefix_cache=%d\n",
+    // the picture reader: on the card (ncvk_vision.hpp), and on the processor with --vision-mode cpu, for a picture the card's prompt buffers
+    // do not hold, or on a card without the prompt's fast products; the processor's copy is loaded when it is first needed
+    std::unique_ptr<NcxVision> vis_cpu;
+    std::unique_ptr<VisionGpu> vis_gpu;
+    const bool vis = !so.vision.empty();
+    auto load_cpu = [&](std::string& err) {
+        if (vis_cpu) return true;
+        const double tv = now_s();
+        std::unique_ptr<NcxVision> p(new NcxVision());
+        if (!p->load(so.vision, false, err)) return false;
+        vis_cpu = std::move(p);
+        std::fprintf(stderr, "[ncvk] picture reader on the processor (%s): %.2f GiB of RAM, loaded in %.1f s\n", ncx_vision_cpu_isa(), vis_cpu->ram_bytes() / 1073741824.0, now_s() - tv);
+        return true;
+    };
+    if (vis) {
+        std::string err;
+        if (!so.vision_cpu) {
+            const double tv = now_s();
+            vis_gpu.reset(new VisionGpu(e));
+            if (!vis_gpu->load(so.vision, err)) { std::fprintf(stderr, "[ncvk] --vision: %s\n", err.c_str()); return 1; }
+            if (vis_gpu->max_patches() <= 0) vis_gpu.reset();
+            else std::fprintf(stderr, "[ncvk] picture reader on the card: %.2f GiB of pinned RAM, pictures of up to %d tokens, loaded in %.1f s\n",
+                              vis_gpu->ram_bytes() / 1073741824.0, vis_gpu->max_patches() / 4, now_s() - tv);
+        }
+        if (!vis_gpu && !load_cpu(err)) { std::fprintf(stderr, "[ncvk] --vision: %s\n", err.c_str()); return 1; }
+    }
+    static const bool vis_check = std::getenv("NCVK_VISION_CHECK") != nullptr;  // (a test) both readers on every picture, their rows compared
+    std::printf("INFO engine=ncvk-serve-0 arch=nemochonk backend=vulkan gpus=1 blocks=44 vocab=%d chunk=%d vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d prefix_cache=%d\n",
                 V, tmax, e.n_resident, static_cast<int>(e.ents.size()), e.n_resident, static_cast<int>(e.ents.size()), static_cast<int>(e.ram_bytes >> 20), serve_mtp ? 1 : 0,
-                so.prefix_cache ? 1 : 0);
+                vis ? 1 : 0, so.prefix_cache ? 1 : 0);
     std::printf("READY %d stop\n", e.o.max_ctx);
     std::fflush(stdout);
 
@@ -228,6 +293,20 @@ int run_serve(Engine& e, const ServeOpts& so) {
     e.reset();
     float* const row = e.halloc<float>(static_cast<size_t>(V) * Engine::kHistSlots);  // pinned: the sampled rows on the host
     if (!row) throw std::runtime_error("pinned logits rows: allocation failed");
+    std::vector<ImgSig> live_imgs;  // the pictures of `live`, in order
+    // the pictures inside the first n tokens of `live`; false when n cuts one in two (no checkpoint there)
+    auto imgs_at = [&](size_t n, std::vector<ImgSig>& out) {
+        out.clear();
+        if (live_imgs.empty()) return true;
+        size_t c = static_cast<size_t>(std::count(live.begin(), live.begin() + static_cast<long>(n), static_cast<int>(Engine::kImgToken)));
+        for (const auto& im : live_imgs) {
+            if (c == 0) break;
+            if (c < im.n_tokens) return false;
+            c -= im.n_tokens;
+            out.push_back(im);
+        }
+        return true;
+    };
     auto prune = [&]() {
         for (size_t i = 0; i < cks.size();) {
             if (lcp(cks[i].toks, live, cks[i].toks.size()) < cks[i].toks.size()) cks.erase(cks.begin() + static_cast<long>(i)); else ++i;
@@ -245,6 +324,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 return;
             }
         }
+        std::vector<ImgSig> c_imgs;
+        if (!imgs_at(static_cast<size_t>(e.past), c_imgs)) return;
         if (static_cast<int>(cks.size()) >= so.max_ckpts) {
             size_t v = 0;
             for (size_t i = 1; i < cks.size(); ++i) if (cks[i].used < cks[v].used) v = i;
@@ -252,6 +333,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
         }
         Ckpt c;
         c.toks.assign(live.begin(), live.begin() + e.past);
+        c.imgs = std::move(c_imgs);
         if (save_logits) { c.logits.resize(static_cast<size_t>(V)); e.q.memcpy(c.logits.data(), e.logits, static_cast<size_t>(V) * 4); }
         ckpt_save(e, c, save_mtp);
         c.used = ++clock;
@@ -281,7 +363,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             int top_k = 0;
             uint64_t seed = 0;
             bool has_seed = false;
-            bool prefill_only = false, has_img = false;
+            bool prefill_only = false;
+            std::vector<std::string> img_paths;
             std::string tok, csv;
             while (iss >> tok) {
                 const size_t eq = tok.find('=');
@@ -297,7 +380,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                     if (endp != v.c_str() && *endp == '\0') { seed = static_cast<uint64_t>(uv); has_seed = true; }
                 }
                 else if (k == "prefill") prefill_only = std::atoi(v.c_str()) != 0;
-                else if (k == "image") has_img = true;
+                else if (k == "image") img_paths.push_back(pct_decode(v));
                 // predict= (the client's predicted output, a draft source of the CUDA engine's verify loop) is not used: LOOK finds text the
                 // answer repeats from the prompt
             }
@@ -320,10 +403,27 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 for (int t : ids) if (t < 0 || t >= V) { bad = true; break; }
                 if (bad) { std::printf("ERR bad_token\n"); std::fflush(stdout); continue; }
             }
-            if (has_img) { std::printf("ERR images_not_enabled\n"); std::fflush(stdout); continue; }
+            if (!img_paths.empty() && !vis) { std::printf("ERR images_not_enabled (start with --vision PACK)\n"); std::fflush(stdout); continue; }
             if (static_cast<int>(ids.size()) >= e.o.max_ctx) { std::printf("ERR prompt_exceeds_ctx\n"); std::fflush(stdout); continue; }
             std::mt19937_64 rng(has_seed ? seed : strata::nemochonk::nc_random_seed());
             const long h0 = e.n_hit, m0 = e.n_miss;
+
+            std::vector<ImgSig> req_imgs(img_paths.size());
+            {
+                bool bad = false;
+                for (size_t i = 0; i < img_paths.size() && !bad; ++i) bad = !hash_file(img_paths[i], req_imgs[i]);
+                if (bad) { std::printf("ERR image_failed the picture's file cannot be read\n"); std::fflush(stdout); continue; }
+            }
+            // a checkpoint holds this request's pictures: its own are the request's first ones, and every [IMG] token of it belongs to one
+            auto imgs_ok = [&](const Ckpt& c) {
+                if (c.imgs.size() > req_imgs.size()) return false;
+                size_t n10 = 0;
+                for (size_t i = 0; i < c.imgs.size(); ++i) {
+                    if (!c.imgs[i].same_file(req_imgs[i])) return false;
+                    n10 += c.imgs[i].n_tokens;
+                }
+                return req_imgs.empty() || n10 == static_cast<size_t>(std::count(c.toks.begin(), c.toks.end(), static_cast<int>(Engine::kImgToken)));
+            };
 
             // this request drafts (on a drafting server: a greedy one, with NCVK_SPEC_SAMPLED=1 a sampled one too); with the DMTP-5 drafter: its window follows the prompt
             const bool spec_req = serve_spec && (temp <= 0.f || spec_sampled);
@@ -337,11 +437,68 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 for (auto& c : cks) {
                     const size_t pc = c.toks.size();
                     if (pc > ids.size() || (pc == ids.size() && (c.logits.empty() || mtp_req))) continue;
-                    if (lcp(c.toks, ids, pc) < pc) continue;
+                    if (lcp(c.toks, ids, pc) < pc || !imgs_ok(c)) continue;
                     if (!best || pc > best->toks.size()) best = &c;
                 }
             }
             const double t0 = now_s();
+            e.img_on = false;
+            if (!req_imgs.empty()) {  // read the pictures the checkpoint does not hold
+                const size_t skip = best ? best->imgs.size() : 0, from = best ? best->toks.size() : 0;
+                std::string err;
+                e.img_rows.clear();
+                for (size_t i = 0; i < skip; ++i) req_imgs[i].n_tokens = best->imgs[i].n_tokens;
+                size_t total = 0;
+                for (size_t i = skip; i < img_paths.size() && err.empty(); ++i) {
+                    try {
+                        std::vector<float> chw;
+                        std::vector<uint16_t> rows;
+                        int ih = 0, iw = 0, gh = 0, gw = 0;
+                        if (!ncx_load_image_rgb(img_paths[i], 0, 0, chw, &ih, &iw)) { err = "the picture cannot be read"; break; }
+                        const bool card = vis_gpu && ih / 14 * (iw / 14) <= vis_gpu->max_patches();
+                        double ms[4] = {0, 0, 0, 0};
+                        gh = ih / 28;
+                        gw = iw / 28;
+                        if (card ? !vis_gpu->encode(chw.data(), ih, iw, rows, ms, err) : !(load_cpu(err) && vis_cpu->encode(chw.data(), ih, iw, rows, gh, gw, err))) {
+                            if (err.empty()) err = "the encoder failed";
+                            break;
+                        }
+                        if (!card) std::copy(vis_cpu->last_ms, vis_cpu->last_ms + 4, ms);
+                        if (card && vis_check) {
+                            std::vector<uint16_t> want;
+                            if (!load_cpu(err) || !vis_cpu->encode(chw.data(), ih, iw, want, gh, gw, err)) break;
+                            double lo = 1, sum = 0;
+                            for (int t = 0; t < gh * gw; ++t) {
+                                double ab = 0, aa = 0, bb = 0;
+                                for (int d = 0; d < e.D; ++d) {
+                                    const double x = ncxv::bf16_to_f(rows[static_cast<size_t>(t) * e.D + d]), y = ncxv::bf16_to_f(want[static_cast<size_t>(t) * e.D + d]);
+                                    ab += x * y; aa += x * x; bb += y * y;
+                                }
+                                const double c = ab / std::sqrt(aa * bb);
+                                lo = std::min(lo, c);
+                                sum += c;
+                            }
+                            std::fprintf(stderr, "[ncvk] vision check: cosine to the processor's rows: mean %.6f, lowest %.6f; processor %.0f ms\n", sum / (gh * gw), lo, vis_cpu->last_ms[3]);
+                        }
+                        std::fprintf(stderr, "[ncvk] picture %dx%d: %d tokens, read on the %s in %.0f ms (patches %.0f, layers %.0f, adapter %.0f)\n", iw, ih, gh * gw,
+                                     card ? "card" : "processor", ms[3], ms[0], ms[1], ms[2]);
+                        req_imgs[i].n_tokens = static_cast<size_t>(gh) * gw;
+                        total += req_imgs[i].n_tokens;
+                        const size_t at = e.img_rows.size();
+                        e.img_rows.resize(at + rows.size());
+                        for (size_t j = 0; j < rows.size(); ++j) e.img_rows[at + j] = ncxv::bf16_to_f(rows[j]);
+                    } catch (const std::bad_alloc&) { err = "out_of_memory"; } catch (const std::exception& ex) { err = ex.what(); }
+                }
+                if (!err.empty()) { std::printf("ERR image_failed %s\n", err.c_str()); std::fflush(stdout); continue; }
+                const size_t n10 = static_cast<size_t>(std::count(ids.begin() + static_cast<long>(from), ids.end(), static_cast<int>(Engine::kImgToken)));
+                if (n10 != total || e.img_rows.size() != total * static_cast<size_t>(e.D)) {
+                    std::printf("ERR image_token_count %zu placeholders vs %zu image tokens\n", n10, total);
+                    std::fflush(stdout);
+                    continue;
+                }
+                e.img_next = 0;
+                e.img_on = total > 0;
+            }
             const bool mtp_resume = mtp_req && best && best->has_mtp;
             if (serve_spec) {  // (the GDP history and the drafter's weights: theirs, or lent to the expert cache: Engine::lg)
                 if (spec_req) {
@@ -371,6 +528,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 cks.clear();
             }
             live.insert(live.end(), ids.begin() + reused, ids.end());
+            live_imgs = std::move(req_imgs);
 
             // ---- prefill ----
             const int n = static_cast<int>(ids.size());
@@ -391,13 +549,29 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (ids[static_cast<size_t>(pt - 1)] == 34) --pt;
                 if (pt < n && pt > reused) pre_tail = pt;
             }
+            // NCVK_PP_WIN=N: up to N prompt rows run as verify windows of 8 rows, the decode step's products, not as a chunk (a chunk's expert
+            // tiles have room for 16-64 rows, and all its missed experts come before its last layer).  Off by default: the rows are the decode
+            // step's bits, not the chunk's, so an answer may differ.  A short turn after a kept prompt, ms for 8 / 20 / 32 / 48 / 64 new
+            // tokens, chunk -> windows, 2026-12-28: RX 7900 XTX 104 / 148 / 163 / 180 / 206 -> 43 / 83 / 117 / 168 / 241, RX 6900 XT
+            // 138 / 264 / 305 / 348 / 417 -> 76 / 164 / 278 / 370 / 540: 32 is a good N on both
+            static const int pp_win = std::getenv("NCVK_PP_WIN") ? std::atoi(std::getenv("NCVK_PP_WIN")) : 0;
             while (o < n) {
                 int T = std::min(tmax, n - o);
                 const int to4k = 4096 - (o % 4096);
                 if (to4k < T) T = to4k;
                 if (o < pre_tail && o + T > pre_tail) T = pre_tail - o;
                 e.pp_last = o + T == pre_tail;
-                if (o + T == n) e.forward(ids.data() + o, T, nullptr, 1);  // the last chunk also computes the logits of its last row
+                if (T <= pp_win && e.window_exact()) {
+                    // a few rows: verify windows (8 rows a window), which read and copy only what their rows use, not a chunk's 64-row products
+                    e.loan_take(Engine::kLoanHist);
+                    for (int k = 0; k < T;) {
+                        const int w = std::min(Engine::kHistSlots, T - k);
+                        e.verify(ids.data() + o + k, w);
+                        e.rollback(w - 1);  // (every row is kept)
+                        k += w;
+                        if (k == T && w > 1) e.q.memcpy(e.logits, e.logits + static_cast<size_t>(w - 1) * V, static_cast<size_t>(V) * 4);
+                    }
+                } else if (o + T == n) e.forward(ids.data() + o, T, nullptr, 1);  // the last chunk also computes the logits of its last row
                 else { e.prefill_chunk(ids.data() + o, T, false, 0); e.sync(); }
                 o += T;
                 if (o < n && (o % 4096 == 0 || o == pre_tail)) {
@@ -435,6 +609,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 continue;
             }
 
+            e.img_on = false;  // (a draft may hold the [IMG] id)
             // ---- decode ----
             auto pick = [&]() -> int {
                 if (temp <= 0.f) return e.next_token_greedy();

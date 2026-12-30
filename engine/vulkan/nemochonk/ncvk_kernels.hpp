@@ -124,6 +124,13 @@ void relu2(Stream q, float* x, size_t n);
 void scale_inplace(Stream q, float* a, size_t n, float s);
 void add_out(Stream q, float* o, const float* a, const float* b, size_t n);
 void add_inplace(Stream q, float* a, const float* b, size_t n);
+// the picture encoder (ncvk_vision_gpu.cpp): the 2D rotation of q or k [n][2048] in place (cs: (cos, sin) [position][64]), the attention of
+// every patch over all n, a = silu(a) * b, gelu (tanh form), the 2 x 2 patches of a merged row side by side ([nt][8192])
+void vis_rope(Stream q, float* t, const float* cs, int n, int wp);
+void vis_attn(Stream q, const float* qr, const float* k, const float* v, float* out, int n);
+void vis_swiglu(Stream q, float* a, const float* b, size_t n);
+void vis_gelu(Stream q, float* a, size_t n);
+void vis_unfold(Stream q, const float* x, float* out, int nt, int wp);
 void spread3(Stream q, const float* emb, float* st, int T, int D);
 void embed_rows(Stream q, int code, const uint8_t* W, const int32_t* ids, float* out, int T, int K);
 void gdp_conv(Stream q, const float* proj, int proj_stride, float* prev, const uint16_t* wc_bf16, float* co, int T, int C);

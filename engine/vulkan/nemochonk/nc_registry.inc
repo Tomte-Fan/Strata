@@ -181,3 +181,6 @@
     {"nc_g1q_m8_r1", "nc_gemv1q", nc_g1q_m8_r1_spv, sizeof(nc_g1q_m8_r1_spv), false, 32, 128},
     {"nc_g1q_m8_r2", "nc_gemv1q", nc_g1q_m8_r2_spv, sizeof(nc_g1q_m8_r2_spv), false, 32, 128},
     {"nc_g1q_m8_r4", "nc_gemv1q", nc_g1q_m8_r4_spv, sizeof(nc_g1q_m8_r4_spv), false, 32, 128},
+    {"nc_vis_el", "nc_vis_el", nc_vis_el_spv, sizeof(nc_vis_el_spv), false, 32, 256},
+    {"nc_vis_attn", "nc_vis_attn", nc_vis_attn_spv, sizeof(nc_vis_attn_spv), false, 32, 64},
+    {"nc_vis_attn_d2", "nc_vis_attn", nc_vis_attn_d2_spv, sizeof(nc_vis_attn_d2_spv), false, 32, 64},
