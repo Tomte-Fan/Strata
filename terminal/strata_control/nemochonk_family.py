@@ -259,6 +259,114 @@ METAL_EXE = "strata-nemochonk-metal"
 METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"  # legacy constant retained for backwards imports; Metal supports --vision (#11505, #12287)
 METAL_NO_DRAFTING_WORDS = "drafting is off (--mtp on turns it on; it needs the 1 GiB DMTP5 file)"
 METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
+#: The AMD Vulkan engine (engine/vulkan/nemochonk, `strata-nemochonk` added with `strata components add-build ... --backend vulkan`): the same --serve line protocol and flags as the HIP
+#: engine; it reads NO pictures yet (INFO images=0: serve answers a picture with a 400).  On it, a start plans no Vision shard.
+VULKAN_NO_PICTURES_WORDS = "pictures are not on the AMD Vulkan engine yet"
+#: ... and it drafts with DMTP-5 since engine/vulkan/nemochonk round 2 (vk0237/nc2, 2026-12-22): `--dmtp5 FILE`, the same DMTP5 shard as the HIP engine, turns on LOOK + DMTP-5 drafting for greedy
+#: requests (sampled requests decode plain).  Its verify windows give the plain decode's bits, so a drafted answer is the plain answer: the same tokens as plain decode on the RX 7900 XTX and the
+#: RX 6900 XT (12-22, dev md5, ident T=2..8 and server runs) and on the RX 9070 XT (round 1).  The HIP engine's drafting is not bit-identical; this one is.  The engine loads the drafter before it
+#: sizes its expert pool, so serve holds no drafter room beside it (nemochonk_kind.memory_args).
+#: `--mtp on` turns it on on any card with this engine; `--mtp off` (the app's Drafting Off) leaves it out.  ON BY DEFAULT only where it was measured faster, by this rule: agent and conversation
+#: turns faster AND no other phase more than 1 % slower than plain decode.  Server decode tok/s after the first token, plain -> --dmtp5, rig, 2026-12-22 (round-2 tester, averages of 2 and 3 runs):
+#:   RX 7900 XTX (gfx1100, 24 GB): chat 98.85 -> 100.6, sampled 94.1 -> 93.5 (-0.6 %), conversation 96.0 -> 171.4, regenerate 96.15 -> 151.5, stop-r 87.3 -> 112.4, stop-f 99.85 -> 98.9 (-0.9 %),
+#:     long prompt 93.1 -> 141.1: ON (a cold first prompt of a server run loses about 7 %).
+#:   RX 6900 XT (gfx1030): chat 58.8 -> 58.35, sampled 57.3 -> 56.7, conversation 56.5 -> 82.45, stop-f 59.15 -> 58.05 (-1.9 %): off by default (its DMTP-5 gate sits on its threshold).
+#:   RX 9070 XT (gfx1201): not measured in round 2 (round 1: greedy chat 68.6 -> 64.1): off by default.
+#: So the default is on for a gfx1100 card with 23 GiB or more (the RX 7900 XTX; the Radeon Pro W7800 / W7900 are the same chip with more memory and were not measured).
+#: And on for a 16 GB gfx1201 card (the RX 9070 XT) since 2026-12-29, when the engine copies missed experts over the copy queue.  Server, Compact, 32K context, tok/s, LOOK alone -> DMTP-5: greedy
+#: chat 77.4 -> 87.9 (3 and 11 runs), agent session 143.8 -> 150.3 (its median turn 198.0 -> 187.4), temperature 0.7 with sampled requests drafted (the engine's default with this drafter)
+#: chat 74.4 -> 80.9, code conversation 74.8 -> 83.2 (2 runs each).
+VULKAN_DRAFT_DEFAULT_CLASSES = (("gfx1100", 23.0, None), ("gfx1201", 15.0, 20.0))     # (chip, at least GiB, under GiB)
+VULKAN_DRAFT_DEFAULT_NAMES = (("7900 xtx", 23.0, None), ("9070 xt", 15.0, 20.0))         # a card named so, when its chip is not given
+VULKAN_DRAFTING_WORDS = "drafting (DMTP-5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
+VULKAN_DRAFTING_OFF_WORDS = "drafting (DMTP-5) is off by default on this card with the AMD Vulkan engine (--mtp on turns it on; it downloads a 1 GiB file)"
+
+
+def vulkan_default_dmtp5(card: dict | None, vram_gib: float | None = None) -> bool:
+    """Does a start on the AMD Vulkan engine draft with DMTP-5 when nothing is said: only on the card classes where it was measured faster (VULKAN_DRAFT_DEFAULT_*: a gfx1100 card with 24 GB,
+    the RX 7900 XTX, and a gfx1201 card with 16 GB, the RX 9070 XT).  A card that is not known, or whose memory is not, is off."""
+    if not isinstance(card, dict):
+        return False
+    name = str(card.get("name") or "").lower()
+    text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
+    rules = [c for c in VULKAN_DRAFT_DEFAULT_CLASSES if c[0] in text] or [c for c in VULKAN_DRAFT_DEFAULT_NAMES if c[0] in name]
+    vram = float(vram_gib) if vram_gib is not None else _card_vram(card)
+    return vram is not None and any(vram >= lo and (hi is None or vram < hi) for _word, lo, hi in rules)
+
+
+#: LOOK drafting alone (`--spec 1`: the engine drafts from earlier text of the conversation, its lookup, with no DMTP-5 head; no file, no download).  Lossless as --dmtp5: the verify windows
+#: give the plain decode's bits.  ON BY DEFAULT where it was measured faster than plain decode AND at least as fast as --dmtp5, so the 1 GiB DMTP5 file is not worth fetching there.  Server decode
+#: tok/s after the first token, engine 97a0aa37e, 2026-12-23 (chat t0 / t0.7 / conversation / regenerate / stop-f / long prompt):
+#:   RX 9070 XT (gfx1201, 16 GB): plain 70.3/70.3/67.9/69.2/71.5/68.2, --spec 1 74.3/74.2/109.1/98.9/75.9/88.3, --dmtp5 73.3/74.0/106.5/97.3/74.0/87.0: --spec 1 best on every phase but stop-r.
+#:   RX 6900 XT (gfx1030, 16 GB): plain 58.8/57.4/56.5/57.3/59.2/56.2, --spec 1 61.6/60.1/93.7/79.0/61.7/75.4, --dmtp5 61.7/60.0/93.0/78.6/61.8/75.4: the same, without the download.
+#:   RX 7900 XTX: --dmtp5 102.6/95.4/181-194/158/101/145 beats --spec 1 (100.4/94.2/168.8/143.4/99/133): it keeps DMTP-5 (vulkan_default_dmtp5).
+#: The RX 9070 XT drafts with DMTP-5 since 2026-12-29 (VULKAN_DRAFT_DEFAULT_CLASSES), with LOOK alone while its file is not here (serve/nemochonk_kind.look_args).
+#: The rule is the chip and its memory, as the DMTP-5 rule: a 16 GB gfx1030 card (Navi 21: the RX 6900 XT, also the RX 6800 /
+#: 6800 XT / 6950 XT).  On Linux a card often has no product name (setup names it by its chip, AMD_NAMES), so the chip is what a start can tell apart.  Other cards (the RX 7900 XT, RX 7800 XT,
+#: RX 9060 XT, AI PRO R9700 ...) were not measured: they keep today's rule (plain unless `--mtp on`).
+VULKAN_LOOK_DEFAULT_CLASSES = (("gfx1030", 15.0, 20.0),)     # (chip, at least GiB, under GiB)
+VULKAN_LOOK_DEFAULT_NAMES = ("6900 xt",)                                     # a card named so, when its chip is not given
+VULKAN_LOOK_FLAG = ["--spec", "1"]
+#: The run config's key: LOOK drafting is on for this start (setup and `strata launch` write it on such a card when drafting is not turned off and no DMTP5 shard drafts).  serve makes
+#: VULKAN_LOOK_FLAG from it at every start on the AMD Vulkan engine only (serve/nemochonk_kind.look_args); the app's Off ("mtp": false) wins.  Other engines never read it.
+LOOK_CONFIG_KEY = "nemochonk_look"
+VULKAN_LOOK_WORDS = ("lookup drafting is on by default on this card with the AMD Vulkan engine: no download, the answers stay the same "
+                     "(--mtp on adds DMTP-5 and downloads a 1 GiB file; --mtp off turns drafting off)")
+VULKAN_DRAFTING_SAID_OFF_WORDS = "drafting is off (--mtp on turns it on)"
+#: The person's own drafting word for a pack on the AMD Vulkan engine: "on" or "off" (`--mtp on|off` to setup or `strata launch`); no key: nothing was said.  With nothing said, the drafting of
+#: a start follows the card it runs on (vulkan_start_drafting), not the card setup ran on: on a computer with an RX 7900 XTX and an RX 6900 XT, a pack set up on the XTX (DMTP-5) and started
+#: on the 6900 drafts with LOOK alone, and the other way round.  Written only on the AMD Vulkan engine; other engines never read it.
+VULKAN_DRAFTING_SAID_KEY = "nemochonk_drafting_said"
+
+
+def vulkan_start_drafting(card: dict | None, vram_gib: float | None = None, said: str | None = None) -> str | None:
+    """The drafting of one start on the AMD Vulkan engine: "dmtp5" (the DMTP5 shard, with LOOK), "look" (`--spec 1` alone) or "off".  The person's word wins (`said`: "on" -> "dmtp5",
+    "off" -> "off"); with nothing said the card of the start decides (vulkan_default_dmtp5, vulkan_default_look).  None when the card is not known: the run config stays as it is."""
+    if said == "on":
+        return "dmtp5"
+    if said == "off":
+        return "off"
+    if not isinstance(card, dict):
+        return None
+    if vulkan_default_dmtp5(card, vram_gib):
+        return "dmtp5"
+    return "look" if vulkan_default_look(card, vram_gib) else "off"
+
+
+def vulkan_default_look(card: dict | None, vram_gib: float | None = None) -> bool:
+    """Does a start on the AMD Vulkan engine draft with LOOK alone (`--spec 1`) when nothing is said: only on the card classes where it was measured best (VULKAN_LOOK_DEFAULT_*: a 16 GB
+    gfx1030 card, the RX 6900 XT).  Never on a card where DMTP-5 is the default (vulkan_default_dmtp5).  A card that is not known is off."""
+    if not isinstance(card, dict) or vulkan_default_dmtp5(card, vram_gib):
+        return False
+    name = str(card.get("name") or "").lower()
+    text = " ".join(str(card.get(k) or "") for k in ("arch", "gfx", "gpu_arch", "name")).lower()
+    vram = float(vram_gib) if vram_gib is not None else _card_vram(card)
+    classes = [c for c in VULKAN_LOOK_DEFAULT_CLASSES if c[0] in text]
+    if classes:
+        return vram is not None and any(lo <= vram < hi for _gfx, lo, hi in classes)
+    if "gfx" in text:
+        return False                                  # another chip
+    return any(n in name for n in VULKAN_LOOK_DEFAULT_NAMES) and (vram is None or any(lo <= vram < hi for _gfx, lo, hi in VULKAN_LOOK_DEFAULT_CLASSES))
+
+
+def vulkan_engine(components=None) -> bool:
+    """Is the NemoChonk engine in use here the AMD Vulkan engine?  The package a start resolves: the chosen one (the pin; add-build pins it), else the newest released one (a local build is
+    used only when chosen).  False when none is installed; never raises (as qwen4_family.vulkan_engine)."""
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return False
+        pin = ec.pinned_folder(shape_engine.root(SHAPE, components))
+        picked = next((item for item in have if item.root.name == pin), None) if pin else None
+        if picked is None:
+            released = [item for item in have if not item.local]
+            if not released:
+                return False
+            picked = released[-1]
+        return str(picked.backend or "").lower() == "vulkan"
+    except Exception:                                        # noqa: BLE001
+        return False
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
 #: offer NemoChonk on a computer only where its backend is True here; anywhere else the model is listed as "no engine here yet", never recommended, never downloaded.  rc0235 flips a value from the frozen
 #: notes (one edit); STRATA_NEMOCHONK_BACKENDS=all (or a list: cuda,hip) lifts it for a developer's run and for tests.
