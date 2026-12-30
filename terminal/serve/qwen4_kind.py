@@ -141,6 +141,33 @@ def draft_layer_off(cfg: dict) -> bool:
     return str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
 
 
+def vulkan_auto_dflash2(cfg: dict, exe=None) -> bool:
+    """Is this Qwen4 start's drafter Auto, on the AMD Vulkan engine where Auto is DFlash2 (drafting.qwen4_vulkan_auto)?  The draft layer's mode word is Auto (MTP_MODE_KEY "auto": `--drafting off` removes it,
+    `--drafting mtp` makes it "on") and the drafting word is setup's placeholder "off" or "auto".  `exe`: the engine program that starts (its folder says its family).  False on every other engine; never raises."""
+    try:
+        from strata_control import drafting, qwen4_family
+        if not is_qwen4(cfg) or draft_layer_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() != "auto":
+            return False
+        if str(cfg.get("drafting") or "off").strip().lower() not in ("off", "auto"):
+            return False
+        backend, archs = drafting.hardware_for(cfg.get("backend"))
+        return drafting.qwen4_vulkan_auto(backend, archs, exe)
+    except Exception:                                                   # noqa: BLE001
+        return False
+
+
+def written_spec(cfg: dict) -> str | None:
+    """The --spec value setup wrote into this run config: the one in "args_written" (#6203), else the draft layer's window ("qwen4_mtp_spec"); None when neither says.  Never raises."""
+    try:
+        written = [str(a) for a in ((cfg or {}).get("args_written") or [])]
+        if "--spec" in written[:-1]:
+            return written[written.index("--spec") + 1]
+        spec = (cfg or {}).get("qwen4_mtp_spec")
+        return str(int(spec)) if spec is not None else None
+    except Exception:                                                   # noqa: BLE001
+        return None
+
+
 def mmproj_gone(cfg: dict) -> bool:
     """The run config's picture file (the "vision" section's mmproj) is named but not on the disk."""
     section = (cfg or {}).get("vision")
@@ -319,6 +346,9 @@ def amd_main_cpu_reader(cfg: dict, announce: bool = False) -> dict:
     exe_str = str(vis.get("exe") or "")
     exe_stem = Path(exe_str).stem.lower() if exe_str else ""
     if exe_stem.endswith("strata-vision-hip"):
+        return cfg
+    from strata_control import vision_reader
+    if vision_reader.is_amd_reader(exe_str):              # the AMD Vulkan engine's own reader on the card (strata-vision-vulkan): a GPU reader, kept as setup wrote it
         return cfg
     new = {k: v for k, v in vis.items() if k not in ("gpu", "cpu_exe", "elastic")}
     new["exe"] = qwen4_family.cpu_reader_of(vis.get("exe"))
