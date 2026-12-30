@@ -1791,6 +1791,18 @@ def saved_launch_word(name: str) -> str | None:
         return None
 
 
+def saved_by_another_model(name: str, s: S.LaunchSettings) -> bool:
+    """Does the saved launch `name` belong to another model than the one `s` starts?  A launch is named from the model's build and the context alone (Qwen4 Compact and NemoChonk
+    Compact at 32K are both `compact-32k`), so its Drafting word may be the other model's: launch/<name>.choices.json says whose it is.  No such file, or one that cannot be read: not known, False."""
+    try:
+        was = read_config(launch_dir(create=False) / f"{name}.choices.json")
+    except Exception:                                        # noqa: BLE001 - not known
+        return False
+    if not isinstance(was, dict) or not was.get("family") or not s.family:
+        return False
+    return str(was["family"]).lower() != str(s.family).lower()
+
+
 # ----------------------------------------------------------------------------------------------- the runner
 
 
@@ -5125,7 +5137,7 @@ class Runner:
         config holds a Drafting choice of its own (the app's Models screen). Off is only ever the person's choice, and a chosen Off holds: where setup does not run
         again the Off was only in that file, and the next start ran Auto's drafter (0.2.14 real-use run, Strix T6)."""
         s = self.s
-        if s.drafting is not None:
+        if s.drafting is not None or saved_by_another_model(self.name, s):
             return
         try:
             from strata_control import drafting
@@ -5154,7 +5166,7 @@ class Runner:
         card, with its note). Not carried over: when the model's installed config holds a Drafting choice of its own (the app's Models screen, a later choice)
         or has its draft layer switched off with no choice (also later than the launch's word), and for a model with no Drafting choice."""
         s = self.s
-        if s.drafting is not None:
+        if s.drafting is not None or saved_by_another_model(self.name, s):
             return
         try:
             from strata_control import drafting
