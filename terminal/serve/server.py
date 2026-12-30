@@ -7109,6 +7109,22 @@ class Service:
             exe=str(exe) if exe else None,
         )
 
+    def _serves_unproven(self, unproven: dict | None) -> bool:
+        """True when the engine this Service runs is the package the `unproven` record names. A person can have chosen another
+        one meanwhile (`strata components use`, an engine of their own from add-build): its crash says nothing about the unproven
+        package and must not switch them to `engine.previous`, and its long answers do not prove that package either."""
+        if not unproven:
+            return False
+        eng = getattr(self, "engine", None)
+        exe = getattr(eng, "exe", None)
+        if not exe:
+            spawn = getattr(eng, "spawn", None)
+            exe = spawn[0] if isinstance(spawn, tuple) and len(spawn) >= 1 else None
+        if not isinstance(exe, (str, os.PathLike)):
+            return True                                     # not known: as before
+        pkg = Path(exe).parent
+        return pkg.parent.name.lower() != "engine" or pkg.name == unproven.get("folder")
+
     def _maybe_rollback_unproven_shape(self, why: str) -> dict | None:
         """N8 (#10724/#11502/#12278): if an unproven shape engine dies before completing a >2-chunk prompt
         (and NOT due to OOM), roll back automatically to engine.previous and point spawn + library env at the previous folder."""
@@ -7119,7 +7135,7 @@ class Service:
             from strata_control import engine_component as ec, shape_engine
         except Exception:  # noqa: BLE001
             return None
-        if shape_engine.unproven_info(shape) is None:
+        if not self._serves_unproven(shape_engine.unproven_info(shape)):
             return None
         res = shape_engine.rollback_unproven(shape, reason=why, oom=is_oom_error(why))
         if not res.get("rolled_back"):
@@ -7156,7 +7172,7 @@ class Service:
             from strata_control import shape_engine
         except Exception:  # noqa: BLE001
             return False
-        if shape_engine.unproven_info(shape) is None:
+        if not self._serves_unproven(shape_engine.unproven_info(shape)):
             return False
         chunk = 4096
         info = getattr(self.engine, "info", None) or {}
