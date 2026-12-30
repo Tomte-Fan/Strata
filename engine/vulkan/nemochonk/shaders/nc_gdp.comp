@@ -6,12 +6,22 @@
 //   4 prep, T > 1: the vectors of every token (one cluster each)       5 beta / decay of every token, one thread per (t, 72)
 //   6 scan: the row-decoupled recurrence, one cluster per (head, v-row) over all T tokens, the state row in registers
 //   7 post: u[t][h*64+v] = rms64(out[t][h][:] * silu(z)) * o_norm, z = proj[t][16896 + h*64 + v]
+// GHIST 1 (the nc_gdp_h pipeline: a verify window that can be rolled back) adds the state after every token to a history (`hist`):
+//   8 conv of T tokens, one thread a channel stepping through the tokens with mode 0's sum (so token t's output equals a decode step's),
+//     prev_hist[t] = the 3 conv rows after token t, and prev = the rows after the last token
+//   6 the scan also stores S after token t into S_hist[t] (the same arithmetic as without the history)
 #version 460
 #include "nc_common.glsl"
 layout(local_size_x = 64) in;
+#ifndef GHIST
+#define GHIST 0
+#endif
 layout(push_constant) uniform P {
     uint64_t proj, prev, wc, co, Alog, dtb, qn, kn, beta, decay, S, out_;
     int T, C, proj_stride, mode;
+#if GHIST
+    uint64_t hist;
+#endif
 } p;
 
 float silu(float a) { return a / (1.0 + exp(-a)); }
@@ -122,8 +132,34 @@ void main() {
             for (int e = 0; e < 8; ++e) o += s[e] * F32(qt).v[l + 16 * e];
             o = NC_RED16(o);
             if (l == 0) F32(p.out_).v[(t * 24 + hh) * 64 + v] = o;
+#if GHIST
+            const uint64_t Sh = p.hist + (uint64_t(t) * (24u * 64u * 128u) + uint64_t(row) * 128u) * 4u;
+            for (int e = 0; e < 8; ++e) F32(Sh).v[l + 16 * e] = s[e];
+#endif
         }
         for (int e = 0; e < 8; ++e) F32(Sr).v[l + 16 * e] = s[e];
+#if GHIST
+    } else if (mode == 8) {
+        for (uint c = gid; c < uint(C); c += nthr) {
+            float p0 = F32(p.prev).v[c], p1 = F32(p.prev).v[uint(C) + c], p2 = F32(p.prev).v[2u * uint(C) + c];
+            const uint64_t w = p.wc + uint64_t(c) * 8u;
+            for (int t = 0; t < T; ++t) {
+                const float x = F32(p.proj).v[uint(t) * uint(ps) + c];
+                const float acc = p0 * bf16f(u16_at(w)) + p1 * bf16f(u16_at(w + 2u)) + p2 * bf16f(u16_at(w + 4u)) + x * bf16f(u16_at(w + 6u));
+                F32(p.co).v[uint(t) * uint(C) + c] = silu(acc);
+                p0 = p1;
+                p1 = p2;
+                p2 = x;
+                const uint64_t ph = p.hist + uint64_t(t) * 3u * uint64_t(C) * 4u;
+                F32(ph).v[c] = p0;
+                F32(ph).v[uint(C) + c] = p1;
+                F32(ph).v[2u * uint(C) + c] = p2;
+            }
+            F32(p.prev).v[c] = p0;
+            F32(p.prev).v[uint(C) + c] = p1;
+            F32(p.prev).v[2u * uint(C) + c] = p2;
+        }
+#endif
     } else {
         const uint v = gid >> 4;
         if (v >= uint(T) * 24u) return;

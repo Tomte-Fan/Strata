@@ -1,0 +1,45 @@
+// nc_g1rot.comp - the rotation that nc_gemv1.comp (GFWHT 1) does in shared memory before its product, over the rows of a verify window, in
+// place in global memory: X[m] = FWHT-128 of the 128-blocks of [relu2](X[m]) (GRELU 1: relu2 first).  The code is nc_gemv1.comp's, line for
+// line: the compiler then forms the same operations from the loads to the stored values (it fuses relu2's square into the first butterfly
+// there; a separate relu2 pass and nc_fwht.comp round in between and give other bits).  Then nc_gemv1m.comp's product of the rotated rows
+// equals the decode step's fused product bit for bit.  Work-group (x, m): 8 blocks of row m, one 16-lane cluster a block (K <= 4096).
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 128) in;
+#ifndef GRELU
+#define GRELU 0
+#endif
+layout(push_constant) uniform P {
+    uint64_t X;
+    int K, pad;
+} p;
+
+void main() {
+    const uint K = uint(p.K);
+    const uint64_t X = p.X + uint64_t(gl_WorkGroupID.y) * uint64_t(K) * 4u;
+    const uint tid = gl_LocalInvocationID.x, cl = tid & 15u;
+    const uint b = gl_WorkGroupID.x * (gl_WorkGroupSize.x >> 4u) + (tid >> 4u);
+    if (b >= (K >> 7u)) return;   // (a whole 16-lane cluster: its shuffles stay inside it)
+    float v[8];
+    const uint64_t src = X + uint64_t((b * 128u + cl * 8u) * 4u);
+    const vec4 a = F32x4(src).v[0], c = F32x4(src).v[1];
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = c.x; v[5] = c.y; v[6] = c.z; v[7] = c.w;
+#if GRELU
+    [[unroll]] for (int e = 0; e < 8; ++e) v[e] = relu2_clamped(v[e]);
+#endif
+    [[unroll]] for (int s = 1; s < 8; s <<= 1) {
+        [[unroll]] for (int e = 0; e < 8; ++e) {
+            if ((e & s) == 0) { const float x0 = v[e], x1 = v[e + s]; v[e] = x0 + x1; v[e + s] = x0 - x1; }
+        }
+    }
+    [[unroll]] for (uint s = 1u; s < 16u; s <<= 1u) {
+        const bool hi = (cl & s) != 0u;
+        [[unroll]] for (int e = 0; e < 8; ++e) {
+            const float o = subgroupShuffleXor(v[e], s);
+            v[e] = hi ? (o - v[e]) : (v[e] + o);
+        }
+    }
+    [[unroll]] for (int e = 0; e < 8; ++e) v[e] *= 0.08838834764831845;
+    F32x4(src).v[0] = vec4(v[0], v[1], v[2], v[3]);
+    F32x4(src).v[1] = vec4(v[4], v[5], v[6], v[7]);
+}

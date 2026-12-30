@@ -1,0 +1,84 @@
+// nc_gemv1q.comp - (a LOSSY verify window, NCVK_WIN_LOSSY=1 / --dmtp5-lossy) a window's S8R trunk product over its GM rows in one pass with
+// int8 activations: Y[m][n] = sum over the runs of 16 of W[n] . X[m] as dot4 of int8 W and the int8 run of X[m] (nc_q8x.comp), times
+// W's group scale and the run's scale.  The weights are read once for the GM rows; the activations are a quarter of the bytes and four
+// products an instruction (v_dot4_i32_i8).  NOT the decode step's arithmetic (nc_gemv1.comp sums fp32 products in its own order): a lossy
+// window's rows are close to the plain steps' but not the same bits, so drafting with it does not keep the plain answer.
+//   W: int8 [N][K] then fp16 scales [N][K/64]; Q: int8 [GM][K]; S: fp32 [GM][K/16]; Y [GM][N].  K % 512 == 0.
+// A subgroup makes GR consecutive rows n (a step's activations are read once for the GR rows); 4 subgroups a workgroup.
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#include "nc_common.glsl"
+layout(local_size_x = 128) in;
+#ifndef GM
+#define GM 2
+#endif
+#ifndef GR
+#define GR 1
+#endif
+#ifndef GU
+#define GU (GR >= 4 ? 1 : 4 / GR)
+#endif
+layout(push_constant) uniform P {
+    uint64_t W, Q, S, Y;
+    int N, K;
+} p;
+
+int dot16(uvec4 a, uvec4 b) {
+    int d = dotPacked4x8EXT(int(a.x), int(b.x));
+    d = dotPacked4x8AccSatEXT(int(a.y), int(b.y), d);
+    d = dotPacked4x8AccSatEXT(int(a.z), int(b.z), d);
+    return dotPacked4x8AccSatEXT(int(a.w), int(b.w), d);
+}
+
+void main() {
+    const uint l = gl_SubgroupInvocationID;
+    const uint K = uint(p.K), N = uint(p.N);
+    const uint n0 = (gl_WorkGroupID.x * (gl_WorkGroupSize.x / 32u) + gl_SubgroupID) * uint(GR);
+    if (n0 >= N) return;
+    uint nr[GR];   // the rows' indexes (a row past N reads row N - 1 and is not stored)
+    [[unroll]] for (int r = 0; r < GR; ++r) nr[r] = min(n0 + uint(r), N - 1u);
+    const uint ns = K / 512u;
+    float acc[GR * GM];
+    [[unroll]] for (int i = 0; i < GR * GM; ++i) acc[i] = 0.0;
+    const uint64_t scb = p.W + uint64_t(N) * uint64_t(K);
+    uint s = 0u;
+    for (; s + uint(GU) <= ns; s += uint(GU)) {
+        uvec4 wv[GU * GR];
+        float sv[GU * GR];
+        [[unroll]] for (int u = 0; u < GU; ++u) {
+            const uint k = (s + uint(u)) * 512u + l * 16u;
+            [[unroll]] for (int r = 0; r < GR; ++r) {
+                wv[u * GR + r] = U32x4(p.W + uint64_t(nr[r] * K + k)).v[0];
+                sv[u * GR + r] = float(F16(scb + uint64_t((nr[r] * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
+            }
+        }
+        [[unroll]] for (int u = 0; u < GU; ++u) {
+            const uint k = (s + uint(u)) * 512u + l * 16u;
+            [[unroll]] for (int m = 0; m < GM; ++m) {
+                const uvec4 xq = U32x4(p.Q).v[(uint(m) * K + k) >> 4u];
+                const float xs = F32(p.S).v[(uint(m) * K + k) >> 4u];
+                [[unroll]] for (int r = 0; r < GR; ++r) acc[r * GM + m] += float(dot16(wv[u * GR + r], xq)) * (sv[u * GR + r] * xs);
+            }
+        }
+    }
+    for (; s < ns; ++s) {
+        const uint k = s * 512u + l * 16u;
+        uvec4 w[GR];
+        float sc[GR];
+        [[unroll]] for (int r = 0; r < GR; ++r) {
+            w[r] = U32x4(p.W + uint64_t(nr[r] * K + k)).v[0];
+            sc[r] = float(F16(scb + uint64_t((nr[r] * (K >> 6u) + (k >> 6u)) * 2u)).v[0]);
+        }
+        [[unroll]] for (int m = 0; m < GM; ++m) {
+            const uvec4 xq = U32x4(p.Q).v[(uint(m) * K + k) >> 4u];
+            const float xs = F32(p.S).v[(uint(m) * K + k) >> 4u];
+            [[unroll]] for (int r = 0; r < GR; ++r) acc[r * GM + m] += float(dot16(w[r], xq)) * (sc[r] * xs);
+        }
+    }
+    [[unroll]] for (int r = 0; r < GR; ++r) {
+        [[unroll]] for (int m = 0; m < GM; ++m) {
+            const float v = subgroupAdd(acc[r * GM + m]);
+            if (l == 0u && n0 + uint(r) < N) F32(p.Y).v[uint(m) * N + n0 + uint(r)] = v;
+        }
+    }
+}
