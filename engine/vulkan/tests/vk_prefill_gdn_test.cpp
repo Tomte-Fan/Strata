@@ -26,6 +26,7 @@ using namespace strata::gpu;
 using namespace strata::gpu::vulkan;
 using namespace strata::prefill;
 namespace strata::prefill { extern int g_gdn_chunked_force; }   // prefill_gdn.cpp: the chunked scan on (1) or off (0)
+namespace strata::prefill { extern int g_gdn_fuse_force; }      // prefill_gdn.cpp: the fused conv + scan on (1) or off (0)
 
 static int g_fail = 0;
 static int g_checks = 0;
@@ -163,6 +164,114 @@ bool chunked_scan_check(Stream stream) {
         for (void* p : {ds, dhg, dga, dbe, dz, dgm, dy, dy16}) if (p) CHECK_OK(free_device(p));
     }
     return true;
+}
+
+// STRATA_VK_GDN_FUSE (gdn_conv16 + gdn_chunk_prep16 + gdn_w12): conv + scan from qkv, against gdn_conv + the serial scan and
+// gdn_conv + the chunked scan (gdn_chunk.comp).  h is FLOAT16 in the fused form, so a tolerance; the history bitwise.  The
+// time of each over the whole layer (conv, history, scan).  Returns false where the fused form does not run here.
+bool fused_check(Stream stream) {
+    using strata::prefill::gdn_conv;
+    using strata::prefill::gdn_recurrence;
+    if (!device_has_coopmat(false, true)) return false;
+    bool ran = false;
+    for (const int64_t T : {int64_t(77), int64_t(1000), int64_t(4096)}) {
+        const float eps = 1e-6f;
+        const int64_t ld16 = int64_t(HV) * S + 64;   // the prompt's padded y16 rows
+        const int64_t n_state = int64_t(S) * HV * S;
+        std::vector<float> state(static_cast<size_t>(n_state)), qkv(static_cast<size_t>(T * C)), hist(size_t(C) * 3), cw(size_t(C) * 4);
+        std::vector<float> gate(size_t(T * HV)), beta(size_t(T * HV)), z(static_cast<size_t>(T * HV * S)), gamma(static_cast<size_t>(S));
+        for (auto& v : state) v = (unit() * 2.0f - 1.0f) * 0.1f;
+        for (auto& v : qkv) v = unit() * 2.0f - 1.0f;
+        for (auto& v : hist) v = unit() * 2.0f - 1.0f;
+        for (auto& v : cw) v = (unit() * 2.0f - 1.0f) * 0.8f;
+        for (auto& v : gate) v = -unit() * 1.5f;
+        for (auto& v : beta) v = unit();
+        for (auto& v : z) v = unit() * 6.0f - 3.0f;
+        for (auto& v : gamma) v = unit() * 2.0f - 1.0f;
+        void* ds = dev_alloc(state.size() * 4);
+        void* dq = dev_alloc(qkv.size() * 4);
+        void* dhi = dev_alloc(hist.size() * 4);
+        void* dcw = dev_alloc(cw.size() * 4);
+        void* dh = dev_alloc(qkv.size() * 4);
+        void* dga = dev_alloc(gate.size() * 4);
+        void* dbe = dev_alloc(beta.size() * 4);
+        void* dz = dev_alloc(z.size() * 4);
+        void* dgm = dev_alloc(gamma.size() * 4);
+        void* dy = dev_alloc(size_t(T * HV * S) * 4);
+        void* dy16 = dev_alloc(size_t(T * ld16) * 2);
+        CHECK(ds && dq && dhi && dcw && dh && dga && dbe && dz && dgm && dy && dy16);
+        if (!(ds && dq && dhi && dcw && dh && dga && dbe && dz && dgm && dy && dy16)) return true;
+        CHECK(upload(dq, qkv.data(), qkv.size() * 4));
+        CHECK(upload(dcw, cw.data(), cw.size() * 4));
+        CHECK(upload(dga, gate.data(), gate.size() * 4));
+        CHECK(upload(dbe, beta.data(), beta.size() * 4));
+        CHECK(upload(dz, z.data(), z.size() * 4));
+        CHECK(upload(dgm, gamma.data(), gamma.size() * 4));
+        // 0: conv + serial scan, 1: conv + chunked scan, 2: fused
+        std::vector<float> st_out[3], hi_out[3];
+        std::vector<float> ya[3];
+        double ms[3] = {0, 0, 0};
+        bool fused_ran = true;
+        for (int k = 0; k < 3; ++k) {
+            strata::prefill::g_gdn_chunked_force = k == 0 ? 0 : 1;
+            strata::prefill::g_gdn_fuse_force = k == 2 ? 1 : 0;
+            for (int rep = 0; rep < 6; ++rep) {   // the last five timed
+                CHECK(upload(ds, state.data(), state.size() * 4));
+                CHECK(upload(dhi, hist.data(), hist.size() * 4));
+                CHECK_OK(stream_synchronize(stream));
+                const auto t0 = std::chrono::steady_clock::now();
+                bool f = false;
+                if (k == 2)
+                    f = gdn_conv_recurrence_fused(static_cast<float*>(dhi), static_cast<const float*>(dq), static_cast<const float*>(dcw),
+                                                  static_cast<float*>(dh), static_cast<float*>(ds), static_cast<const float*>(dga),
+                                                  static_cast<const float*>(dbe), static_cast<const float*>(dz),
+                                                  static_cast<const float*>(dgm), eps, eps, static_cast<float*>(dy),
+                                                  static_cast<uint16_t*>(dy16), T, stream, ld16);
+                if (k == 2 && !f) { fused_ran = false; break; }
+                if (!f) {
+                    gdn_conv(static_cast<float*>(dhi), static_cast<const float*>(dq), static_cast<const float*>(dcw), static_cast<float*>(dh),
+                             T, eps, stream);
+                    gdn_recurrence(static_cast<float*>(ds), static_cast<const float*>(dh), static_cast<const float*>(dga),
+                                   static_cast<const float*>(dbe), static_cast<const float*>(dz), static_cast<const float*>(dgm),
+                                   eps, static_cast<float*>(dy), static_cast<uint16_t*>(dy16), T, stream, ld16);
+                }
+                CHECK_OK(stream_synchronize(stream));
+                if (rep > 0) ms[k] += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
+            }
+            if (!fused_ran) break;
+            st_out[k].resize(state.size());
+            hi_out[k].resize(hist.size());
+            std::vector<uint16_t> y16(size_t(T * ld16));
+            CHECK(download(st_out[k].data(), ds, state.size() * 4));
+            CHECK(download(hi_out[k].data(), dhi, hist.size() * 4));
+            CHECK(download(y16.data(), dy16, y16.size() * 2));
+            ya[k].clear();
+            for (int64_t t = 0; t < T; ++t)   // the written columns only (the pad is not the kernels')
+                for (int64_t i = 0; i < int64_t(HV) * S; ++i) ya[k].push_back(strata::kernels::f32_from_f16(y16[size_t(t * ld16 + i)]));
+        }
+        strata::prefill::g_gdn_chunked_force = -1;
+        strata::prefill::g_gdn_fuse_force = -1;
+        if (fused_ran) {
+            ran = true;
+            bool finite = true;
+            for (float v : ya[2]) finite = finite && std::isfinite(v);
+            for (float v : st_out[2]) finite = finite && std::isfinite(v);
+            const double r_st0 = rel_l1(st_out[0], st_out[2]), r_y0 = rel_l1(ya[0], ya[2]);
+            const double r_st1 = rel_l1(st_out[1], st_out[2]), r_y1 = rel_l1(ya[1], ya[2]);
+            const double c_st = rel_l1(st_out[0], st_out[1]), c_y = rel_l1(ya[0], ya[1]);
+            const bool hist_same = std::memcmp(hi_out[0].data(), hi_out[2].data(), hist.size() * 4) == 0;
+            ++g_checks;
+            const bool ok = finite && hist_same && r_st0 < 2e-3 && r_y0 < 5e-3;
+            std::printf("vk_prefill_gdn_test: fused conv + scan T %lld: against serial state rel %.3e, y16 rel %.3e (chunked: %.3e, "
+                        "%.3e); against chunked %.3e, %.3e; history %s%s; serial %.3f ms, chunked %.3f ms, fused %.3f ms\n",
+                        (long long) T, r_st0, r_y0, c_st, c_y, r_st1, r_y1, hist_same ? "bitwise" : "*** DIFFERS ***",
+                        ok ? "" : " *** OFF ***", ms[0], ms[1], ms[2]);
+            if (!ok) ++g_fail;
+        }
+        for (void* p : {ds, dq, dhi, dcw, dh, dga, dbe, dz, dgm, dy, dy16}) if (p) CHECK_OK(free_device(p));
+        if (!fused_ran) break;
+    }
+    return ran;
 }
 
 }  // namespace
@@ -469,6 +578,7 @@ int main() {
     // ---- the chunked scan (gdn_chunk.comp, STRATA_GDN_CHUNKED=1) against the serial one: FLOAT16 operands, so a tolerance;
     // realistic inputs (unit q / k rows, gates <= 0), a partial last chunk, and the time of each
     if (!chunked_scan_check(stream)) std::printf("vk_prefill_gdn_test: the chunked scan: SKIP (no FLOAT16 matrices)\n");
+    if (!fused_check(stream)) std::printf("vk_prefill_gdn_test: the fused conv + scan: SKIP (not on this device)\n");
 
     CHECK_OK(stream_destroy(stream));
     std::printf("vk_prefill_gdn_test: %d checks, %d failures\n", g_checks, g_fail);
