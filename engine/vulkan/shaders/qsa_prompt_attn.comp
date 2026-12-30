@@ -24,7 +24,14 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 #define HD 256
 #define CHUNK 64
-#define G 12
+#ifndef GEO_HPK                 // query heads a KV head in the compiled geometry (shaders/CMakeLists.txt): 12 on Flash-Next
+#define GEO_HPK 12
+#endif
+#define G GEO_HPK
+#define HPT (G / 4)             // heads a thread scores: 256 threads = 4 groups of CHUNK cells
+#if G % 4 != 0
+#error "qsa_prompt_attn.comp: the query heads a KV head must be a multiple of 4"
+#endif
 
 layout(push_constant) uniform Pc {
     int n_head_kv;
@@ -92,6 +99,7 @@ void main() {
         }
         barrier();
 
+#if G == 12
         {   // scores: cell c, heads h0 .. h0 + 2, all 256 dimensions
             const uint c = tid % uint(CHUNK), h0 = (tid / uint(CHUNK)) * 3u;
             float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
@@ -137,6 +145,49 @@ void main() {
             sp[(h0 + 1u) * CHUNK + c] = live ? s1 * pc.scale : -3.402823466e38f;
             sp[(h0 + 2u) * CHUNK + c] = live ? s2 * pc.scale : -3.402823466e38f;
         }
+#else
+        {   // scores: cell c, heads h0 .. h0 + HPT - 1, all 256 dimensions (the same sums as the 12-head body, a loop over the heads)
+            const uint c = tid % uint(CHUNK), h0 = (tid / uint(CHUNK)) * uint(HPT);
+            float sv[HPT];
+            for (int j = 0; j < HPT; ++j) sv[j] = 0.0f;
+            const int row = srow[c];
+            if (row >= 0) {
+                const uint r = uint(row);
+                if (pc.kv_mode == 0) {
+                    for (uint l = 0u; l < uint(HD / 8); ++l) {
+                        const uvec4 w = U128V(pc.kp).v[(r * uint(HD) + l * 8u) >> 3u];
+                        const vec2 k01 = unpackHalf2x16(w.x), k23 = unpackHalf2x16(w.y), k45 = unpackHalf2x16(w.z), k67 = unpackHalf2x16(w.w);
+                        const uint b = l * 8u;
+                        for (int j = 0; j < HPT; ++j) {
+                            const uint q = (h0 + uint(j)) * HD + b;
+                            sv[j] += k01.x * sq[q] + k01.y * sq[q + 1u] + k23.x * sq[q + 2u] + k23.y * sq[q + 3u] +
+                                     k45.x * sq[q + 4u] + k45.y * sq[q + 5u] + k67.x * sq[q + 6u] + k67.y * sq[q + 7u];
+                        }
+                    }
+                } else {
+                    for (uint g = 0u; g < uint(HD / 64); ++g) {
+                        const float sc = f16at(pc.ks, r * uint(HD / 64) + g);
+                        float tv[HPT];
+                        for (int j = 0; j < HPT; ++j) tv[j] = 0.0f;
+                        for (uint ll = 0u; ll < 8u; ++ll) {
+                            const uint b = g * 64u + ll * 8u;
+                            const uvec2 w = U64V(pc.kp).v[(r * uint(HD) + b) >> 3u];
+                            for (uint jj = 0u; jj < 4u; ++jj) {
+                                const float ka = float(int(w.x << (24u - 8u * jj)) >> 24), kb = float(int(w.y << (24u - 8u * jj)) >> 24);
+                                for (int j = 0; j < HPT; ++j) {
+                                    const uint q = (h0 + uint(j)) * HD + b;
+                                    tv[j] += ka * sq[q + jj] + kb * sq[q + 4u + jj];
+                                }
+                            }
+                        }
+                        for (int j = 0; j < HPT; ++j) sv[j] += tv[j] * sc;
+                    }
+                }
+            }
+            const bool live = row >= 0;
+            for (int j = 0; j < HPT; ++j) sp[(h0 + uint(j)) * CHUNK + c] = live ? sv[j] * pc.scale : -3.402823466e38f;
+        }
+#endif
         barrier();
 
         // the online softmax: subgroup w takes heads w, w + nwarp, ...; lanes walk the chunk's cells

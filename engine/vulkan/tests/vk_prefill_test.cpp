@@ -24,6 +24,7 @@
 #include <limits>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -219,13 +220,14 @@ int main() {
         for (void* p : {dsrc, didx, ddst}) if (p) CHECK_OK(free_device(p));
 
         const int64_t T = 2;
-        std::vector<float> full(static_cast<size_t>(T * 24 * 512));
+        const int NH = (int) strata::core::kCompiledGeometry.n_head;   // the compiled query heads: 24, q4_lite 16
+        std::vector<float> full(static_cast<size_t>(T * NH * 512));
         for (auto& v : full) v = unit() * 4.0f;
-        std::vector<float> want(static_cast<size_t>(T * 24 * 256), 0.0f);
+        std::vector<float> want(static_cast<size_t>(T * NH * 256), 0.0f);
         for (int64_t t = 0; t < T; ++t)
-            for (int h = 0; h < 24; ++h)
+            for (int h = 0; h < NH; ++h)
                 for (int d = 0; d < 256; ++d)
-                    want[size_t((t * 24 + h) * 256 + d)] = full[size_t((t * 24 + h) * 512 + d)];
+                    want[size_t((t * NH + h) * 256 + d)] = full[size_t((t * NH + h) * 512 + d)];
         void* dfull = dev_alloc(full.size() * 4);
         void* dq = dev_alloc(want.size() * 4);
         CHECK(dfull && dq);
@@ -291,7 +293,7 @@ int main() {
 
     // ---- 5. blob_dequant_f16 at the real geometry
     {
-        const int N = 2560, FFC = 640;
+        const int N = (int) strata::core::kCompiledGeometry.n_embd, FFC = (int) strata::core::kCompiledGeometry.n_ff;
         const size_t BLOB = (size_t) 2 * FFC * (N / 4) + (size_t) N * (FFC / 4) +
                             (size_t) 2 * FFC * (N / 64) * 2 + (size_t) N * (FFC / 64) * 2;
         std::vector<uint8_t> raw(BLOB);
@@ -535,7 +537,7 @@ int main() {
 
         // gate_attn: attn * sigmoid(gate half) to fp16 words, a padded row stride
         {
-            const int64_t T = 2, heads = 24, dim = 256, ld16 = heads * dim + 64;
+            const int64_t T = 2, heads = strata::core::kCompiledGeometry.n_head, dim = 256, ld16 = heads * dim + 64;   // gate_attn is built for the compiled heads
             std::vector<float> attn(static_cast<size_t>(T * heads * dim)), qf(static_cast<size_t>(T * heads * 2 * dim));
             for (auto& v : attn) v = unit() * 2.0f - 1.0f;
             for (auto& v : qf) v = unit() * 4.0f - 2.0f;

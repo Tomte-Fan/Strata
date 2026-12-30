@@ -9,9 +9,92 @@ uint k4_sc(IQ w, uint s, uint j, bool want_m) {   // get_scale_min_k4 over the 1
     return (iq_u8(w, s + j + 4u) >> 4u) | ((iq_u8(w, s + j) >> 6u) << 4u);
 }
 
-void decode_block(IQ w, uint wrow, uint sb, out int v[8], out vec2 sc, out float mn) {
+// `mn2`: Q2_K's second min (values 16..31; mn is values 0..15's); 0 for every other format
+void decode_block2(IQ w, uint wrow, uint sb, out int v[8], out vec2 sc, out float mn, out float mn2) {
     float scale = 0.0;
     mn = 0.0;
+    mn2 = 0.0;
+    if (pc.fmt == 10) {   // Q2_K (84 B: scales[16]@0, qs[64]@16, d@80, dmin@82): sub-block j's values 32 j' + l of half n
+        // (j = 4 n + j') are bits 2 j' of qs[32 n + l]; scales[2 j] for l < 16 (low nibble scale, high nibble min), the next above
+        const uint kbx = sb >> 3u, j = sb & 7u;
+        const uint wb = wrow + kbx * 84u, q = wb + 16u + 32u * (j >> 2u), sh = 2u * (j & 3u);
+        for (uint t = 0u; t < 8u; ++t) v[t] = int((iq_rd(w, q + 4u * t) >> sh) & 0x03030303u);
+        const uint s2 = iq_rd(w, wb + 2u * j) & 0xFFFFu, dm = iq_rd(w, wb + 80u);
+        const float d = unpack_f16(dm & 0xFFFFu), dmin = unpack_f16(dm >> 16u);
+        sc = vec2(d * float(s2 & 0xFu), d * float((s2 >> 8u) & 0xFu));
+        mn = -(dmin * float((s2 >> 4u) & 0xFu));
+        mn2 = -(dmin * float(s2 >> 12u));
+        return;
+    }
+    if (pc.fmt == 16 || pc.fmt == 17) {   // IQ2_XXS (66 B) / IQ2_XS (74 B): 4 grid points of 8 a sub-block, 7 sign bits each
+        // (dequantize_row_iq2_xxs / _xs): IQ2_XXS's d (2 ls + 1) / 8 with ls the top 4 bits of word 2 j + 1; IQ2_XS's 9-bit indices
+        // and a 4-bit scale per 16 values, d (2 ls + 1) / 8
+        const bool xs = pc.fmt == 17;
+        const uint kbx = sb >> 3u, j = sb & 7u;
+        const uint wb = wrow + kbx * (xs ? 74u : 66u);
+        const uint qa = iq_rd(w, wb + 2u + 8u * j), qb = iq_rd(w, wb + 6u + 8u * j);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint gi, s7;
+            if (xs) {
+                const uint q = ((k < 2u ? qa : qb) >> (16u * (k & 1u))) & 0xFFFFu;
+                gi = 2u * (q & 0x1FFu);
+                s7 = q >> 9u;
+            } else {
+                gi = 2u * byteat(qa, k);
+                s7 = (qb >> (7u * k)) & 0x7Fu;
+            }
+            const uint signs = unpack_ksigns(s7);
+            const int s0 = vcmpne4(signs & 0x08040201u), s1 = vcmpne4(signs & 0x80402010u);
+            const uint g0 = xs ? IQ_IQ2XS_GRID[gi] : IQ_IQ2XXS_GRID[gi], g1 = xs ? IQ_IQ2XS_GRID[gi + 1u] : IQ_IQ2XXS_GRID[gi + 1u];
+            v[2u * k] = vsub4(int(g0) ^ s0, s0);
+            v[2u * k + 1u] = vsub4(int(g1) ^ s1, s1);
+        }
+        const float d = unpack_f16(iq_rd(w, wb) & 0xFFFFu) * 0.125;
+        if (xs) {
+            const uint s = iq_u8(w, wb + 66u + j);
+            sc = vec2(d * float(2u * (s & 0xFu) + 1u), d * float(2u * (s >> 4u) + 1u));
+        } else {
+            sc = vec2(d * float((qb >> 27u) | 1u));
+        }
+        return;
+    }
+    if (pc.fmt == 19 || pc.fmt == 29) {   // IQ1_S (50 B) / IQ1_M (56 B): 4 points of 8, value = grid - 1 + delta, delta = +-1/8;
+        // 8 (value) = 8 (code + delta) is an integer in -9..9 (code = grid + 1 = the GPU grid's nibble), so the block is int8
+        // codes with the scale d sc / 8 (IQ1_S: one scale and one delta a sub-block; IQ1_M: a scale per 16 values, a delta a point)
+        const bool m = pc.fmt == 29;
+        const uint kbx = sb >> 3u, j = sb & 7u;
+        const uint wb = wrow + kbx * (m ? 56u : 50u);
+        const uint qs = iq_rd(w, wb + (m ? 0u : 2u) + 4u * j), qh = iq_rd(w, wb + (m ? 32u : 34u) + 2u * j) & 0xFFFFu;
+        for (uint k = 0u; k < 4u; ++k) {
+            const uint ix = m ? ((qh >> (4u * k)) & 7u) : ((qh >> (3u * k)) & 7u);
+            const bool neg = m ? ((qh >> (4u * k)) & 8u) != 0u : (qh & 0x8000u) != 0u;
+            const uint g = IQ_IQ1S_GRID_GPU[byteat(qs, k) | (ix << 8u)];
+            const int off = neg ? 0x09090909 : 0x07070707;
+            v[2u * k] = vsub4(int((g & 0x0F0F0F0Fu) << 3u), off);
+            v[2u * k + 1u] = vsub4(int(((g >> 4u) & 0x0F0F0F0Fu) << 3u), off);
+        }
+        if (m) {
+            const uint s01 = iq_rd(w, wb + 48u), s23 = iq_rd(w, wb + 52u);
+            const uint dbits = ((s01 & 0xFFFFu) >> 12u) | ((s01 >> 24u) & 0x00F0u) | (((s23 & 0xFFFFu) >> 4u) & 0x0F00u) | ((s23 >> 16u) & 0xF000u);
+            const uint tmp = (j < 4u ? s01 : s23) >> (16u * ((j >> 1u) & 1u) + 6u * (j & 1u));
+            const float d = unpack_f16(dbits) * 0.125;
+            sc = vec2(d * float(2u * (tmp & 7u) + 1u), d * float(2u * ((tmp >> 3u) & 7u) + 1u));
+        } else {
+            sc = vec2(unpack_f16(iq_rd(w, wb) & 0xFFFFu) * 0.125 * float(2u * ((qh >> 12u) & 7u) + 1u));
+        }
+        return;
+    }
+    if (pc.fmt == 11) {   // Q3_K (110 B: hmask[32]@0, qs[64]@32, scales[12]@96, d@108): (2 bits | hmask bit j << 2) - 4
+        const uint kbx = sb >> 3u, j = sb & 7u;
+        const uint wb = wrow + kbx * 110u, q = wb + 32u + 32u * (j >> 2u), sh = 2u * (j & 3u);
+        for (uint t = 0u; t < 8u; ++t) {
+            const uint ql = (iq_rd(w, q + 4u * t) >> sh) & 0x03030303u, hm = (iq_rd(w, wb + 4u * t) >> j) & 0x01010101u;
+            v[t] = vsub4(int(ql | (hm << 2u)), 0x04040404);
+        }
+        const float d = unpack_f16(iq_rd(w, wb + 108u) & 0xFFFFu);
+        sc = vec2(d * float(q3k_scale(w, wb + 96u, 2u * j)), d * float(q3k_scale(w, wb + 96u, 2u * j + 1u)));
+        return;
+    }
     if (pc.fmt == 8) {   // Q8_0: 32-value blocks of 34 bytes (d, 32 int8)
         const uint wb = wrow + sb * 34u;
         for (uint j = 0u; j < 8u; ++j)
@@ -42,18 +125,32 @@ void decode_block(IQ w, uint wrow, uint sb, out int v[8], out vec2 sc, out float
         const uint kbx = sb >> 3u, j = sb & 7u, il = j >> 1u, hi = j & 1u;
         const uint wb = wrow + kbx * (q5 ? 176u : 144u);
         const uint qs = wb + (q5 ? 48u : 16u) + 32u * il;
+        // four values a word (bytes 4t .. 4t + 3: the byte loop's pack4 order); the same integers as one byte a read
         for (uint t = 0u; t < 8u; ++t) {
-            uint b[4];
-            for (uint k = 0u; k < 4u; ++k) {
-                const uint l = 4u * t + k, q = iq_u8(w, qs + l);
-                b[k] = hi == 0u ? (q & 0xFu) : (q >> 4u);
-                if (q5) b[k] |= ((iq_u8(w, wb + 16u + l) >> j) & 1u) << 4u;
-            }
-            v[t] = pack4(b[0], b[1], b[2], b[3]);
+            uint q = (iq_rd(w, qs + 4u * t) >> (4u * hi)) & 0x0F0F0F0Fu;
+            if (q5) q |= ((iq_rd(w, wb + 16u + 4u * t) >> j) & 0x01010101u) << 4u;
+            v[t] = int(q);
         }
         const uint dd = iq_rd(w, wb);
         sc = vec2(unpack_f16(dd & 0xFFFFu) * float(k4_sc(w, wb + 4u, j, false)));
         mn = -(unpack_f16(dd >> 16u) * float(k4_sc(w, wb + 4u, j, true)));
+        return;
+    }
+    if (pc.fmt == 14) {   // Q6_K (210 B: ql[128], qh[64], int8 scales[16], d @208): sub-block j of 32 values, a scale per 16
+        // dequantize_row_q6_K: values 32p + l (l < 32) of half n = j / 4, p = j % 4, take ql[64n + 32(p & 1) + l]'s low
+        // (p < 2) or high nibble, bits 2p of qh[32n + l] above it, minus 32; scales[8n + 2p] for l < 16, the next above
+        const uint kbx = sb >> 3u, j = sb & 7u, n = j >> 2u, p = j & 3u;
+        const uint wb = wrow + kbx * 210u;
+        const uint ql = wb + 64u * n + 32u * (p & 1u), qh = wb + 128u + 32u * n;
+        // four values a word (iq_rd: a 210-byte block's words can sit at any byte); the byte loop's integers
+        for (uint t = 0u; t < 8u; ++t) {
+            const uint q = ((iq_rd(w, ql + 4u * t) >> (p < 2u ? 0u : 4u)) & 0x0F0F0F0Fu) |
+                           (((iq_rd(w, qh + 4u * t) >> (2u * p)) & 0x03030303u) << 4u);
+            v[t] = vsub4(int(q), 0x20202020);
+        }
+        const float d = unpack_f16(iq_rd(w, wb + 208u) & 0xFFFFu);
+        const uint s2 = iq_u8(w, wb + 192u + 8u * n + 2u * p) | (iq_u8(w, wb + 193u + 8u * n + 2u * p) << 8u);
+        sc = vec2(d * float(int(s2 << 24u) >> 24), d * float(int(s2 << 16u) >> 24));
         return;
     }
     if (pc.fmt == 18) {   // IQ3_XXS: 256-value blocks of 98 bytes (dot_iq3_xxs's decode)
@@ -160,4 +257,9 @@ void decode_block(IQ w, uint wrow, uint sb, out int v[8], out vec2 sc, out float
         scale = unpack_f16(iq_rd(w, wb) & 0xFFFFu) * float(int(ls) - 32);
     }
     sc = vec2(scale);
+}
+
+void decode_block(IQ w, uint wrow, uint sb, out int v[8], out vec2 sc, out float mn) {
+    float mn2;
+    decode_block2(w, wrow, sb, v, sc, mn, mn2);
 }

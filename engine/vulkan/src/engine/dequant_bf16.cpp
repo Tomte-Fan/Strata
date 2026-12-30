@@ -115,7 +115,8 @@ void run_dequant(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
     }
     const PcDq pc{ggml_type, int32_t(gpr), out_f16, 0, rows, row0, cols, row_bytes, addr(blocks, what), addr(out, what)};
     Grid g;
-    g.x = uint32_t((total + 255) / 256 < 65535 ? (total + 255) / 256 : 65535);
+    g.x = uint32_t((cols / 2 + 255) / 256);   // a thread a word of the row (pf_dequant.comp)
+    g.y = uint32_t(rows < 65535 ? rows : 65535);
     const Error e = dispatch((Stream) stream, module_pipe("pf_dequant"), &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1});
     if (e != kSuccess) {
         std::fprintf(stderr, "%s: dispatch failed (%d)\n", what, int(e));

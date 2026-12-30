@@ -38,6 +38,9 @@ layout(std430, binding = 4) readonly buffer GNG { int gng[]; };   // *n_groups, 
 
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
 
+#ifdef IQ_DOWN_GS
+#define IQ_GRID_SHARED 2048   // iq_down_gs: the down format's codebook in shared memory (iq_stage_grid), as iq_gu_gs
+#endif
 #include "iq_dots_impl.glsl"
 #ifndef IQ_FMT
 #define IQ_FMT pc.fmt
@@ -58,9 +61,14 @@ float row_dot(IQ w, IQ x, uint wrow, uint ybase, int lane) {
 #include "iq_rows_impl.glsl"
 
 void main() {
+#ifdef IQ_DOWN_GS
+    iq_stage_grid(IQ_FMT, gl_LocalInvocationIndex, 256u);   // before the early return: every invocation reaches the barrier
+    barrier();
+#endif
     // d_rows 32: rows of exactly 40 calls on 8 lanes each (row_dot_40_sub8); 16: rows of exactly 20 calls on 16 lanes
     // (row_dot_20_sub16); 8: one warp a row
     const bool sub8 = pc.d_rows == 32, sub16 = pc.d_rows == 16;
+    const int total = pc.nb * pc.ipb;   // calls a row
     const int lb = sub8 ? 3 : sub16 ? 4 : 5;
     const int warp = int(gl_LocalInvocationIndex.x) >> lb;
     const int lane = int(gl_LocalInvocationIndex.x) & ((1 << lb) - 1);
@@ -86,8 +94,14 @@ void main() {
             uint ycol[IQ_NC];
             for (int c = 0; c < IQ_NC; ++c) ycol[c] = uint(e + min(c, n - 1)) * uint(pc.hbir);
             float s[IQ_NC];
-            if (sub8) row_dot_40_sub8(blob, hq, off, ycol, n, lane, s);
-            else if (sub16) row_dot_20_sub16(blob, hq, off, ycol, n, lane, s);
+            if (sub8) {   // 8 lanes a row: Flash-Next's 40 calls, Qwen4's 16 or 32 (iq_rows_impl.glsl)
+                if (total == 16) row_dot_16_sub8(blob, hq, off, ycol, n, lane, s);
+                else if (total == 32) row_dot_32_sub8(blob, hq, off, ycol, n, lane, s);
+                else row_dot_40_sub8(blob, hq, off, ycol, n, lane, s);
+            } else if (sub16) {   // 16 lanes: Flash-Next's Q2_0 20 calls, Qwen4's 64
+                if (total == 64) row_dot_64_sub16(blob, hq, off, ycol, n, lane, s);
+                else row_dot_20_sub16(blob, hq, off, ycol, n, lane, s);
+            }
             else row_dot_multi(blob, hq, off, ycol, n, lane, s);
             if (lane == 0)
                 for (int c = 0; c < IQ_NC; ++c) {
