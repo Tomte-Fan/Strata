@@ -205,7 +205,7 @@ Pipeline mmq_cm_pipe() {
 // iq_mmq_h11.comp: the IQ3_S gate/up products in FLOAT16 on the matrix cores with 128-entry tiles and the codebook as
 // FLOAT16 in shared memory (HIP's native_h11p_kernel design): the int8 tiles are bound by their decode.  Measured on the
 // 16,000-token prompt: +11% on an RX 7900 XTX, +12% on an RX 9070 XT; +1-2% at 4,000.  Gate/up in any h11_fmt but IQ4_NL, Q2_0
-// and Q6_K, with n_ff a multiple of 128.  Where iq_mmq_cm runs and the device has float16 matrices; STRATA_VK_MMQ_H11=0 keeps
+// and Q5_1, with n_ff a multiple of 128.  Where iq_mmq_cm runs and the device has float16 matrices; STRATA_VK_MMQ_H11=0 keeps
 // the int8 tiles.  Read at each call.
 // `down`: the down products in any h11_fmt, n_embd a multiple of 128 (H staged scaled per entry: the down products' input can
 // exceed FLOAT16's range, see the shader); STRATA_VK_MMQ_H11_DOWN=0 keeps them on the int8 tiles.
@@ -215,7 +215,7 @@ bool grid_fmt(int t) {   // the formats whose dots read a codebook (iq_stage_gri
 bool h11_fmt(int t) {   // iq_mmq_h11.comp's weight decodes (the same set for gate/up and down)
     switch (t) {
         case 16: case 17: case 18: case 19: case 20: case 21: case 22: case 23: case 29:   // IQ1_S .. IQ4_XS
-        case 42: case 10: case 11: case 12: case 13: case 14: return true;                 // Q2_0, Q2_K .. Q6_K
+        case 42: case 10: case 11: case 12: case 13: case 14: case 7: case 8: return true; // Q2_0, Q2_K .. Q6_K, Q5_1, Q8_0
         default: return false;
     }
 }
@@ -224,9 +224,9 @@ Pipeline mmq_h11_pipe(const NativeExpertLayout& L, bool down = false) {
         if (!h11_fmt(L.d_type) || (L.n_embd % 128) != 0 || ((L.n_ff / 32) % 2) != 0) return nullptr;
         const char* d = std::getenv("STRATA_VK_MMQ_H11_DOWN");
         if (d && d[0] == '0') return nullptr;
-    } else if (L.gu_type == 20 || L.gu_type == 42 || L.gu_type == 14 || !h11_fmt(L.gu_type) || (L.n_ff % 128) != 0 ||
+    } else if (L.gu_type == 20 || L.gu_type == 42 || L.gu_type == 7 || !h11_fmt(L.gu_type) || (L.n_ff % 128) != 0 ||
                ((L.n_embd / 32) % 2) != 0) {
-        return nullptr;   // IQ4_NL, Q2_0 and Q6_K gate/up: no file has them (not measured)
+        return nullptr;   // IQ4_NL, Q2_0 and Q5_1 gate/up: no file has them (not measured)
     }
     const char* e = std::getenv("STRATA_VK_MMQ_H11");
     if (e && e[0] == '0') return nullptr;

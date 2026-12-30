@@ -358,7 +358,8 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     Grid g;
     g.x = uint32_t(N / 32);
     g.y = uint32_t((T + 127) / 128);
-    const Error e = dispatch((Stream) stream, module_pipe(form == 1 ? "pf_upmix_cm" : "pf_upmix_d2"), &pc, sizeof pc,
+    const char* mod = form == 1 ? (vk_cm_g_on() ? "pf_upmix_cmg" : "pf_upmix_cm") : "pf_upmix_d2";   // LR % 32 == 0 (above)
+    const Error e = dispatch((Stream) stream, module_pipe(mod), &pc, sizeof pc,
                              nullptr, 0, g, Grid{256, 1, 1});
     if (e != kSuccess) {
         std::fprintf(stderr, "prefill/gr_upmix: dispatch failed (%d)\n", int(e));
