@@ -1,4 +1,4 @@
-// iq_mmq_h11.comp - the prompt's IQ3_S / IQ3_XXS / IQ2_S gate/up products on the matrix cores in FLOAT16 (HIP's gfx11
+// iq_mmq_h11.comp - the prompt's expert products (gate/up and down) on the matrix cores in FLOAT16 (HIP's gfx11
 // native_h11p_kernel design; on RDNA3 and RDNA4).
 //
 // iq_mmq_cm (int8 tiles) is decode-bound: each 64-entry tile decodes the expert's IQ3_S rows again with integer
@@ -10,9 +10,11 @@
 //   - the activations' q8_1 blocks become FLOAT16 (d * code) as they are staged; the product accumulates in FLOAT32 over
 //     all of K (float16 x float16 -> float32 16x16x16 cooperative matrices), with nothing per block.
 // The values differ from the int8 kernels by the FLOAT16 rounding of each weight (code * scale) and activation (d * code),
-// as HIP's.  Mode 0 (gate/up): fmt 18 IQ3_XXS, 21 IQ3_S, 22 IQ2_S or 23 IQ4_XS, n_ff a multiple of 128.  Mode 1 (down): fmt 20 IQ4_NL
-// or 42 Q2_0, n_embd a multiple of 128.  The down products' input H (q8_1 blocks) can exceed FLOAT16's range as d * code,
-// so each entry's blocks are staged as code * d / d_max (d_max: the entry's largest block scale; every value within
+// as HIP's.  Mode 0 (gate/up) and mode 1 (down) take the same weight decodes (experts.cpp's h11_fmt): the i-quants IQ1_S,
+// IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S (codebook points from shared memory; IQ1's 2048-point grid straight from the
+// table buffer), IQ4_NL and IQ4_XS, Q2_0, and the K-quants Q2_K .. Q6_K with plain float math (d sc q - dmin m, d sc (q - 32)
+// ...), rounded to FLOAT16 once per value; n_ff (gate/up) or n_embd (down) a multiple of 128.  The down products' input H
+// (q8_1 blocks) can exceed FLOAT16's range as d * code, so each entry's blocks are staged as code * d / d_max (d_max: the entry's largest block scale; every value within
 // +-127) and the accumulator is multiplied by d_max as it is written.  The push block and bindings 1-4 are iq_mmq's.
 //
 // Modes 2 and 3 (bit 1): the same products for the fused prompt path (fused_native.cpp, prefill's fused walk), where the
@@ -64,6 +66,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float
 #include "q8_1_quant.glsl"
 
 const uint BR = 128u, BE = 128u;
+const uint ESG = BE / 2u, NTS = ESG / 16u;   // a subgroup's entries (half the tile) and its 16-entry sub-tiles
 const uint LD = 9u;                 // uvec4 a staged row: 64 halves = 8 uvec4, + 1 (bank spread)
 const uint WT0 = 0u, XT0 = BR * LD;
 shared uvec4 pool[(BR + BE) * LD];  // weights [row][64 halves], then activations [entry][64 halves]
@@ -76,6 +79,12 @@ shared float esc[128];              // mode 1: an entry's largest q8_1 block sca
 #define CMF coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>
 
 uint mulh2(uint h, f16vec2 s) { return packFloat2x16(unpackFloat2x16(h) * s); }
+// get_scale_min_k4 over the 12 scale bytes at s (Q4_K / Q5_K): sub-block j's 6-bit scale, or its 6-bit min
+uint k4sc(IQ w, uint s, uint j, bool want_m) {
+    if (j < 4u) return iq_u8(w, s + j + (want_m ? 4u : 0u)) & 63u;
+    if (!want_m) return (iq_u8(w, s + j + 4u) & 0xFu) | ((iq_u8(w, s + j - 4u) >> 6u) << 4u);
+    return (iq_u8(w, s + j + 4u) >> 4u) | ((iq_u8(w, s + j) >> 6u) << 4u);
+}
 // four signed bytes of w times d as two packed half pairs
 uvec2 q8h(uint w, float d) {
     const ivec4 b = ivec4(int(w << 24u) >> 24, int(w << 16u) >> 24, int(w << 8u) >> 24, int(w) >> 24);
@@ -107,9 +116,11 @@ void main() {
     const bool fgu = tiled && !down;   // 64 gate rows and their up rows
     const uint n0 = gl_WorkGroupID.x * (fgu ? 64u : BR);
     // the codebook and the sign masks (mode 1's formats need none)
-    const uint gw = down || pc.fmt == 23 ? 0u : pc.fmt == 22 ? 2048u : pc.fmt == 21 ? 512u : 256u;
+    // (in u32 words: IQ2_S / IQ2_XXS / IQ2_XS points are 2 words; the IQ1 grid is read from the table buffer as it is)
+    const uint gw = pc.fmt == 22 ? 2048u : pc.fmt == 17 ? 1024u : pc.fmt == 21 || pc.fmt == 16 ? 512u : pc.fmt == 18 ? 256u : 0u;
     for (uint i = tid; i < gw; i += 256u) {
-        const uint p = pc.fmt == 22 ? IQ_IQ2S_GRID[i] : pc.fmt == 21 ? IQ_IQ3S_GRID[i] : IQ_IQ3XXS_GRID[i];
+        const uint p = pc.fmt == 22 ? IQ_IQ2S_GRID[i] : pc.fmt == 21 ? IQ_IQ3S_GRID[i] : pc.fmt == 16 ? IQ_IQ2XXS_GRID[i] :
+                       pc.fmt == 17 ? IQ_IQ2XS_GRID[i] : IQ_IQ3XXS_GRID[i];
         g16[i] = uvec2(packHalf2x16(vec2(float(p & 0xFFu), float((p >> 8u) & 0xFFu))),
                        packHalf2x16(vec2(float((p >> 16u) & 0xFFu), float(p >> 24u))));
     }
@@ -125,7 +136,7 @@ void main() {
     const uint woff = down ? pc.up_off + r * pc.row_bytes
                     : fgu  ? (wr < 64u ? r * pc.row_bytes : pc.up_off + (r - 64u) * pc.row_bytes)
                            : int(r) < pc.n_ff ? r * pc.row_bytes : pc.up_off + (r - uint(pc.n_ff)) * pc.row_bytes;
-    const bool x_live = int(wr) < ne;
+    const bool x_live = int(wr) < ne;   // (ne <= BE)
     const uint xrow = x_live ? uint(down ? e0 + int(wr) : emap[e0 + int(wr)]) * uint(pc.xbir) : 0u;
     if (tid < 128u) {   // mode 1: the entry's largest block scale
         float m = 0.0;
@@ -138,11 +149,11 @@ void main() {
 
     const uint sg = gl_SubgroupID;
     const uint wm = sg & 3u, wn = sg >> 2u;
-    const int nlive = ne - int(64u * wn);   // live entries of the subgroup's 64
+    const int nlive = ne - int(ESG * wn);   // live entries of the subgroup's ESG
 
-    CMF acc[2][4];
+    CMF acc[2][NTS];
     [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
-        [[unroll]] for (uint nt = 0u; nt < 4u; ++nt) acc[mt][nt] = CMF(0.0);
+        [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) acc[mt][nt] = CMF(0.0);
     barrier();   // the codebook and masks
 
     for (uint s = 0u; 2u * s < nsb; ++s) {
@@ -182,6 +193,133 @@ void main() {
                         const uint b0 = (w4 >> (8u * k)) & 0xFFu, b1 = (w4 >> (8u * (k + 1u))) & 0xFFu;
                         h[2u * q + k / 2u] = packHalf2x16(vec2(float(IQ_KVALUES_IQ4NL[b0 & 15u]) * d, float(IQ_KVALUES_IQ4NL[b1 & 15u]) * d));
                         h[8u + 2u * q + k / 2u] = packHalf2x16(vec2(float(IQ_KVALUES_IQ4NL[b0 >> 4u]) * d, float(IQ_KVALUES_IQ4NL[b1 >> 4u]) * d));
+                    }
+                }
+            } else if (pc.fmt == 12 || pc.fmt == 13) {   // Q4_K (144 B) / Q5_K (176 B): sub-block io's 32 values d sc q - dmin m
+                // (dequantize_row_q4_K / _q5_K): the low (even io) or high nibbles of qs[32 (io / 2) ..], Q5_K's bit io of qh[l] above
+                const bool q5 = pc.fmt == 13;
+                const uint wb = woff + kbx * (q5 ? 176u : 144u), sh = 4u * (io & 1u);
+                const uint dd = iq_rd(blob, wb);
+                const float sc = unpack_f16(dd & 0xFFFFu) * float(k4sc(blob, wb + 4u, io, false));
+                const float mn = unpack_f16(dd >> 16u) * float(k4sc(blob, wb + 4u, io, true));
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint w4 = iq_rd(blob, wb + (q5 ? 48u : 16u) + 32u * (io >> 1u) + 4u * q);
+                    const uint h4 = q5 ? iq_rd(blob, wb + 16u + 4u * q) : 0u;
+                    vec4 f;
+                    [[unroll]] for (uint k = 0u; k < 4u; ++k)
+                        f[k] = float(((w4 >> (8u * k + sh)) & 0xFu) | (((h4 >> (8u * k + io)) & 1u) << 4u)) * sc - mn;
+                    h[2u * q] = packHalf2x16(f.xy);
+                    h[2u * q + 1u] = packHalf2x16(f.zw);
+                }
+            } else if (pc.fmt == 14) {   // Q6_K (210 B: ql[128], qh[64], int8 scales[16], d @208), dequantize_row_q6_K: values
+                // 32 p + l of half n (io = 4 n + p) are ql[64 n + 32 (p & 1) + l]'s low (p < 2) or high nibble, bits 2p of
+                // qh[32 n + l] above it, minus 32; scales[8 n + 2 p] for l < 16, the next one above
+                const uint n = io >> 2u, p = io & 3u;
+                const uint wb = woff + kbx * 210u;
+                const float d = unpack_f16(iq_rd(blob, wb + 208u) & 0xFFFFu);
+                const uint s2 = iq_rd(blob, wb + 192u + 8u * n + 2u * p);
+                const float sa = d * float(int(s2 << 24u) >> 24), sb6 = d * float(int(s2 << 16u) >> 24);
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint w4 = iq_rd(blob, wb + 64u * n + 32u * (p & 1u) + 4u * q);
+                    const uint h4 = iq_rd(blob, wb + 128u + 32u * n + 4u * q);
+                    vec4 f;
+                    [[unroll]] for (uint k = 0u; k < 4u; ++k)
+                        f[k] = float(int(((w4 >> (8u * k + 4u * (p >> 1u))) & 0xFu) | (((h4 >> (8u * k + 2u * p)) & 3u) << 4u)) - 32) *
+                               (q < 4u ? sa : sb6);
+                    h[2u * q] = packHalf2x16(f.xy);
+                    h[2u * q + 1u] = packHalf2x16(f.zw);
+                }
+            } else if (pc.fmt == 10) {   // Q2_K (84 B: scales[16]@0, qs[64]@16, d@80, dmin@82), dequantize_row_q2_K: values
+                // 32 j' + l of half n (io = 4 n + j') are bits 2 j' of qs[32 n + l], d sc - dmin m with scales[2 io] for l < 16, the next above
+                const uint wb = woff + kbx * 84u, sh = 2u * (io & 3u);
+                const uint dm = iq_rd(blob, wb + 80u), s2 = iq_rd(blob, wb + 2u * io) & 0xFFFFu;
+                const float d = unpack_f16(dm & 0xFFFFu), dmin = unpack_f16(dm >> 16u);
+                const float sa = d * float(s2 & 0xFu), ma = dmin * float((s2 >> 4u) & 0xFu);
+                const float sb2 = d * float((s2 >> 8u) & 0xFu), mb = dmin * float(s2 >> 12u);
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint w4 = iq_rd(blob, wb + 16u + 32u * (io >> 2u) + 4u * q);
+                    vec4 f;
+                    [[unroll]] for (uint k = 0u; k < 4u; ++k)
+                        f[k] = float((w4 >> (8u * k + sh)) & 3u) * (q < 4u ? sa : sb2) - (q < 4u ? ma : mb);
+                    h[2u * q] = packHalf2x16(f.xy);
+                    h[2u * q + 1u] = packHalf2x16(f.zw);
+                }
+            } else if (pc.fmt == 11) {   // Q3_K (110 B: hmask[32]@0, qs[64]@32, scales[12]@96, d@108), dequantize_row_q3_K:
+                // value 32 j' + l of half n is bits 2 j' of qs[32 n + l], minus 4 unless bit io of hmask[l] is set; a signed 6-bit scale a 16
+                const uint wb = woff + kbx * 110u, sh = 2u * (io & 3u);
+                const float d = unpack_f16(iq_rd(blob, wb + 108u) & 0xFFFFu);
+                const float sa = d * float(q3k_scale(blob, wb + 96u, 2u * io)), sb2 = d * float(q3k_scale(blob, wb + 96u, 2u * io + 1u));
+                [[unroll]] for (uint q = 0u; q < 8u; ++q) {
+                    const uint w4 = iq_rd(blob, wb + 32u + 32u * (io >> 2u) + 4u * q);
+                    const uint h4 = iq_rd(blob, wb + 4u * q);
+                    vec4 f;
+                    [[unroll]] for (uint k = 0u; k < 4u; ++k)
+                        f[k] = float(int(((w4 >> (8u * k + sh)) & 3u) | (((h4 >> (8u * k + io)) & 1u) << 2u)) - 4) * (q < 4u ? sa : sb2);
+                    h[2u * q] = packHalf2x16(f.xy);
+                    h[2u * q + 1u] = packHalf2x16(f.zw);
+                }
+            } else if (pc.fmt == 16 || pc.fmt == 17) {   // IQ2_XXS (66 B) / IQ2_XS (74 B): 4 points of 8 values, 7 sign bits each
+                // (the 8th their parity); IQ2_XXS: 8-bit indices in word 2 io, signs and a scale d (2 ls + 1) / 8 in word 2 io + 1;
+                // IQ2_XS: 4 u16s of 9-bit index and 7 sign bits, a 4-bit scale per 16 values
+                const bool xs = pc.fmt == 17;
+                const uint wb = woff + kbx * (xs ? 74u : 66u);
+                const uint qa = iq_rd(blob, wb + 2u + 8u * io), qb = iq_rd(blob, wb + 6u + 8u * io);
+                const float d = unpack_f16(iq_rd(blob, wb) & 0xFFFFu) * 0.125;
+                f16vec2 sa, sb2;
+                if (xs) {
+                    const uint s = iq_u8(blob, wb + 66u + io);
+                    sa = f16vec2(float16_t(d * float(2u * (s & 0xFu) + 1u)));
+                    sb2 = f16vec2(float16_t(d * float(2u * (s >> 4u) + 1u)));
+                } else {
+                    sa = f16vec2(float16_t(d * float((qb >> 27u) | 1u)));
+                    sb2 = sa;
+                }
+                [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+                    uint gi, s7;
+                    if (xs) {
+                        const uint q = ((l < 2u ? qa : qb) >> (16u * (l & 1u))) & 0xFFFFu;
+                        gi = q & 0x1FFu;
+                        s7 = q >> 9u;
+                    } else {
+                        gi = (qa >> (8u * l)) & 0xFFu;
+                        s7 = (qb >> (7u * l)) & 0x7Fu;
+                    }
+                    const uint s8 = s7 | ((uint(bitCount(s7)) & 1u) << 7u);
+                    const uvec2 g0 = g16[2u * gi], g1 = g16[2u * gi + 1u];
+                    const uvec2 m0 = sgn[s8 & 0xFu], m1 = sgn[s8 >> 4u];
+                    const f16vec2 s2 = l < 2u ? sa : sb2;
+                    h[4u * l] = mulh2(g0.x ^ m0.x, s2);
+                    h[4u * l + 1u] = mulh2(g0.y ^ m0.y, s2);
+                    h[4u * l + 2u] = mulh2(g1.x ^ m1.x, s2);
+                    h[4u * l + 3u] = mulh2(g1.y ^ m1.y, s2);
+                }
+            } else if (pc.fmt == 19 || pc.fmt == 29) {   // IQ1_S (50 B) / IQ1_M (56 B): value = (8 code - 7 or 9) d sc / 8, code the
+                // GPU grid's nibble (grid value + 1); IQ1_S one scale and delta a sub-block, IQ1_M a scale per 16 values, a delta a point
+                const bool m = pc.fmt == 29;
+                const uint wb = woff + kbx * (m ? 56u : 50u);
+                const uint qs = iq_rd(blob, wb + (m ? 0u : 2u) + 4u * io), qh = iq_rd(blob, wb + (m ? 32u : 34u) + 2u * io) & 0xFFFFu;
+                float sa, sb2;
+                if (m) {
+                    const uint s01 = iq_rd(blob, wb + 48u), s23 = iq_rd(blob, wb + 52u);
+                    const uint dbits = ((s01 & 0xFFFFu) >> 12u) | ((s01 >> 24u) & 0x00F0u) | (((s23 & 0xFFFFu) >> 4u) & 0x0F00u) | ((s23 >> 16u) & 0xF000u);
+                    const uint tmp = (io < 4u ? s01 : s23) >> (16u * ((io >> 1u) & 1u) + 6u * (io & 1u));
+                    const float d = unpack_f16(dbits) * 0.125;
+                    sa = d * float(2u * (tmp & 7u) + 1u);
+                    sb2 = d * float(2u * ((tmp >> 3u) & 7u) + 1u);
+                } else {
+                    sa = unpack_f16(iq_rd(blob, wb) & 0xFFFFu) * 0.125 * float(2u * ((qh >> 12u) & 7u) + 1u);
+                    sb2 = sa;
+                }
+                [[unroll]] for (uint l = 0u; l < 4u; ++l) {
+                    const uint ix = m ? ((qh >> (4u * l)) & 7u) : ((qh >> (3u * l)) & 7u);
+                    const bool neg = m ? ((qh >> (4u * l)) & 8u) != 0u : (qh & 0x8000u) != 0u;
+                    const uint g = IQ_IQ1S_GRID_GPU[((qs >> (8u * l)) & 0xFFu) | (ix << 8u)];
+                    const float off = neg ? 9.0 : 7.0, s = l < 2u ? sa : sb2;
+                    [[unroll]] for (uint q = 0u; q < 2u; ++q) {
+                        vec4 f;
+                        [[unroll]] for (uint k = 0u; k < 4u; ++k) f[k] = (8.0 * float((g >> (8u * k + 4u * q)) & 0xFu) - off) * s;
+                        h[4u * l + 2u * q] = packHalf2x16(f.xy);
+                        h[4u * l + 2u * q + 1u] = packHalf2x16(f.zw);
                     }
                 }
             } else if (pc.fmt == 21) {   // IQ3_S: 110-byte blocks
@@ -252,11 +390,13 @@ void main() {
                 c = uvec4(q8h(w1.x, d), q8h(w1.y, d));
                 d4 = uvec4(q8h(w1.z, d), q8h(w1.w, d));
             }
-            const uint o = XT0 + wr * LD + 4u * wj;
-            pool[o] = a;
-            pool[o + 1u] = b;
-            pool[o + 2u] = c;
-            pool[o + 3u] = d4;
+            {
+                const uint o = XT0 + wr * LD + 4u * wj;
+                pool[o] = a;
+                pool[o + 1u] = b;
+                pool[o + 2u] = c;
+                pool[o + 3u] = d4;
+            }
         }
         barrier();
         if (nlive > 0) {
@@ -264,10 +404,10 @@ void main() {
                 CMA A[2];
                 [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
                     coopMatLoad(A[mt], pool, WT0 + (32u * wm + 16u * mt) * LD + 2u * kk, LD, gl_CooperativeMatrixLayoutRowMajor);
-                [[unroll]] for (uint nt = 0u; nt < 4u; ++nt) {
+                [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) {
                     if (int(16u * nt) >= nlive) continue;   // an empty 16-entry sub-tile (subgroup-uniform)
                     CMB B;
-                    coopMatLoad(B, pool, XT0 + (64u * wn + 16u * nt) * LD + 2u * kk, LD, gl_CooperativeMatrixLayoutColumnMajor);
+                    coopMatLoad(B, pool, XT0 + (ESG * wn + 16u * nt) * LD + 2u * kk, LD, gl_CooperativeMatrixLayoutColumnMajor);
                     acc[0][nt] = coopMatMulAdd(A[0], B, acc[0][nt]);
                     acc[1][nt] = coopMatMulAdd(A[1], B, acc[1][nt]);
                 }
@@ -279,8 +419,8 @@ void main() {
     if (down) {   // each entry's row block to out[ent_dst[e]], times the entry's scale: through the subgroup's 1 KB of the pool
         FOUT o = FOUT(pc.o1_addr);
         [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
-            [[unroll]] for (uint nt = 0u; nt < 4u; ++nt) {
-                const int el = int(64u * wn + 16u * nt);
+            [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) {
+                const int el = int(ESG * wn + 16u * nt);
                 if (el >= ne) continue;
                 const uint rl = n0 + 32u * wm + 16u * mt;
                 coopMatStore(acc[mt][nt], pool, sg * 64u, 4u, gl_CooperativeMatrixLayoutColumnMajor);   // [entry][row]
@@ -328,8 +468,8 @@ void main() {
     FOUT o = FOUT(up ? pc.o2_addr : pc.o1_addr);
     const uint rbase = up ? n0 - uint(pc.n_ff) : n0;
     [[unroll]] for (uint mt = 0u; mt < 2u; ++mt)
-        [[unroll]] for (uint nt = 0u; nt < 4u; ++nt) {
-            const int el = int(64u * wn + 16u * nt);   // the tile's first entry in the workgroup
+        [[unroll]] for (uint nt = 0u; nt < NTS; ++nt) {
+            const int el = int(ESG * wn + 16u * nt);   // the tile's first entry in the workgroup
             if (el >= ne) continue;
             const uint rl = rbase + 32u * wm + 16u * mt;
             if (el + 16 <= ne) {

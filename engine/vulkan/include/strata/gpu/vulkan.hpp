@@ -73,6 +73,8 @@ bool device_has_hw_dot4();             // VK_KHR_shader_integer_dot_product + th
 // VK_KHR_cooperative_matrix enabled with 16x16x16 subgroup matrices of int8 x int8 -> int32 (s8) and / or
 // float16 x float16 -> float32 (f16); STRATA_VK_COOPMAT=0 turns it off
 bool device_has_coopmat(bool s8, bool f16);
+// VK_VALVE_shader_mixed_float_dot_product enabled with float16 x float16 -> float32 dots; STRATA_VK_MIXDOT=0 turns it off
+bool device_has_mixed_dot2();
 const char* device_render_node();      // "/dev/dri/renderD129" (VK_EXT_physical_device_drm) or ""
 const char* device_vendor_name();      // VkPhysicalDeviceProperties.deviceName, verbatim
 

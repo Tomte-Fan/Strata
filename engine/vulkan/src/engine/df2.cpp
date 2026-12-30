@@ -90,10 +90,11 @@ struct PcTopk {
 static_assert(sizeof(PcTopk) == 72, "df2_topk.comp's push block");
 
 struct PcAttn {
-    int32_t ring_slots, window, has_tag, pad0;
+    int32_t ring_slots, window, has_tag, causal;
     uint64_t q, kring, vring, kblk, vblk, anchor_pos, part, tag, epoch;
+    int32_t kv_heads, groups_per_kv;
 };
-static_assert(sizeof(PcAttn) == 88, "df2_attn.comp's push block");
+static_assert(sizeof(PcAttn) == 96, "df2_attn.comp's push block");
 
 // modes 0..7 run their own build of df2_small.comp (df2_small_m<mode>: the other modes folded away); the rest the shared one
 void small(PcSmall& pc, Grid g, const char* what, void* stream) {
@@ -176,7 +177,8 @@ void df2_rms_quant(const float* h, const float* gamma, float* xn, int rows, int 
     small(pc, grid((uint32_t) rows), "rms_quant", stream);
 }
 
-void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream) {
+void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const float* base, int rows, int H, int group, void* xq, float* xd, void* stream, int block_len) {
+    if (block_len > 0) throw std::invalid_argument("df2_conv_quant: per-block conv positions (block_len) are not ported");
     if (H % 32 != 0) throw std::invalid_argument("df2_conv_quant: H must be a multiple of 32");
     PcSmall pc{};
     pc.mode = 2;
@@ -192,7 +194,8 @@ void df2_conv_quant(const float* x, const float* dyn, int dyn_stride, const floa
 }
 
 void df2_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h, const float* gamma, float* xn, int rows, int H, int group,
-                        float eps, void* xq, float* xd, void* stream) {
+                        float eps, void* xq, float* xd, void* stream, int block_len) {
+    if (block_len > 0) throw std::invalid_argument("df2_conv_rms_quant: per-block conv positions (block_len) are not ported");
     if (H > 3 * 1024 || H % 32 != 0) throw std::invalid_argument("df2_conv_rms_quant: H too large");
     PcSmall pc{};
     pc.mode = 3;
@@ -263,14 +266,22 @@ void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void*
     small(pc, grid((uint32_t) (I / 32 + 7) / 8, (uint32_t) rows), "swiglu_quant", stream);
 }
 
+// One workgroup a group of four query heads (dflash2.cu's qgroup), its K/V head the group / groups_per_kv: Flash-Next 32 / 8 heads, Qwen4-35B-A3B
+// 16 / 2.  `causal` masks the block keys after a row's own (df2_block_key_visible; the Qwen4 default, dflash2_attention_mode.hpp).
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
-                   bool causal) {
-    if (causal) throw std::invalid_argument("df2_attention: the Vulkan kernel has no causal mode (STRATA_DF2_ATTN_MODE=causal)");
+                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag,
+                   const int32_t* epoch, bool causal) {
+    const int groups = q_heads / 4;
+    if (q_heads < 4 || q_heads % 4 != 0 || kv_heads < 1 || groups % kv_heads != 0)
+        throw std::invalid_argument("df2_attention: each K/V head must serve whole groups of four query heads (" + std::to_string(q_heads) + " / " +
+                                    std::to_string(kv_heads) + ")");
     PcAttn pa{};
     pa.ring_slots = ring_slots;
     pa.window = window;
     pa.has_tag = tag != nullptr;
+    pa.causal = causal ? 1 : 0;
+    pa.kv_heads = kv_heads;
+    pa.groups_per_kv = groups / kv_heads;
     pa.q = addr(q, "attention");
     pa.kring = addr(kring, "attention");
     pa.vring = addr(vring, "attention");
@@ -282,23 +293,31 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         pa.tag = addr(tag, "attention");
         pa.epoch = addr(epoch, "attention");
     }
-    launch("df2_attn", &pa, sizeof pa, grid((uint32_t) kDf2Kv, (uint32_t) kDf2MaxChunks), 128, "attn_part", stream);
+    // STRATA_DF2_ATTN_F16=1 / 0: the products in packed FP16 (df2_attn_f16.comp) or not.  On for Qwen4, where
+    // it was measured faster with the Q4_0 draft head (dflash2.cpp); it changes the drafts only, every kept token is the model's own
+    static const bool f16 = [] {
+        const char* e = std::getenv("STRATA_DF2_ATTN_F16");
+        if (e && *e) return e[0] == '1';
+#if defined(STRATA_Q4_LITE)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    launch(f16 ? "df2_attn_f16" : "df2_attn", &pa, sizeof pa, grid((uint32_t) groups, (uint32_t) kDf2MaxChunks), 128, "attn_part", stream);
     PcSmall pc{};
     pc.mode = 7;
+    pc.i0 = groups;
     pc.p[0] = pa.part;
     pc.p[1] = addr(xq, "attention");
     pc.p[2] = addr(xd, "attention");
-    small(pc, grid((uint32_t) kDf2Kv * 32 / 2), "attn_merge", stream);
+    small(pc, grid((uint32_t) groups * 32 / 2), "attn_merge", stream);
 }
 
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
-                   int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream, const int64_t* tag,
-                   const int32_t* epoch, bool causal) {
-    if (q_heads != kDf2Kv * kDf2Gqa || kv_heads != kDf2Kv)
-        throw std::invalid_argument("df2_attention: the Vulkan kernel runs the Flash-Next geometry (" + std::to_string(kDf2Kv * kDf2Gqa) +
-                                    " query and " + std::to_string(kDf2Kv) + " K/V heads), not " + std::to_string(q_heads) + " / " +
-                                    std::to_string(kv_heads));
-    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream, tag, epoch, causal);
+                   int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch,
+                   bool causal) {
+    df2_attention(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kDf2Kv * kDf2Gqa, kDf2Kv, part, xq, xd, stream, tag, epoch, causal);
 }
 
 // The BF16 K/V ring is CUDA's (sm_80+ tensor cores); here the ring stays FP32, as before it existed.
@@ -350,13 +369,21 @@ void tile(int mode, const void* blocks, void* qs, void* dpl, int n_in, int64_t c
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) { tile(10, blocks, qs, dpl, n_in, count, stream, "q8_tile"); }
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream) { tile(11, blocks, qs, dpl, n_in, count, stream, "q4_tile"); }
 
-void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream) {
+void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream
+#if defined(STRATA_Q4_LITE)
+              , int ld   // floats from row to row (a padded Q4_0 draft head writes more rows than the vocabulary has); 0: n
+#endif
+) {
+#if !defined(STRATA_Q4_LITE)
+    constexpr int ld = 0;
+#endif
     if ((n + kDf2TopBlocks - 1) / kDf2TopBlocks > 4096) throw std::invalid_argument("df2_topk: too many logits per row");
     if (rows <= 0) return;
     const uint32_t* cidx = scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK;
     PcTopk pc{};
     pc.mode = 0;
     pc.n = n;
+    pc.rows = ld > 0 ? ld : n;
     pc.a = addr(logits, "topk");
     pc.b = addr(scratch, "topk");
     pc.c = addr(cidx, "topk");

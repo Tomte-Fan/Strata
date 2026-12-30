@@ -2,11 +2,13 @@
 //
 //   verify_kernels.cu      gather_rows, mtp_select
 //   s2_expert_grouped.cu   moe_group_resident
+//   native_qsa_indexer.cu  native_qsa_restore_spare (the q4_lite build)
 //   elementwise.cu         copy_from_mapped_multi (as the CUDA's STRATA_MTP_MULTI_COPY=0 path: one copy a launch)
 //
 // Copies and integer bookkeeping: the gate is bitwise.  Host-mapped memory (mtp_select's out / out_p, the
 // mapped side of copy_from_mapped_multi) has no device address on this runtime, so it is bound as a buffer.
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -17,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 
 namespace strata::kernels {
@@ -111,6 +114,29 @@ void mtp_select(const float* R_src, int64_t R_stride, const int32_t* ids, const 
                             with_p ? (const void*) out_p : (const void*) tok_dst};
     run(pc, 1, binds, 2, "mtp_select", stream);
 }
+
+#if defined(STRATA_Q4_LITE)
+// After a rejected draft the index row of the first unfinished block holds a key made from rejected tokens: the spare key goes back.
+void native_qsa_restore_spare(const QsaIndexerLayers& layers, int count, int64_t row, void* stream) {
+    if (!stream || count < 1 || count > QsaIndexerLayers::kMax || row < 0 || row > INT32_MAX / 4)
+        throw std::invalid_argument("native QSA indexer: invalid spare row launch");
+    for (int i = 0; i < count; i += 2) {
+        PcMtp pc{};
+        pc.mode = 3;
+        pc.n = int32_t(row);
+        pc.flags = count - i >= 2 ? 2 : 1;
+        pc.a = addr(layers.dead[i], "qsa_restore_spare");
+        pc.b = addr(layers.pooled[i], "qsa_restore_spare");
+        pc.c = addr(layers.block_pos[i], "qsa_restore_spare");
+        if (pc.flags == 2) {
+            pc.d = addr(layers.dead[i + 1], "qsa_restore_spare");
+            pc.e = addr(layers.pooled[i + 1], "qsa_restore_spare");
+            pc.f = addr(layers.block_pos[i + 1], "qsa_restore_spare");
+        }
+        run(pc, 1, nullptr, 0, "qsa_restore_spare", stream);
+    }
+}
+#endif
 
 void moe_group_resident(const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob,
                         unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst,

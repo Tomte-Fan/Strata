@@ -125,4 +125,19 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (e != kSuccess) refuse(what, "dispatch failed (" + std::to_string(int(e)) + ")");
 }
 
+// engine 0.2.37's SelectorOp overloads (qsa_select.hpp's last block): the verifier and the prompt pass their own
+// immutable choices so a captured graph reads no environment.  Every choice in it picks between CUDA/HIP kernels that
+// upstream documents as giving the same scores and the same ids as the warp scorer and qsa_block_topk_ref, which are
+// the kernels this file ports, so the op chooses nothing here.  The old signatures stay: layer.cpp still calls them.
+void qsa_block_scores(const operations::SelectorOp&, const float* pooled, const float* dead, const float* q_idx,
+                      const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
+                      int64_t active_blocks) {
+    qsa_block_scores(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream, active_blocks);
+}
+
+void qsa_block_topk(const operations::SelectorOp&, const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                    int64_t cap, const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks) {
+    qsa_block_topk(scores, steps, nq, max_blocks, cap, s, ids, stream, active_blocks);
+}
+
 }  // namespace strata::kernels

@@ -23,6 +23,8 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <chrono>
+#include <random>
 
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
@@ -987,6 +989,74 @@ void test_indexer_steps() {
 
 // ---- qsa_decode_attn_step ------------------------------------------------------------------------------
 
+#if defined(STRATA_Q4_LITE)
+// qsa_append_groups_parity.cpp's rewind check: a window of proposed tokens, the tail put back, the kept ones replayed and the
+// spare key restored is a fresh append of the kept tokens alone, for three layers in one call.
+void test_indexer_rewind() {
+    constexpr int D = 128, R = 4, L = 3, cells = 16;
+    const size_t pooled_n = size_t(cells / R + 1) * D;
+    const QsaShapes s = qsa_real_shapes();
+    const std::vector<float> gamma = payload(D, 41), raw = payload(size_t(cells) * D, 77);
+    std::vector<int32_t> pos(cells);
+    for (int i = 0; i < cells; ++i) pos[i] = i;
+    Stream st = nullptr;
+    CHECK_OK(stream_create(&st, 0));
+    float* draw = static_cast<float*>(dev_alloc(raw.size() * 4));
+    float* dgamma = static_cast<float*>(dev_alloc(D * 4));
+    int32_t* dpos = static_cast<int32_t*>(dev_alloc(cells * 4));
+    QsaIndexerBuffers b[L + 1]{};   // 0: the reference
+    for (auto& x : b) {
+        x.tail = static_cast<float*>(dev_alloc(size_t(R - 1) * D * 4));
+        x.dead = static_cast<float*>(dev_alloc(D * 4));
+        x.pooled = static_cast<float*>(dev_alloc(pooled_n * 4));
+        x.block_pos = static_cast<int32_t*>(dev_alloc(4));
+        CHECK(x.tail && x.dead && x.pooled && x.block_pos);
+    }
+    CHECK(draw && dgamma && dpos);
+    CHECK(upload(draw, raw.data(), raw.size() * 4));
+    CHECK(upload(dgamma, gamma.data(), D * 4));
+    CHECK(upload(dpos, pos.data(), cells * 4));
+    auto append = [&](const QsaIndexerBuffers& x, int first, int n) {
+        if (n > 0) native_qsa_indexer_append_steps(draw + size_t(first) * D, dpos + first, 1, n, 0, dgamma, 1e-6f, x, s, cells, RopeScaling{}, st);
+    };
+    int windows = 0, bad = 0, stale = 0;
+    for (int first = 1; first <= 8; first += 1) for (int proposed : {1, 3, 4, 8}) for (int kept = 0; kept <= proposed; ++kept) {
+        for (auto& x : b) CHECK_OK(memset_async(x.block_pos, 0, 4, st));
+        append(b[0], 0, first);
+        for (int l = 1; l <= L; ++l) {
+            append(b[l], 0, first + proposed);
+            CHECK_OK(memcpy_async(b[l].tail, b[0].tail, size_t(R - 1) * D * 4, strata::gpu::kCopyDefault, st));
+            append(b[l], first, kept);
+        }
+        append(b[0], first, kept);
+        const int64_t row = qsa_rewind_row(first, proposed, kept, R);
+        if (row >= 0) {
+            QsaIndexerLayers g{};
+            for (int l = 0; l < L; ++l) { g.dead[l] = b[l + 1].dead; g.pooled[l] = b[l + 1].pooled; g.block_pos[l] = b[l + 1].block_pos; }
+            native_qsa_restore_spare(g, L, row, st);
+            ++stale;
+        }
+        CHECK_OK(stream_synchronize(st));
+        const size_t live = size_t((first + kept) / R + 1) * D;
+        std::vector<float> want(live), got(live);
+        int32_t wp = 0, gp = 0;
+        CHECK(download(want.data(), b[0].pooled, live * 4));
+        CHECK(download(&wp, b[0].block_pos, 4));
+        for (int l = 1; l <= L; ++l) {
+            CHECK(download(got.data(), b[l].pooled, live * 4));
+            CHECK(download(&gp, b[l].block_pos, 4));
+            bad += std::memcmp(want.data(), got.data(), live * 4) != 0 || wp != gp;
+        }
+        ++windows;
+    }
+    std::printf("vk_qsa_test: rewind: %d of %d windows needed the spare key, %d layers differ\n", stale, windows, bad);
+    ++g_checks;
+    if (bad || stale == 0) ++g_fail;
+    for (auto& x : b) for (void* p : {(void*) x.tail, (void*) x.dead, (void*) x.pooled, (void*) x.block_pos}) (void) free_device(p);
+    for (void* p : {(void*) draw, (void*) dgamma, (void*) dpos}) (void) free_device(p);
+}
+#endif
+
 struct AttnPools {
     std::vector<uint16_t> k_pool, v_pool;    // mode 0
     std::vector<int8_t> k_q, v_q;            // mode 1
@@ -1311,7 +1381,9 @@ void test_attention_batch() {
 // over the query's own cells) where the pools are fp16 or int8; the decode pair (chunks + merge) is the reference: the
 // same scores and values, summed in another order, so the gate is a bound - every output within 1e-4 of the largest -
 // on 40 queries whose widths cross the 64-cell chunks (1 .. 300 cells, cap 320), with ids past a resident page.
-void test_prompt_attention(bool i8) {
+// `cm`: qsa_prompt_attn_cm.comp (the matrix cores) where the device has FLOAT16 cooperative matrices, else the vector
+// kernel (STRATA_VK_PA_CM=0); the same bound.
+void test_prompt_attention(bool i8, bool cm) {
     const QsaShapes s = qsa_real_shapes();
     const int nh = int(s.n_head), nhkv = int(s.n_head_kv), sd = int(s.head_dim);
     const int pages = 64, n_q = 40, cap = 320;
@@ -1383,8 +1455,10 @@ void test_prompt_attention(bool i8) {
     qsa_decode_attn_batch(static_cast<const float*>(dq), pools, static_cast<const int32_t*>(dids),
                           static_cast<const int32_t*>(dsteps), cap, s, static_cast<float*>(dscratch),
                           static_cast<float*>(dref), n_q, nullptr);
+    setenv("STRATA_VK_PA_CM", cm ? "1" : "0", 1);
     const bool ran = qsa_prompt_attn_batch(static_cast<const float*>(dq), pools, static_cast<const int32_t*>(dids),
                                            static_cast<const int32_t*>(dsteps), cap, s, static_cast<float*>(dgot), n_q, nullptr);
+    unsetenv("STRATA_VK_PA_CM");
     CHECK(ran);
     CHECK_OK(device_synchronize());
     std::vector<float> got(size_t(n_q * nh * sd)), ref(got.size());
@@ -1399,11 +1473,93 @@ void test_prompt_attention(bool i8) {
     }
     ++g_checks;
     const bool pass = ran && finite && mag > 0.0 && worst <= 1e-4 * mag;
-    std::printf("vk_qsa_test: prompt attention (%s pools, %d queries of 1..300 cells): worst %.3g of max |out| %.3g against the decode pair: %s\n",
-                i8 ? "int8" : "fp16", n_q, worst, mag, pass ? "ok" : "*** OUT OF BOUND ***");
+    std::printf("vk_qsa_test: prompt attention%s (%s pools, %d queries of 1..300 cells): worst %.3g of max |out| %.3g against the decode pair: %s\n",
+                cm ? " (matrix cores where the device has them)" : "", i8 ? "int8" : "fp16", n_q, worst, mag, pass ? "ok" : "*** OUT OF BOUND ***");
     if (!pass) ++g_fail;
     for (void* p : {dk, dv, dks, dvs, dtab, dids, dsteps, dq, dscratch, dref, dgot})
         if (p) CHECK_OK(free_device(p));
+}
+// VK_QSA_BENCH=1: the prompt attention at a 3,965-token prompt's shape (widths min(i + 1, 2048), int8 pools), the
+// vector and the matrix-core kernel, 5 timed calls each after a warm-up.  A measurement, not a check.
+void bench_prompt_attention() {
+    const QsaShapes s = qsa_real_shapes();
+    const int nh = int(s.n_head), nhkv = int(s.head_dim) > 0 ? int(s.n_head_kv) : 0, sd = int(s.head_dim);
+    const int n_q = 3965, cap = 2048;
+    const int pages = (n_q + int(s.page_size) - 1) / int(s.page_size);
+    const int rows = pages * nhkv * int(s.page_size);
+    std::vector<int32_t> table(static_cast<size_t>(pages));
+    for (int i = 0; i < pages; ++i) table[size_t(i)] = i;
+    std::vector<int32_t> ids(static_cast<size_t>(n_q) * cap, 0), steps(static_cast<size_t>(n_q * kStepCount), 0);
+    std::mt19937 rng(5);
+    for (int b = 0; b < n_q; ++b) {
+        const int w = std::min(b + 1, cap);
+        for (int j = 0; j < w; ++j) ids[size_t(b) * cap + j] = w == b + 1 ? j : int(rng() % uint32_t(b + 1));
+        qsa_step_fill(steps.data() + b * kStepCount, w - 1, s);
+    }
+    std::vector<float> q = payload(size_t(n_q) * nh * sd, 81);
+    std::vector<int8_t> kq(size_t(rows) * sd), vq(kq.size());
+    for (size_t i = 0; i < kq.size(); ++i) { kq[i] = int8_t(int(rng() % 255u) - 127); vq[i] = int8_t(int(rng() % 255u) - 127); }
+    std::vector<uint16_t> ksc(size_t(rows) * sd / 64), vsc(ksc.size());   // scales varied 1 : 8 (the V factor's rescaling)
+    for (size_t i = 0; i < ksc.size(); ++i) {
+        ksc[i] = f16_from_f32(0.0025f * float(1 + rng() % 8u));
+        vsc[i] = f16_from_f32(0.005f * float(1 + rng() % 8u));
+    }
+    void* dk = dev_alloc(kq.size());
+    void* dv = dev_alloc(vq.size());
+    void* dks = dev_alloc(ksc.size() * 2);
+    void* dvs = dev_alloc(vsc.size() * 2);
+    void* dtab = dev_alloc(table.size() * 4);
+    void* dids = dev_alloc(ids.size() * 4);
+    void* dsteps = dev_alloc(steps.size() * 4);
+    void* dq = dev_alloc(q.size() * 4);
+    void* dout = dev_alloc(q.size() * 4);
+    upload(dk, kq.data(), kq.size());
+    upload(dv, vq.data(), vq.size());
+    upload(dks, ksc.data(), ksc.size() * 2);
+    upload(dvs, vsc.data(), vsc.size() * 2);
+    upload(dtab, table.data(), table.size() * 4);
+    upload(dids, ids.data(), ids.size() * 4);
+    upload(dsteps, steps.data(), steps.size() * 4);
+    upload(dq, q.data(), q.size() * 4);
+    QsaAttnPools pools;
+    pools.k_q = static_cast<const int8_t*>(dk);
+    pools.v_q = static_cast<const int8_t*>(dv);
+    pools.k_scale = static_cast<const uint16_t*>(dks);
+    pools.v_scale = static_cast<const uint16_t*>(dvs);
+    pools.page_table = static_cast<const int32_t*>(dtab);
+    std::vector<float> ref;   // the vector kernel's output: the matrix-core kernel against it (information)
+    for (const char* mode : {"0", "1"}) {
+        setenv("STRATA_VK_PA_CM", mode, 1);
+        auto call = [&] {
+            qsa_prompt_attn_batch(static_cast<const float*>(dq), pools, static_cast<const int32_t*>(dids),
+                                  static_cast<const int32_t*>(dsteps), cap, s, static_cast<float*>(dout), n_q, nullptr);
+        };
+        call();
+        device_synchronize();
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int r = 0; r < 5; ++r) call();
+        device_synchronize();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 5.0;
+        std::printf("vk_qsa_test: bench: %s kernel %.2f ms a call (%d queries, widths up to %d)\n",
+                    mode[0] == '1' ? "matrix-core" : "vector", ms, n_q, cap);
+        std::vector<float> got(q.size());
+        download(got.data(), dout, got.size() * 4);
+        if (mode[0] == '0') {
+            ref = got;
+        } else {
+            double worst = 0, mx = 0;
+            size_t at = 0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                mx = std::max(mx, double(std::fabs(ref[i])));
+                const double d = std::fabs(double(got[i]) - double(ref[i]));
+                if (!(d <= worst)) { worst = d; at = i; }
+            }
+            std::printf("vk_qsa_test: bench: matrix-core against vector: worst %.3e (max |out| %.3e) at query %zu head %zu\n",
+                        worst, mx, at / size_t(nh * sd), (at / size_t(sd)) % size_t(nh));
+        }
+    }
+    unsetenv("STRATA_VK_PA_CM");
+    for (void* p : {dk, dv, dks, dvs, dtab, dids, dsteps, dq, dout}) free_device(p);
 }
 }  // namespace
 
@@ -1415,6 +1571,10 @@ int main() {
     }
     std::printf("vk_qsa_test: device \"%s\" on %s\n", device_vendor_name(), device_render_node());
     setenv("STRATA_ROPE_TABLE", "1", 1);   // exact angles for the indexer's pooled keys
+    if (std::getenv("VK_QSA_BENCH")) {
+        bench_prompt_attention();
+        return 0;
+    }
 
     test_window();
     test_index();
@@ -1423,10 +1583,15 @@ int main() {
     test_indexer();
     test_indexer_batch();
     test_indexer_steps();
+#if defined(STRATA_Q4_LITE)
+    test_indexer_rewind();
+#endif
     test_attention();
     test_attention_batch();
-    test_prompt_attention(false);
-    test_prompt_attention(true);
+    test_prompt_attention(false, false);
+    test_prompt_attention(true, false);
+    test_prompt_attention(false, true);
+    test_prompt_attention(true, true);
 
     std::printf("vk_qsa_test: %d checks, %d failures\n", g_checks, g_fail);
     return g_fail ? 1 : 0;

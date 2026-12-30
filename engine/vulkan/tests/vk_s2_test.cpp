@@ -21,6 +21,7 @@
 #include <cstring>
 #include <vector>
 
+#include "strata/core/geometry.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "strata/gpu/vulkan.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -53,7 +54,8 @@ static int g_checks = 0;
 
 namespace {
 
-constexpr int H = 2560, FF = 640;
+// the compiled model shape (Flash-Next 2560 / 640, q4_lite 2048 / 512): s2_expert.cpp is built for it
+constexpr int H = (int) strata::core::kCompiledGeometry.n_embd, FF = (int) strata::core::kCompiledGeometry.n_ff;
 constexpr int ROW_GU = H / 4, ROW_D = FF / 4, SC_GU = H / 64, SC_D = FF / 64;
 constexpr size_t O_D_CODES = (size_t) 2 * FF * ROW_GU;
 constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;

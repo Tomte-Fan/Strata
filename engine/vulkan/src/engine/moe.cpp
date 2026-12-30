@@ -20,6 +20,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_router.hpp"
+#include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
@@ -153,6 +154,42 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     Grid g;
     g.x = static_cast<uint32_t>(n_tok);   // one workgroup a token (route_multi's row)
     launched(dispatch((Stream) stream, module_pipe("router_top"), &pc, sizeof pc, nullptr, 0, g, Grid{256, 1, 1}));
+}
+
+// router_top10.cu: the generic router (softmax over every expert in double, a stable top-k, the renormalisation with
+// ggml's clamp) for a shape other than the native router's 512 / 10 - Qwen4-35B-A3B's 256 / 8 on the q4_lite build.
+// shaders/router_generic.comp, one workgroup a token; CUDA's own bounds (k <= 64, n_expert <= 512 a block) narrowed to
+// the shader's: 65 .. 512 experts, k <= 32 (what HIP's fast kernel takes).
+// shaders/router_generic_fast.comp (HIP's router_top10_fast_kernel: the same ids and weights bit for bit, without the
+// serial sum and the barrier-per-step selection; 28 -> see vk_moe_test) by default; STRATA_VK_ROUTER_OLD=1 keeps
+// router_generic.comp.  variant: 0 router_generic.comp, 1 the fast module, 2 the fast module with its serial sum forced.
+static void router_generic_run(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
+                               int variant) {
+    if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
+    if (!stream || n_expert < 65 || n_expert > 512 || k > 32 || n_tokens > 65535 ||
+        (reinterpret_cast<uintptr_t>(logits) & 3u) != 0 || (reinterpret_cast<uintptr_t>(ids) & 3u) != 0 ||
+        (reinterpret_cast<uintptr_t>(weights) & 3u) != 0)
+        throw std::invalid_argument("router_top10: a stream, 65..512 experts, k <= 32, at most 65535 tokens and aligned buffers");
+    struct PcGeneric {
+        int32_t n_tok, n_expert, k, force_serial;   // force_serial: router_generic_fast.comp only (pad in router_generic.comp)
+        uint64_t logits, ids, weights;
+    };
+    static_assert(sizeof(PcGeneric) == 40, "router_generic.comp's push block");
+    const PcGeneric pc{n_tokens, n_expert, k, variant == 2 ? 1 : 0, addr(logits), addr(ids), addr(weights)};
+    Grid g;
+    g.x = static_cast<uint32_t>(n_tokens);
+    launched(dispatch((Stream) stream, module_pipe(variant == 0 ? "router_generic" : "router_generic_fast"), &pc, sizeof pc,
+                      nullptr, 0, g, Grid{256, 1, 1}));
+}
+void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream) {
+    static const bool old = [] { const char* e = std::getenv("STRATA_VK_ROUTER_OLD"); return e && e[0] == '1'; }();
+    router_generic_run(logits, n_tokens, n_expert, k, ids, weights, stream, old ? 0 : 1);
+}
+bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights, void* stream,
+                          int variant) {
+    if (n_tokens <= 0 || n_expert < 65 || n_expert > 512 || k <= 0 || k > 32 || variant < 0 || variant > 2) return false;
+    router_generic_run(logits, n_tokens, n_expert, k, ids, weights, stream, variant);
+    return true;
 }
 
 // native_moe.cu:203 - the window's n_tok rows: blockIdx.y is the token, so this is the single-token dispatch
@@ -386,7 +423,16 @@ static bool shexp_multi_type_ok(int t) {
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
+                         int64_t n_ff, void* stream, const void* x_q8_1_ready,
+#ifdef STRATA_WITH_LOOP
+                         int lfuse, int loop_pass, int64_t loop_layer) {
+    // the Looped adapter's LoRA on the shared expert: this build has no adapter (loop_adapter_stub.cpp refuses
+    // --loop-adapter, and loop_adapter().lora() is null), so a pass index adds nothing here, as on CUDA without one
+    (void) loop_pass;
+    (void) loop_layer;
+#else
+                         int lfuse) {
+#endif
     if (n_tok < 1 || n_tok > kVerifyMaxT || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens (16 in a wide build), native weights, "
                                     "scratch and a stream");

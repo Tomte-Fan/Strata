@@ -27,12 +27,18 @@
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-#define N 2560
-#define HC 4
-#define D 10240
-#define LR 320
+#ifndef GEO_N                   // the compiled geometry (shaders/CMakeLists.txt passes -DGEO_* for a shape other than Flash-Next)
+#define GEO_N 2560
+#define GEO_HC 4
+#define GEO_LR 320
+#define GEO_FF 640
+#endif
+#define N GEO_N
+#define HC GEO_HC
+#define D (N * HC)
+#define LR GEO_LR
 #define WARPS 8
-#define DOWN_BLOCKS 40
+#define DOWN_BLOCKS (LR / WARPS)      // 40 on Flash-Next, 32 on q4_lite
 #define UP_COLS 32
 
 layout(push_constant) uniform Pc {

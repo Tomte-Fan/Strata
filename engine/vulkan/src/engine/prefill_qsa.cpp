@@ -11,6 +11,7 @@
 // The STRATA_ROPE_TABLE=1 path is refused by name.  It replaces cos/sin with the session's float64 table, so
 // taking the analytic angle instead would be a different result rather than a slower one; the decode-side rope
 // kernels carry the table branch, these four do not.
+#include "strata/core/geometry.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/rope.hpp"
@@ -203,7 +204,9 @@ void rms_rope_rows(const float* in, int64_t in_ts, int64_t in_hs, float* out, in
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16) {
     if (T <= 0) return;
     const char* what = "prefill/gate_attn";
-    const int64_t heads = 24, dim = 256;   // the CUDA's own constants for this kernel
+    // the CUDA's own shape for this kernel (CompiledQsaQueryRows): the compiled model's query heads and head width,
+    // 24 x 256 on Flash-Next, 16 x 256 on q4_lite
+    const int64_t heads = strata::core::kCompiledGeometry.n_head, dim = strata::core::kCompiledGeometry.head_dim;
     PcQsa pc{};
     pc.mode = 3;
     pc.width = int32_t(dim);

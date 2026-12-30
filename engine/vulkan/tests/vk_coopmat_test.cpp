@@ -51,6 +51,9 @@ int main() {
                                                                                            : "neither known order (the map is used as measured)");
     }
 
+    if (f16) std::printf("float16 operand orders: A %d, B %d (8 = RDNA4's, 16 = RDNA3's, 0 = other)\n",
+                         strata::kernels::coopmat_a_layout(), strata::kernels::coopmat_b_layout());
+
     std::mt19937 rng(7);
     if (s8) {
         int8_t a[256], b[256];

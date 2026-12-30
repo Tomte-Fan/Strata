@@ -29,15 +29,25 @@ TABLES = {
     # request (the tables are read byte-wise through shifts, exactly as the dots read their grids).
     "ksigns_iq2xs": (128, "u8w"),
     "kmask_iq2xs": (8, "u8w"),
+    # ISTA-DASLab's GSQ-RCO files' IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M experts: appended, so the words above keep their offsets
+    "iq2xxs_grid": (256, "u64"),
+    "iq2xs_grid": (512, "u64"),
+    "iq1s_grid_gpu": (2048, "u32"),
 }
 
 
 def extract(text, name):
-    m = re.search(r"GGML_TABLE_BEGIN\(\s*\w+\s*,\s*" + name + r"\s*,\s*(\d+)\s*\)(.*?)GGML_TABLE_END\(\)",
+    m = re.search(r"GGML_TABLE_BEGIN\(\s*\w+\s*,\s*" + name + r"\s*,\s*(\w+)\s*\)(.*?)GGML_TABLE_END\(\)",
                   text, re.S)
     if not m:
         sys.exit(f"gen_iq_tables: table {name} not found in {HEADER}")
-    count = int(m.group(1))
+    count = m.group(1)
+    if not count.isdigit():   # a count given by a #define (iq1s_grid_gpu's NGRID_IQ1S)
+        d = re.search(r"#define\s+" + count + r"\s+(\d+)", text)
+        if not d:
+            sys.exit(f"gen_iq_tables: {name}: count {count} is not defined in {HEADER}")
+        count = d.group(1)
+    count = int(count)
     vals = [int(t, 0) for t in re.findall(r"0[xX][0-9a-fA-F]+|-?\d+", m.group(2))]
     return count, vals
 
