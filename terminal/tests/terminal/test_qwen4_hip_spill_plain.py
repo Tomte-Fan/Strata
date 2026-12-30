@@ -114,5 +114,16 @@ class Rdna2OnTheMainRoute(unittest.TestCase):
         self.assertEqual(d.drafter, "mtp")
         self.assertIn("--mtp", c["args"])
 
+@mock.patch.object(qwen4_fit, "HIP_SPILL_PLAIN", True)
+class TheVulkanEngine(unittest.TestCase):
+    """The AMD Vulkan engine is planned as "hip"; the rule was measured on HIP, so it does not hold there (nothing else changes: the same card on the HIP engine stays plain)."""
+
+    def test_auto_keeps_the_draft_layer_on_the_vulkan_engine_only(self):
+        with mock.patch("strata_control.qwen4_family._hip_archs_detected", return_value=["gfx1201"]):
+            for vulkan in (True, False):
+                with mock.patch("strata_control.qwen4_family.vulkan_engine", return_value=vulkan):
+                    self.assertEqual(qwen4_fit.mtp_auto_on(16.0, False, "Compact", "AMD Radeon RX 9070 XT", "hip"), vulkan)
+
+
 if __name__ == "__main__":
     unittest.main()
