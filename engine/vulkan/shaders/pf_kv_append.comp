@@ -1,0 +1,120 @@
+// pf_kv_append.comp - the prompt's KV append: kernels/prefill/kernels.cu's
+// kv_append_kernel.  T consecutive cells of K and V into the paged pools, in whichever form the pools are.
+//
+//   mode 0  fp16 pools   the value is hf(x) (CUDA's __float2half_rn), one half per element
+//   mode 1  int8 codes   one max |x| over each 64-value group, scale = f16_rn(amax / 127), codes quantized
+//                        against the STORED scale and clamped to [-127, 127] - the decode append's arithmetic
+//                        (kv_q8.comp), which kv_append_kernel shares
+//
+// Layout: the pools are `[page][kv_head][page_size][head_dim]`, so a cell's row is `(page*2 + kvh)*page_size +
+// pos % page_size`; the int8 scales are four per row (head_dim / 64), the fp16 scale is one per group.
+//
+// One workgroup covers a cell's kv head in one form: 4 groups of 64 values = 256 threads.  CUDA launches one
+// block a group; grouping them is what lets the row's four int8 scales be written as whole 32-bit words by one
+// lane (this backend has no 16-bit storage, and two workgroups sharing a word would race on it).  The 64-value
+// max and everything after it stay within their group, which is one half of a 32-lane subgroup, so the reduction
+// is the CUDA's two-warp tree lane for lane.
+//
+// A page that is not resident (page < 0) is KV streaming's: nothing is written to VRAM, and the host mirror is
+// refused by the caller, so a streamed prompt is not served by this build.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;         // 0 = fp16 pools, 1 = int8 codes + scales; | 4: identity layout (KV streaming's host copy or
+                      // staging pool: block b is page b, every cell written, the table not read)
+    int kv_heads;     // 2
+    int dim;          // 256: the head width
+    int groups;       // dim / 64 = 4
+    int64_t T;
+    int64_t pos0;
+    int64_t page_size;
+    uint64_t k, v;          // K, V: [T][kv_heads][dim] floats
+    uint64_t table;         // int32: logical page -> physical page
+    uint64_t pool_k, pool_v;  // fp16 halves
+    uint64_t q_k, q_v;        // int8 codes
+    uint64_t s_k, s_v;        // fp16 scales, groups per row
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32W { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+#include "f16_rne.glsl"
+
+shared uint sh_h[256];      // mode 0: the halves, so the even lane can write the word
+shared int sh_q[256];       // mode 1: the codes, four to a word
+shared float sh_max[8];     // mode 1: the eight warps' maxima (two per group)
+shared uint sh_sb[4];       // mode 1: the four groups' fp16 scales
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint group = tid >> 6u, gt = tid & 63u;
+    const uint d = group * 64u + gt;
+    const int64_t t = int64_t(gl_WorkGroupID.x);
+    const uint kvh = gl_WorkGroupID.y;
+    const bool is_v = gl_WorkGroupID.z == 1u;
+
+    const int64_t pos = pc.pos0 + t;
+    const float x = (is_v ? F32(pc.v) : F32(pc.k)).f[uint(t * 512 + int64_t(kvh) * 256 + int64_t(d))];
+    const bool ident = (pc.mode & 4) != 0;
+    const int page = ident ? int(pos / pc.page_size) : I32(pc.table).i[uint(pos / pc.page_size)];
+    const uint64_t row = uint64_t(int64_t(page) * 2 + int64_t(kvh)) * uint64_t(pc.page_size) +
+                         uint64_t(pos % pc.page_size);
+
+    if ((pc.mode & 3) == 0) {
+        sh_h[tid] = f16_rtne_(x);
+        barrier();
+        if ((tid & 1u) == 0u && page >= 0) {
+            const uint word = sh_h[tid] | (sh_h[tid + 1u] << 16u);
+            const uint at = uint(row * uint64_t(pc.dim) + uint64_t(d));
+            if (is_v) U32W(pc.pool_v).u[at >> 1u] = word;
+            else U32W(pc.pool_k).u[at >> 1u] = word;
+        }
+        return;
+    }
+
+    // mode 1: the group's max |x| - the 32-lane xor tree, then the two halves of the group
+    float a = abs(x);
+    for (int o = 16; o > 0; o >>= 1) a = max(a, subgroupShuffleXor(a, uint(o)));
+    if ((tid & 31u) == 0u) sh_max[tid >> 5u] = a;
+    barrier();
+    const float amax = max(sh_max[2u * group], sh_max[2u * group + 1u]);
+    // `precise`: CUDA divides in IEEE round-to-nearest (kv_append_kernel has no fast-math), so the driver may not
+    // substitute the reciprocal multiply that moves the low bit of a scale
+    const precise float dm = amax / 127.0f;
+    const uint sb = f16_rtne_(dm);
+    const float sf = unpackHalf2x16(sb).x;   // quantize against the STORED scale, as CUDA does
+    int q = 0;
+    if (sf > 0.0f) {
+        const precise float tv = x / sf;
+        q = int(roundEven(tv));              // __float2int_rn: nearest, ties to even
+        q = q < -127 ? -127 : (q > 127 ? 127 : q);
+    }
+    sh_q[tid] = q;
+    if (gt == 0u) sh_sb[group] = sb;
+    barrier();
+    if (page < 0) return;   // KV streaming: the page is not resident, so VRAM is not written
+
+    // four codes of one word come from four adjacent lanes: one lane writes the packed word
+    if ((gt & 3u) == 0u) {
+        const uint word = (uint(sh_q[tid]) & 0xFFu) | ((uint(sh_q[tid + 1u]) & 0xFFu) << 8u) |
+                          ((uint(sh_q[tid + 2u]) & 0xFFu) << 16u) | ((uint(sh_q[tid + 3u]) & 0xFFu) << 24u);
+        const uint at = uint(row * uint64_t(pc.dim) + uint64_t(d));
+        if (is_v) U32W(pc.q_v).u[at >> 2u] = word;
+        else U32W(pc.q_k).u[at >> 2u] = word;
+    }
+    // one lane writes the row's whole scale run: `groups` is even, so every row starts on a word
+    if (tid == 0u) {
+        const uint base = uint(row * uint64_t(pc.groups));
+        for (int i = 0; i < pc.groups; i += 2) {
+            const uint word = sh_sb[i] | (sh_sb[i + 1] << 16u);
+            if (is_v) U32W(pc.s_v).u[(base + uint(i)) >> 1u] = word;
+            else U32W(pc.s_k).u[(base + uint(i)) >> 1u] = word;
+        }
+    }
+}
