@@ -2600,6 +2600,11 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(ordered_gpus({**base, "args": ["--layer-split", "24"]}, fast_first), [0, 2])
         self.assertEqual(ordered_gpus({**base, "backend": "hip"}, fast_first), [2, 0])           # AMD: same rule
         self.assertEqual(ordered_gpus({**base, "backend": "hip"}, {0: 7.0, 2: 7.0}), [0, 2])      # identical cards (the R9700s)
+        self.assertEqual(ordered_gpus({**base, "backend": "vulkan"}, fast_first), [2, 0])        # the Vulkan engine: AMD cards, same rule
+        with mock.patch("serve.server.hip_speed_scores", return_value=fast_first) as amd, \
+                mock.patch("serve.server.gpu_vram_mib", return_value=None), mock.patch("serve.server.hip_gpu_archs", return_value={}):
+            self.assertEqual(ordered_gpus({**base, "backend": "vulkan"}), [2, 0])                # ... read from the AMD driver, not NVIDIA's
+            self.assertTrue(amd.called)
         self.assertEqual(ordered_gpus(base, {0: 1.0}), [0, 2])                               # a card unmeasured
         self.assertEqual(ordered_gpus({"gpu": 1, "args": []}, {1: 1.0}), [1])
         self.assertEqual(ordered_gpus({"gpu": [0, 1, 2], "args": []}, {0: 3.0, 1: 9.0, 2: 6.0}), [0, 2, 1])
