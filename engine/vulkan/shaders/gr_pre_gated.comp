@@ -1,0 +1,45 @@
+// gr_pre_gated.comp - native_gr_pre_gated of kernels/cuda/native_gr_postops.cu (the unfused GR read):
+// the gated mean over the hyper-connection streams.
+//
+//   product_c = xn[c] * sigmoid(gate[c]);  gate[c] <- product_c
+//   mixed[d]  = mean_c product_c           (the layer's ordered-FMA path)
+//   mixed[d]  = mean_c product_c           (the head's individually-rounded path)
+//
+// The two paths differ only in how the four products are accumulated and scaled, and that is the CUDA
+// kernel's `<Fused>` branch: the layer path is `sum = fma(x, w, sum)` then `scale * sum`; the head path is
+// `sum = c == 0 ? product : sum + product` then `fma(scale, sum, 0)` (ggml SCALE with its +0 bias).  One
+// thread per column.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n_embd;
+    int hc;
+    int fused;   // 1 = the layer path (w_inject present), 0 = the final mixer
+    int pad0;
+    float scale; // 1 / hc
+    int pad1;
+    uint64_t xn, gate, mixed;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+
+float sigmoid_(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+void main() {
+    const uint d = gl_GlobalInvocationID.x;
+    if (d >= uint(pc.n_embd)) return;
+    float sum = 0.0f;
+    for (int c = 0; c < pc.hc; ++c) {
+        const uint i = uint(c) * uint(pc.n_embd) + d;
+        const float x = F32(pc.xn).f[i], w = sigmoid_(F32(pc.gate).f[i]);
+        const float product = x * w;
+        F32(pc.gate).f[i] = product;
+        if (pc.fused != 0) sum = fma(x, w, sum);
+        else sum = c == 0 ? product : sum + product;
+    }
+    F32(pc.mixed).f[d] = pc.fused != 0 ? pc.scale * sum : fma(pc.scale, sum, 0.0f);
+}

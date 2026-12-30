@@ -1,0 +1,199 @@
+// kv_stream.comp - kernels/cuda/kv_stream.cu's streamed K/V: the device-side page table that keeps the attended
+// K/V blocks of a long context in a VRAM slot pool, the rest in pinned host memory (--kv-resident).
+//
+//   kv_stream_reset    (KV_MODE 0)  reset_kernel     grid 128 x 256: every table entry -1, the slots free, ctl 0
+//   kv_stream_resolve  (KV_MODE 1)  resolve_kernel   ONE workgroup of 1024 (RT): the hits take this epoch and their
+//                                                    reference bit, each missing block is claimed once and given a
+//                                                    victim slot by a clock sweep from the hand; ctl[2] = the misses
+//   kv_stream_copy     (KV_MODE 2)  copy_kernel      grid 96 x 128: each missed block's runs from the host copy into
+//                                                    its slot, 16 bytes a thread
+//
+// The algorithm is the CUDA file's, step for step.  Two translations: the block-wide prefix sum (block_scan) is two
+// levels of subgroupInclusiveAdd over 32 subgroups of 32 (pinned), and every __syncthreads that publishes GLOBAL
+// writes to the rest of the block is memoryBarrierBuffer() + barrier() - GLSL's barrier() alone orders shared memory
+// only.  The host copy is read through its device address (gpu::vulkan::host_device_address: cudaHostAlloc's driver
+// memory); the u64 counters at ctl[4..9] are updated as two 32-bit halves.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#ifndef KV_MODE
+#define KV_MODE 0
+#endif
+
+#if KV_MODE == 1
+#define RT 1024
+#elif KV_MODE == 2
+#define RT 128
+#else
+#define RT 256
+#endif
+layout(local_size_x = RT, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer V16 { uvec4 v[]; };
+
+#if KV_MODE == 0
+layout(push_constant) uniform Pc {
+    int64_t n_blocks, n_slots;
+    uint64_t page_table, slot_block, slot_stamp, slot_ref, ctl;
+} pc;
+
+void main() {
+    const int64_t i0 = int64_t(gl_WorkGroupID.x) * RT + int64_t(gl_LocalInvocationIndex);
+    const int64_t st = int64_t(gl_NumWorkGroups.x) * RT;
+    for (int64_t i = i0; i < pc.n_blocks; i += st) I32(pc.page_table).i[uint(i)] = -1;
+    for (int64_t i = i0; i < pc.n_slots; i += st) {
+        I32(pc.slot_block).i[uint(i)] = -1;
+        I32(pc.slot_stamp).i[uint(i)] = -1;
+        I32(pc.slot_ref).i[uint(i)] = 0;
+    }
+    if (i0 < 16) I32(pc.ctl).i[uint(i0)] = 0;
+}
+
+#elif KV_MODE == 1
+#define kStepCount 4
+#define kStepWidth 3
+layout(push_constant) uniform Pc {
+    uint64_t page_table, slot_block, slot_stamp, slot_ref, ctl, miss_block, miss_slot;
+    uint64_t ids, steps;
+    int n_q, cap, page_size, n_slots;
+} pc;
+
+shared int s_nmiss, s_lookups, s_cut;
+shared int warp_sums[32];
+
+void sync_all() {   // __syncthreads with its global-memory visibility
+    memoryBarrierBuffer();
+    memoryBarrierShared();
+    barrier();
+}
+
+// block_scan: the exclusive prefix sum of one int a thread over the workgroup; `total` the sum
+int block_scan(int v, out int total) {
+    const uint lane = gl_SubgroupInvocationID, w = gl_SubgroupID;
+    const int x = subgroupInclusiveAdd(v);
+    if (lane == 31u) warp_sums[w] = x;
+    memoryBarrierShared();
+    barrier();
+    if (w == 0u) {
+        const int t = subgroupInclusiveAdd(warp_sums[lane]);
+        warp_sums[lane] = t;
+    }
+    memoryBarrierShared();
+    barrier();
+    total = warp_sums[31];
+    const int excl = x - v + (w > 0u ? warp_sums[w - 1u] : 0);
+    memoryBarrierShared();
+    barrier();
+    return excl;
+}
+
+void add_u64(uint idx, uint v) {   // ctl[idx], ctl[idx + 1]: a u64 (lo, hi)
+    I32 c = I32(pc.ctl);
+    const uint64_t cur = packUint2x32(uvec2(uint(c.i[idx]), uint(c.i[idx + 1u]))) + uint64_t(v);
+    const uvec2 p = unpackUint2x32(cur);
+    c.i[idx] = int(p.x);
+    c.i[idx + 1u] = int(p.y);
+}
+
+void main() {
+    const uint t = gl_LocalInvocationIndex;
+    I32 pt = I32(pc.page_table), sb = I32(pc.slot_block), ss = I32(pc.slot_stamp), sr = I32(pc.slot_ref);
+    I32 ctl = I32(pc.ctl), mb = I32(pc.miss_block), ms = I32(pc.miss_slot);
+    const int epoch = ctl.i[0] + 1;
+    if (t == 0u) { s_nmiss = 0; s_lookups = 0; }
+    sync_all();
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    int lookups = 0;
+    for (int q = 0; q < pc.n_q; ++q) {
+        const int width = I32(pc.steps).i[q * kStepCount + kStepWidth];
+        const uint64_t qi = pc.ids + uint64_t(q) * uint64_t(pc.cap) * 4ul;
+        for (int i = int(t); i < width; i += RT) {
+            const int b = I32(qi).i[i] / pc.page_size;
+            if (i > 0 && I32(qi).i[i - 1] / pc.page_size == b) continue;   // ids are ascending: one lookup per block
+            ++lookups;
+            const int sl = pt.i[b];
+            if (sl >= 0) {
+                ss.i[sl] = epoch;
+                sr.i[sl] = 1;
+            } else if (sl == -1 && atomicCompSwap(pt.i[b], -1, -2) == -1) {
+                mb.i[atomicAdd(s_nmiss, 1)] = b;
+            }
+        }
+    }
+    if (lookups > 0) atomicAdd(s_lookups, lookups);
+    sync_all();
+    // 2. one victim per miss: a clock sweep from the hand
+    const int need = s_nmiss, n = pc.n_slots;
+    int hand = ctl.i[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = int((int64_t(hand) + int64_t(t)) % int64_t(n));
+        const bool mine = ss.i[j] == epoch;
+        const bool cand = !mine && (sb.i[j] < 0 || sr.i[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, total);
+        const int want = need - got;
+        if (t == 0u) s_cut = RT;
+        sync_all();
+        if (cand && rank == want - 1) s_cut = int(t) + 1;   // the hand stops just past the last slot taken
+        sync_all();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            ms.i[got + rank] = j;
+            ss.i[j] = epoch;   // taken: a sweep that wraps around must not take it twice
+        } else if (int(t) < cut && !mine) {
+            sr.i[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = int((int64_t(hand) + int64_t(cut)) % int64_t(n));
+        sync_all();
+    }
+    // 3. re-point the table; kv_stream_copy fills the slots
+    const int placed = got < need ? got : need;
+    for (int k = int(t); k < need; k += RT) {
+        const int b = mb.i[k];
+        if (k >= placed) { pt.i[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        const int sl = ms.i[k];
+        const int old = sb.i[sl];
+        if (old >= 0) pt.i[old] = -1;
+        sb.i[sl] = b;
+        ss.i[sl] = epoch;
+        sr.i[sl] = 1;
+        pt.i[b] = sl;
+    }
+    if (t == 0u) {
+        ctl.i[0] = epoch;
+        ctl.i[1] = hand;
+        ctl.i[2] = placed;
+        if (placed < need) ctl.i[3] = ctl.i[3] + 1;
+        add_u64(4u, uint(placed));
+        add_u64(6u, uint(s_lookups));
+        add_u64(8u, 1u);
+    }
+}
+
+#else
+layout(push_constant) uniform Pc {
+    uint64_t ctl, miss_block, miss_slot;
+    uint64_t src[4];   // the host copy's arrays (device addresses of pinned host memory)
+    uint64_t dst[4];   // the VRAM slot pools
+    uint len[4];       // bytes of one block in each array (a multiple of 16)
+    int n;
+    int pad;
+} pc;
+
+void main() {
+    const int need = I32(pc.ctl).i[2];
+    for (int k = int(gl_WorkGroupID.x); k < need; k += int(gl_NumWorkGroups.x)) {
+        const uint64_t b = uint64_t(I32(pc.miss_block).i[k]), sl = uint64_t(I32(pc.miss_slot).i[k]);
+        for (int a = 0; a < pc.n; ++a) {
+            V16 s = V16(pc.src[a] + b * uint64_t(pc.len[a]));
+            V16 d = V16(pc.dst[a] + sl * uint64_t(pc.len[a]));
+            for (uint i = gl_LocalInvocationIndex; i < pc.len[a] / 16u; i += RT) d.v[i] = s.v[i];
+        }
+    }
+}
+#endif
