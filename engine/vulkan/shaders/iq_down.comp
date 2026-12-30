@@ -1,0 +1,99 @@
+// iq_down.comp - the down rows of native_expert_grouped (iq_kernels.cu:2211 native_down_kernel).
+//
+// One warp per output row r of n_embd, 8 rows a block: row_dot over the blob's down rows against the q8_1 image
+// the SwiGLU pass wrote (hq), summed with the 32-lane xor tree, written by lane 0 to out[ent_dst[e] * n_embd + r].
+// The K of the down rows is n_ff: nb = n_ff / qk weight blocks, the activation base is e * (n_ff / 32) blocks.
+//
+// Same push/address contract as iq_gu.comp (blobs host-translated through GL_EXT_buffer_reference, pin 32 for
+// the reduction).
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#ifdef STRATA_DOT4_HW   // the _dot4 twin: dp4a is the hardware 4x8-bit dot (iq_dots_impl.glsl)
+#extension GL_EXT_integer_dot_product : require
+#endif
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int fmt;       // Strata type id of the down rows
+    int nb;        // n_ff / qk: weight blocks per row
+    int ipb;       // Fmt<T>::ipb
+    int step;      // Fmt<T>::step
+    int hbir;      // n_ff / 32 * 36: q8_1 bytes per entry row (the row_dot `hq + e * hb` advance)
+    int n_embd;    // output rows
+    int ng;        // unused: kept for the push block's size; the count is read live from GNG
+    int d_rows;    // rows per block: 8 (one warp each) or 32 (8 lanes each, rows of 40 calls)
+    uint d_row;    // bytes per down row
+    uint down_off; // byte offset of the down rows inside the blob
+    uint64_t h_addr;    // the q8_1 image (scratch + 3 * fa)
+    uint64_t out_addr;
+} pc;
+
+layout(std430, binding = 1) readonly buffer GBLOB { uint64_t gblob[]; };
+layout(std430, binding = 2) readonly buffer GSTART { int gstart[]; };
+layout(std430, binding = 3) readonly buffer EDST { int edst[]; };
+layout(std430, binding = 4) readonly buffer GNG { int gng[]; };   // *n_groups, read live like CUDA's `const int ng = *n_groups`
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer FOUT { float f[]; };
+
+#include "iq_dots_impl.glsl"
+#ifndef IQ_FMT
+#define IQ_FMT pc.fmt
+#endif
+
+float warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += subgroupShuffleXor(v, uint(o));
+    return v;
+}
+
+float row_dot(IQ w, IQ x, uint wrow, uint ybase, int lane) {
+    float s = 0.0f;
+    const int total = pc.nb * pc.ipb;
+    for (int k = lane; k < total; k += 32) s += iq_call(IQ_FMT, w, x, wrow, ybase, k / pc.ipb, pc.step * (k % pc.ipb));
+    return warp_sum(s);
+}
+
+#include "iq_rows_impl.glsl"
+
+void main() {
+    // d_rows 32: rows of exactly 40 calls on 8 lanes each (row_dot_40_sub8); 16: rows of exactly 20 calls on 16 lanes
+    // (row_dot_20_sub16); 8: one warp a row
+    const bool sub8 = pc.d_rows == 32, sub16 = pc.d_rows == 16;
+    const int lb = sub8 ? 3 : sub16 ? 4 : 5;
+    const int warp = int(gl_LocalInvocationIndex.x) >> lb;
+    const int lane = int(gl_LocalInvocationIndex.x) & ((1 << lb) - 1);
+    const int r = int(gl_WorkGroupID.x) * pc.d_rows + warp;
+    if (r >= pc.n_embd) return;                                  // warp-uniform
+    const uint off = pc.down_off + uint(r) * pc.d_row;
+    IQ hq = IQ(pc.h_addr);
+    FOUT dst = FOUT(pc.out_addr);
+    // The first group's table entries are read together with the live count, not after it: one dependent round trip
+    // less before the rows start (a small call is a chain of such trips).  In bounds: the grid has at most cap group
+    // rows, the blob table cap entries and the start table cap + 1; an entry at or past the count is never used.
+    const int g0 = int(gl_WorkGroupID.y);
+    const uint64_t blob0 = gblob[g0];
+    const int s0 = gstart[g0], s1 = gstart[g0 + 1];
+    const int ng = gng[0];   // live, as in native_*_kernel
+    for (int g = g0; g < ng; g += int(gl_NumWorkGroups.y)) {
+        const uint64_t bg = g == g0 ? blob0 : gblob[g];
+        if (bg == 0) continue;   // never deref IQ(0): the guard against a plan entry the port could not translate
+        IQ blob = IQ(bg);
+        const int e0 = g == g0 ? s0 : gstart[g], e1 = g == g0 ? s1 : gstart[g + 1];
+        for (int e = e0; e < e1; e += IQ_NC) {   // IQ_NC entries per pass (native_down_kernel's GRP_NC)
+            const int n = min(IQ_NC, e1 - e);
+            uint ycol[IQ_NC];
+            for (int c = 0; c < IQ_NC; ++c) ycol[c] = uint(e + min(c, n - 1)) * uint(pc.hbir);
+            float s[IQ_NC];
+            if (sub8) row_dot_40_sub8(blob, hq, off, ycol, n, lane, s);
+            else if (sub16) row_dot_20_sub16(blob, hq, off, ycol, n, lane, s);
+            else row_dot_multi(blob, hq, off, ycol, n, lane, s);
+            if (lane == 0)
+                for (int c = 0; c < IQ_NC; ++c) {
+                    if (c >= n) break;
+                    dst.f[uint(edst[e + c]) * uint(pc.n_embd) + uint(r)] = s[c];
+                }
+        }
+    }
+}

@@ -1,0 +1,33 @@
+// copy_f32_mapped.comp - the f32 handoff copy, float4 grid-stride: two CUDA kernels as one module, chosen by
+// the has_skip push flag:
+//   copy_from_mapped          (elementwise.cu:299) has_skip=0
+//   copy_or_zero_from_mapped  (verify_kernels.cu:1613) has_skip=1
+// The or-zero variant is the verify window's "write zeros where the check says the pool entries are stale"
+// copy: one u32 device flag decides, uniformly for the launch, whether the window gets src or zeros.  src is
+// mapped pinned host memory (the CUDA `const volatile float4*`), so its loads are volatile.  The host port
+// divides n by 4 (CUDA truncates n/4 too; a multiple-of-4 n and 16-byte aligned pointers are the engine's
+// contract - copy_from_mapped checks them and exits, the port checks the same and exits the same).
+//
+// The bindings are bound AT the argument pointers (the runtime folds each pointer's offset into the
+// descriptor), so every buffer here indexes from 0.
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform P {
+    uint has_skip;  // non-zero: read the flag; whole launch copies or zeroes on *flag == val (binding 3)
+    uint val;
+    uint n4;        // float4 units (the host port refuses a copy of more than 2^32-1 float4 = 64 GiB)
+} p;
+
+layout(binding = 1) readonly buffer Src { volatile vec4 v[]; } bsrc;
+layout(binding = 2) writeonly buffer Dst { vec4 v[]; } bdst;
+layout(binding = 3) readonly buffer Flag { volatile uint v[]; } bflag;
+
+void main() {
+    bool zero = false;
+    if (p.has_skip != 0u) zero = bflag.v[0] == p.val;
+    const uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    for (uint f = gl_GlobalInvocationID.x; f < p.n4; f += stride)
+        bdst.v[f] = zero ? vec4(0.0, 0.0, 0.0, 0.0) : bsrc.v[f];
+}

@@ -1,0 +1,243 @@
+// s2_expert.comp - the S2 expert grouped kernels of kernels/cuda/s2_expert_grouped.cu and the two Q8_0
+// activation quantizers of kernels/cuda/quantize_act.cu (the expert-cache hit path).
+//
+//   mode 0  gu_kernel          gate/up rows, one warp a row, 2-bit codes x a Q8_0 activation, GATE-MAJOR output
+//   mode 1  swiglu_kernel      silu(gate) * up over the gate-major pairs (__expf via iq_expf)
+//   mode 2  down_kernel        down rows, one warp a row, into the router's slot
+//           (modes 0 and 2 with `grouped`: moe_grouped_s2's entries, see GROUPED below)
+//   mode 3  q8_0 quantizer     `scaled` 0: quantize_q8_0_block (f32 d32, DOUBLE divide, rint, clamp -128)
+//                              `scaled` 1: quantize_q8_0_scaled_block (CPU rule: reciprocal multiply, round half
+//                              away from zero, clamp -127, plus the fp32 scale array)
+//
+// THE ARITHMETIC OF MODES 0 AND 2 IS THE CPU EXPERT'S, OVER THE SAME BYTES:
+//
+//     (c_j - 1) * d_w * xhat_j * d_x   ==   d_w * d_x * (sum c_j*xhat_j - sum xhat_j)
+//
+// Both sums are integer, so this port keeps them integer (the CUDA uses __dp4a; any exact integer reduction is
+// the same integer) and does the float work once per 32-element chunk: `acc += dw * dx * (float)(s - hx)` with
+// the product fused, as nvcc contracts it.  `d_w` is fp16 per 64 weights, `d_x` is the Q8_0 block's fp16 `d` -
+// or the caller's fp32 scale when R4.2h's array is supplied (the CPU pool multiplies by `ActQ::scale`).
+//
+// The blob layout is `cpu/expert.cpp`'s: gate/up codes (2*FF rows of H/4 bytes), down codes (H rows of FF/4),
+// gate/up scales (2*FF rows of H/64 fp16), down scales (H rows of FF/64 fp16), in that order.
+//
+// MODE 3 IS ONE THREAD PER EIGHT BLOCKS.  A 34-byte block does not sit on 4-byte boundaries, and an SSBO is
+// written in words, so a thread-per-block writer either races its neighbour on the shared boundary word or
+// writes past the region.  Eight blocks are 272 bytes - whole words, no shares - and the last thread writes
+// only the words its own blocks fill, which is exact whenever the element count is a multiple of 64 (the host
+// requires it; every engine call at 2560 or 640 is).
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+shared uint q8w[68];   // mode 3: the eight blocks' 272 bytes
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int n;          // gu/down: capacity in hits; swiglu: pairs; q8_0: blocks
+    int tok_div;    // gu: the verify window's token stride (0 = off)
+    int scaled;     // q8_0: the CPU-rule variant
+    int H;          // n_embd
+    int FF;         // n_ff
+    int grouped;    // modes 0 / 2: moe_grouped_s2 (below)
+    int pad1;
+    uint64_t blob, slot, dst, x_q8, x_scale, gate_up, hq8, hscale, buf, count, blob_bytes;
+    uint64_t ent_tok;   // grouped: the entry's token row of x_q8 / x_scale
+} pc;
+
+// GROUPED (moe_grouped_s2, s2_expert_grouped.cu:846 / :911, the MTP layer's experts): `blob` is the table of the
+// groups' blob addresses (u64), `slot` grp_start, `count` the group count, `dst` ent_dst and `ent_tok` the
+// entries' tokens.  Entry h is in group g with grp_start[g] <= h < grp_start[g + 1].  Per (row, entry) the lane's
+// chunks, their order, the fused add and the warp sum are the per-row kernels', which is what CUDA's grouped
+// kernels keep too (each output bitwise the per-entry kernel's) - the grouping there saves weight reads, here
+// the rows are read once per entry.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32x { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+int group_of(int h) {
+    const int ng = I32x(pc.count).i[0];
+    int g = 0;
+    while (g + 1 < ng && I32x(pc.slot).i[g + 1] <= h) ++g;
+    return g;
+}
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+#include "q8_1_quant.glsl"   // iq_expf (the same __expf transcription every producer uses)
+
+uint byte_at(uint64_t base, uint off) {
+    return (U32(base).u[off >> 2u] >> (8u * (off & 3u))) & 0xFFu;
+}
+int s8_at(uint64_t base, uint off) {
+    const int b = int(byte_at(base, off));
+    return b > 127 ? b - 256 : b;
+}
+float f16_at(uint64_t base, uint off) {
+    return unpackHalf2x16(byte_at(base, off) | (byte_at(base, off + 1u) << 8u)).x;
+}
+
+float warp_sum_xor(float v) {
+    for (int off = 16; off > 0; off >>= 1) v += subgroupShuffleXor(v, uint(off));
+    return v;
+}
+
+// one row of 2-bit codes against the Q8_0 activation: the lane's partial, then the caller's warp sum
+float row_dot_s2(const uint64_t blob, uint row_off, uint scales_off, uint64_t x_q8, uint64_t x_scale, int n_chunks,
+                 int lane, bool have_scales) {
+    float acc = 0.0f;
+    for (int c = lane; c < n_chunks; c += 32) {
+        const uint cb = row_off + uint(c) * 8u;
+        const uint xb = uint(c) * 34u;   // offset inside x_q8
+        const float dx = have_scales ? F32(x_scale).f[uint(c)] : f16_at(x_q8, xb);
+        int s = 0, hx = 0;
+        for (int j = 0; j < 8; ++j) {
+            const uint cbyte = byte_at(blob, cb + uint(j));
+            const int cw = int((cbyte & 3u) | (((cbyte >> 2) & 3u) << 8) | (((cbyte >> 4) & 3u) << 16) |
+                               (((cbyte >> 6) & 3u) << 24));
+            for (int k = 0; k < 4; ++k) {
+                const int xk = s8_at(x_q8, xb + 2u + uint(4 * j + k));
+                s += ((cw >> (8 * k)) & 0xFF) * xk;
+                hx += xk;
+            }
+        }
+        const float dw = f16_at(blob, scales_off + uint(c >> 1) * 2u);
+        acc = fma(dw * dx, float(s - hx), acc);
+    }
+    return acc;
+}
+
+void main() {
+    const uint H = uint(pc.H), FF = uint(pc.FF);
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = tid & 31u;
+    const uint warps = gl_WorkGroupSize.x >> 5u;
+
+    if (pc.mode == 0) {
+        const uint slot = gl_WorkGroupID.x * warps + (tid >> 5u);
+        const uint rows_per_hit = 2u * FF;
+        const uint total = uint(pc.n) * rows_per_hit;
+        if (slot >= total) return;
+        const uint h = slot / rows_per_hit;
+        uint64_t blob;
+        uint64_t xq = pc.x_q8, xs = pc.x_scale;
+        if (pc.grouped != 0) {
+            if (h >= uint(I32(pc.slot).i[I32(pc.count).i[0]])) return;
+            blob = U64(pc.blob).v[group_of(int(h))];
+            const uint tok = uint(I32(pc.ent_tok).i[h]);
+            xq += tok * (H / 32u) * 34u;
+            xs += tok * (H / 32u) * 4u;
+        } else {
+            if (pc.count != 0u && h >= uint(I32(pc.count).i[0])) return;
+            blob = pc.blob + uint64_t(I32(pc.slot).i[h]) * pc.blob_bytes;
+        }
+        const uint i = slot - h * rows_per_hit;
+        if (pc.grouped == 0 && pc.tok_div > 0) {   // plan v0.3 P6: each hit reads its own token's activation
+            const uint tok = uint(I32(pc.dst).i[h]) / uint(pc.tok_div);
+            xq += tok * (H / 32u) * 34u;   // bytes: one 34-byte block a chunk
+            xs += tok * (H / 32u) * 4u;    // bytes: one f32 a chunk (the scale pointer is in BYTES)
+        }
+        const uint row_gu = H / 4u;
+        const uint o_gu_scales = 2u * FF * row_gu + H * (FF / 4u);
+        const float part = row_dot_s2(blob, i * row_gu, o_gu_scales + i * (H / 64u) * 2u, xq, xs, int(H / 32u),
+                                      int(lane), pc.x_scale != 0u);
+        const float s = warp_sum_xor(part);
+        if (lane != 0u) return;
+        // GATE-MAJOR: slot i is gate row i/2 (even) or up row (i-1)/2 (odd), and the two blocks are separated by
+        // n_hits*FF - the layout swiglu and the down quantizer both assume.
+        const uint r = i >> 1u;
+        const uint base = ((i & 1u) != 0u) ? (uint(pc.n) * FF + h * FF) : (h * FF);
+        F32(pc.gate_up).f[base + r] = s;
+        return;
+    }
+
+    if (pc.mode == 1) {
+        const uint i = gl_GlobalInvocationID.x;
+        if (i >= uint(pc.n)) return;
+        F32 g = F32(pc.gate_up);
+        const float gv = g.f[i], u = g.f[uint(pc.n) + i];
+        g.f[i] = (gv / (1.0f + iq_expf(-gv))) * u;
+        return;
+    }
+
+    if (pc.mode == 2) {
+        const uint row = gl_WorkGroupID.x * warps + (tid >> 5u);
+        const uint total = uint(pc.n) * H;
+        if (row >= total) return;
+        const uint h = row / H;
+        uint64_t blob;
+        if (pc.grouped != 0) {
+            if (h >= uint(I32(pc.slot).i[I32(pc.count).i[0]])) return;
+            blob = U64(pc.blob).v[group_of(int(h))];
+        } else {
+            if (pc.count != 0u && h >= uint(I32(pc.count).i[0])) return;
+            blob = pc.blob + uint64_t(I32(pc.slot).i[h]) * pc.blob_bytes;
+        }
+        const uint r = row - h * H;
+        const uint o_d_codes = 2u * FF * (H / 4u);
+        const uint o_gu_scales = o_d_codes + H * (FF / 4u);
+        const uint o_d_scales = o_gu_scales + 2u * FF * (H / 64u) * 2u;
+        const uint64_t xb = pc.hq8 + uint64_t(h) * (FF / 32u) * 34u;
+        const float part = row_dot_s2(blob, o_d_codes + r * (FF / 4u), o_d_scales + r * (FF / 64u) * 2u, xb,
+                                      pc.hscale + h * (FF / 32u) * 4u, int(FF / 32u), int(lane), pc.x_scale != 0u);
+        const float s = warp_sum_xor(part);
+        if (lane == 0u) F32(pc.buf).f[uint(I32(pc.dst).i[h]) * H + r] = s;
+        return;
+    }
+
+    // mode 3: eight 34-byte blocks a WORKGROUP, a subgroup a block and a lane a value, assembled in shared memory and
+    // written as aligned words.  Every value's arithmetic is the one-thread form's (the block's amax is a max, order-free;
+    // the scale and each quotient the same double divisions); the work was a thread per eight blocks before, 256 fp64
+    // divisions in turn on one lane and its 68 words in private memory - the MTP draft's expert call spent most of its
+    // 46 us there.
+    const uint wg = gl_WorkGroupID.x, t = gl_LocalInvocationIndex, j = t >> 5u, li = t & 31u;
+    const uint first = wg * 8u;
+    if (first >= uint(pc.n)) return;
+    const uint last = min(first + 8u, uint(pc.n));
+    const uint nbytes = (last - first) * 34u;
+    if (t < 68u) q8w[t] = 0u;
+    barrier();
+    const uint b = first + j;
+    if (b < last) {
+        const uint base = j * 34u;
+        const float xi = F32(pc.buf).f[b * 32u + li];
+        const float amax = subgroupMax(abs(xi));
+        uint d16 = 0u;
+        if (pc.scaled != 0) {
+            // quantize_q8_0_scaled_block: the CPU's reciprocal multiply, round half away from zero, clamp -127
+            // (the scale's quotient in double, rounded once: see the history of this rule in git)
+            const float s = amax > 0.0f ? float(double(amax) / 127.0) : 0.0f;
+            const float inv = s > 0.0f ? float(1.0 / double(s)) : 0.0f;
+            if (li == 0u) F32(pc.hscale).f[b] = s;
+            d16 = f16_rtne_(s);
+            const precise float tq = xi * inv;
+            const precise float r = tq + (tq >= 0.0f ? 0.5f : -0.5f);
+            int v = int(r);
+            v = v < -127 ? -127 : (v > 127 ? 127 : v);
+            const uint at = base + 2u + li;
+            atomicOr(q8w[at >> 2u], (uint(v) & 0xFFu) << (8u * (at & 3u)));
+        } else {
+            // quantize_q8_0_block: d32 in f32, the QUOTIENT in double, rint (half to even), clamp -128..127
+            const float d32 = float(double(amax) / 127.0);
+            if (amax != 0.0f) {
+                d16 = f16_rtne_(d32);
+                double q = roundEven(double(xi) / double(d32));
+                if (q > 127.0) q = 127.0;
+                if (q < -128.0) q = -128.0;
+                const uint at = base + 2u + li;
+                atomicOr(q8w[at >> 2u], (uint(int(q)) & 0xFFu) << (8u * (at & 3u)));
+            }
+        }
+        if (li == 0u) atomicOr(q8w[base >> 2u], (d16 & 0xFFFFu) << (8u * (base & 3u)));
+    }
+    barrier();
+    U32 y = U32(pc.hq8);
+    const uint at = (first * 34u) >> 2u;
+    const uint nwords = (nbytes + 3u) / 4u;   // exact while the region's bytes are a multiple of 4 (host-checked)
+    for (uint w = t; w < nwords; w += 256u) y.u[at + w] = q8w[w];
+}
