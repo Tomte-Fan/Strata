@@ -1131,11 +1131,14 @@ def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
 
 
 def _hip_spill_plain_here(archs=None) -> bool:
-    """Is the AMD spill rule on for this PC's HIP cards (``archs`` for tests)?  Off when every card is of a class measured on the main route (HIP_SPILL_PLAIN_OFF_ARCHS); on otherwise, and when no card can be read."""
+    """Is the AMD spill rule on for this PC's HIP cards (``archs`` for tests)?  Off when every card is of a class measured on the main route (HIP_SPILL_PLAIN_OFF_ARCHS); on otherwise, and when no card can be read.
+    Off on the AMD Vulkan engine (engine/vulkan), which is planned as "hip"."""
     if not HIP_SPILL_PLAIN:
         return False
     try:
         from strata_control import qwen4_family
+        if archs is None and qwen4_family.vulkan_engine():       # the AMD Vulkan engine: the rule was measured on HIP
+            return False
         found = qwen4_family._hip_archs_detected(archs)
     except Exception:                                        # noqa: BLE001
         found = []

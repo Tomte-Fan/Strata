@@ -1995,6 +1995,23 @@ class Runner:
         from strata_control import glimmer_family
         return self.s.family == glimmer_family.FAMILY
 
+    def qwen4_dflash2(self, backend: str | None = None, archs=None) -> bool:
+        """Qwen4 with DFlash2: named (--drafting dflash2), or Auto on the AMD Vulkan engine, where Auto is DFlash2 (drafting.qwen4_vulkan_auto).  Never raises."""
+        if not self.is_qwen4():
+            return False
+        mode = str(self.s.drafting or "").strip().lower()
+        if mode == "dflash2":
+            return True
+        if mode not in ("", "auto"):
+            return False
+        try:
+            from strata_control import drafting
+            if backend is None:
+                backend, archs = drafting.hardware_for(None)
+            return drafting.qwen4_vulkan_auto(backend, archs)
+        except Exception:                                    # noqa: BLE001
+            return False
+
     def is_native_strata_family(self) -> bool:
         """A custom native engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air, NemoChonk, Qwen4-35B-A3B, or Muse-Glimmer 1.5)."""
         return (self.is_hy4() or S.is_hy4_gguf_local(self.s) or self.is_inkling() or self.is_ling32()
@@ -3358,6 +3375,12 @@ class Runner:
         backend, archs = drafting.hardware_of_config(cfg, cli_gpus)   # #5109: the config's card family on a mixed NVIDIA + AMD computer; this launch's cards
         mode = self.s.drafting if self.s.drafting is not None else cfg.get("drafting")
         args = cfg.get("args") or []
+        if self.s.drafting is None and self.s.mtp is None and drafting.normalize(mode) == "off" and self.is_qwen4():
+            # setup writes "drafting": "off" into every Qwen4 config as a placeholder: on the AMD Vulkan engine that is Auto (the server's own rule), so the drafter is fetched
+            # with a fresh model and offered at a later start
+            from serve import qwen4_kind
+            if qwen4_kind.vulkan_auto_dflash2(cfg):
+                mode = "auto"
         if cfg.get("mtp") is False and drafting.normalize(mode) == "auto":
             mode = "off"                                     # the Draft layer switch is off and no drafter was chosen since
         elif drafting.normalize(mode) == "auto" and self.split_expected(cfg):
@@ -3438,7 +3461,7 @@ class Runner:
     def ensure_drafter(self, base_path: Path) -> None:
         """Fetch the DFlash2 drafter when this launch will use it and it is not here yet. Never stops the launch: if it cannot be had, the model
         starts with the MTP and the person is told (recommend, never force)."""
-        q4_df2 = self.is_qwen4() and str(self.s.drafting or "").strip().lower() == "dflash2"
+        q4_df2 = self.qwen4_dflash2()
         if self.is_native_strata_family() and not q4_df2:    # Hy4-Flash carries its drafter (DFly2) inside the model file; Inkling-2-Mini's DFlash 2 file is fetched by setup and `setup --update` (setup.inkling_fetch_dflash2)
             return
         from strata_control import drafting, drafting_fetch
@@ -4964,7 +4987,7 @@ class Runner:
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2":
+        if self.is_qwen4() and not self.qwen4_dflash2():
             return self.intel_qwen4_plan_line() or "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
