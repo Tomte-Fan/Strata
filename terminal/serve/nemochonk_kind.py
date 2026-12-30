@@ -292,6 +292,20 @@ def _amd_apu(cfg: dict) -> bool:
     return bool(found) and all(a in AMD_APU_ARCHS for a in found)
 
 
+def vulkan_engine(exe) -> bool:
+    """Is `exe` the AMD Vulkan engine (its folder says backend vulkan: drafting.engine_family_of)?  The run config says "hip" for it too.  It reads no pictures
+    (nemochonk_family.VULKAN_NO_PICTURES_WORDS) and drafts with DMTP-5 by its own rule (VULKAN_DRAFTING_WORDS, vulkan_default_dmtp5), or with LOOK alone (look_args).  False when `exe` is not
+    given; never raises."""
+    if not exe:
+        return False
+    try:
+        from strata_control import drafting
+        text = drafting.engine_file(exe)
+        return text is not None and drafting.engine_family_of(text) == "vulkan"
+    except Exception:  # noqa: BLE001 - not knowing the engine keeps the HIP rules
+        return False
+
+
 def _flag_value(args: list[str], flag: str) -> str | None:
     return next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == flag), None)
 
@@ -481,15 +495,16 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                     gib = round(min(gib, max(0.0, ttm_gib - 2.0)), 2)
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
-    hip_names = _hip_names_for(cfg, exe) if amd else None
-    drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified")
+    vulkan = amd and vulkan_engine(exe)                                       # the AMD Vulkan engine: no pictures (no room held for them); it drafts on every card it runs on and
+    hip_names = _hip_names_for(cfg, exe) if amd else None                      # loads the drafter before it sizes its expert pool, so no drafter room is held either
+    drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified") and not vulkan
     if drafting and "--dmtp5" not in mine and str(cfg.get("backend") or "").lower() != "sycl":
         card = _lead_card(cfg, amd)
         if _card_identifiable(card) and nemochonk_family.draft_arch(card, cfg.get("backend") or "cuda") is None:
             args = _drop(args, "--dmtp5")             # a card whose engine does not draft with DMTP-5 (a 0.2.35 opt-in on a 3090 OOMed): the shard is not loaded, the start says so
             drafting = False
             print(f"[strata] {nemochonk_family.DRAFT_NOT_ON_THIS_CARD_WORDS}", flush=True)
-    vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu"
+    vision_gpu = "--vision" in args and _flag_value(args, "--vision-mode") != "cpu" and (_vision_device_cfg(cfg) or "gpu") != "cpu" and not vulkan
     # Batched ncx never allocates speculative history after READY.
     single = (_flag_value(args, "--parallel") or _flag_value(args, "--batch") or "1") == "1"
     hold = 0.0
@@ -521,7 +536,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                 second = nemochonk_family.vram_cap_gib(sec_gib, sec_reserve)
                 if second:
                     args = [*args, "--vram-gib1", f"{second:g}"]
-    if (single and "--kv-resident" not in args and "--kv-grow" not in args
+    if (single and "--kv-resident" not in args and "--kv-grow" not in args and not vulkan
             and cfg.get("kv_resident") != 0 and not _amd_apu(cfg) and not cfg.get("unified")):
         try:
             ctx_val = int(_flag_value(args, "--ctx") or nemochonk_family.DEFAULT_CONTEXT)
@@ -588,7 +603,8 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--cpu-threads", pw_val]
     overrides = [str(a) for a in mine]
     args = _pack_keys(args, cfg, overrides)
-    args = _peer_pool_args(args, cfg)
+    if not vulkan_engine(exe):                       # the AMD Vulkan engine has no peer pool: it runs on the Main card alone
+        args = _peer_pool_args(args, cfg)
     sycl = str(cfg.get("backend") or "").lower() == "sycl"
     if sycl:
         # ncsy uses tagged GEN requests, with its own limit and flag precedence.
@@ -638,11 +654,78 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     out = memory_args(args, cfg, overrides, exe=exe)
     # #11095 / #11110: shape engines do not accept --prompt-cache-spread.
     out = [a for a in out if a != "--prompt-cache-spread"]
+    out = vulkan_card_drafting(out, cfg, [str(a) for a in mine], exe=exe)
+    out = look_args(out, cfg, [str(a) for a in mine], exe=exe)
     if announce and (sycl or slots == 1):
         note = drafting_default_note(cfg, out, exe=exe)
         if note:
             print(f"[strata] {note}", flush=True)
     return out
+
+
+def _drafting_said(cfg: dict) -> str | None:
+    """The person's drafting word for a pack on the AMD Vulkan engine: setup's or `strata launch`'s `--mtp on|off` (nemochonk_family.VULKAN_DRAFTING_SAID_KEY), else the app's Draft layer
+    switch ("mtp": true / false); None when nothing was said."""
+    said = cfg.get(nemochonk_family.VULKAN_DRAFTING_SAID_KEY)
+    if said in ("on", "off"):
+        return said
+    return "on" if cfg.get("mtp") is True else "off" if cfg.get("mtp") is False else None
+
+
+def _start_card_gib(cfg: dict, card: dict | None) -> float | None:
+    """The video memory (GiB) of the lead card of this start: the card's own figure, else read from the card (_card_gib); None when neither is known."""
+    for k in ("vram_gb", "vram_gib"):
+        if isinstance(card, dict) and card.get(k):
+            try:
+                return float(card[k])
+            except (TypeError, ValueError):
+                pass
+    try:
+        return _card_gib(_gpu_indices(cfg)[0], True)
+    except Exception:  # noqa: BLE001 - not known: the card's name and chip decide alone
+        return None
+
+
+def vulkan_card_drafting(args: list[str], cfg: dict, mine: list[str], *, exe: str | None = None, card: dict | None = None) -> list[str]:
+    """On the AMD Vulkan engine, with nothing said about drafting (_drafting_said: no `--mtp on|off`, no app's Draft layer switch), DMTP-5 follows the card this start runs on, not the card setup
+    ran on (nemochonk_family.vulkan_start_drafting): `--dmtp5` written for an RX 7900 XTX goes on an RX 6900 XT, and on the XTX the shard beside the pack is put in when setup on another card
+    left it out.  LOOK then follows the card in look_args.  The person's word, a `--dmtp5` or `--spec` written by hand, an unknown card, a community GGUF and any other engine: as they are."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if (not model.lower().endswith(".strata") or str(cfg.get("backend") or "").lower() not in ("hip", "rocm") or "--dmtp5" in mine or "--spec" in mine
+            or _drafting_said(cfg) is not None or not vulkan_engine(exe)):
+        return args
+    card = card if card is not None else _lead_card(cfg, True)
+    if not _card_identifiable(card):
+        return args
+    want = nemochonk_family.vulkan_start_drafting(card, _start_card_gib(cfg, card))
+    if want is None:
+        return args
+    if want != "dmtp5" and "--dmtp5" in args:
+        args = _drop(args, "--dmtp5")
+        print(f"[strata] {nemochonk_family.VULKAN_DRAFTING_OFF_WORDS}", flush=True)
+    elif want == "dmtp5" and "--dmtp5" not in args:
+        shard = nemochonk_family.companion_of(model, nemochonk_family.DMTP5_FILE)
+        if shard is not None:                                                    # (no shard beside the pack: the start goes without it, as before)
+            args = [*args, "--dmtp5", str(shard)]
+    return args
+
+
+def look_args(args: list[str], cfg: dict, mine: list[str], *, exe: str | None = None, card: dict | None = None) -> list[str]:
+    """LOOK drafting alone on the AMD Vulkan engine (nemochonk_family.VULKAN_LOOK_WORDS): `--spec 1` is made from the run config's key (LOOK_CONFIG_KEY, written by setup and `strata launch`
+    on the RX 9070 XT / RX 6900 XT class) at every start, unless the app's Off ("mtp": false) says no or the DMTP5 shard drafts (--dmtp5 turns LOOK on with it).  A `--spec` the person wrote
+    by hand stays as it is.  Any other engine (HIP, CUDA, SYCL, Metal) and a community GGUF: the arguments as they are."""
+    model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
+    if not model.lower().endswith(".strata") or str(cfg.get("backend") or "").lower() not in ("hip", "rocm") or "--spec" in mine or not vulkan_engine(exe):
+        return args
+    args = _drop(args, "--spec")
+    look = bool(cfg.get(nemochonk_family.LOOK_CONFIG_KEY)) and _drafting_said(cfg) != "off"
+    if _drafting_said(cfg) is None:                                                  # nothing said: LOOK follows the card of this start, as DMTP-5 does (vulkan_card_drafting)
+        card = card if card is not None else _lead_card(cfg, True)
+        if _card_identifiable(card):
+            look = nemochonk_family.vulkan_start_drafting(card, _start_card_gib(cfg, card)) in ("look", "dmtp5")     # (a DMTP-5 card whose file is not here drafts with LOOK: --dmtp5 below)
+    if look and cfg.get("mtp") is not False and "--dmtp5" not in args:
+        args = [*args, *nemochonk_family.VULKAN_LOOK_FLAG]
+    return args
 
 
 def drafting_default_note(cfg: dict, args: list[str], *, exe: str | None = None) -> str:
@@ -652,6 +735,7 @@ def drafting_default_note(cfg: dict, args: list[str], *, exe: str | None = None)
         backend = str(cfg.get("backend") or "cuda").lower()
         if backend == "metal" or cfg.get("mtp") is False or cfg.get(nemochonk_family.DMTP5_CONFIG_KEY) or "--dmtp5" in args:
             return ""
+        vulkan = backend in ("hip", "rocm") and vulkan_engine(exe)          # the AMD Vulkan engine: its own default (nemochonk_family.vulkan_default_dmtp5, the RX 7900 XTX)
         model = next((str(args[i + 1]) for i, a in enumerate(args[:-1]) if a == "--model"), "")
         if not _is_ncx_model(model):
             return ""
@@ -660,7 +744,8 @@ def drafting_default_note(cfg: dict, args: list[str], *, exe: str | None = None)
         hip_names = _hip_names_for(cfg, exe) if (amd and not unified) else None
         card = None if unified else _lead_card(cfg, amd=amd)
         vram = None if unified else (_card_gib(_gpu_indices(cfg)[0], amd, hip_names=hip_names) if hip_names is not None else _card_gib(_gpu_indices(cfg)[0], amd))
-        return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if nemochonk_family.default_dmtp5(backend, card, unified, vram_gib=vram) else ""
+        on = (not unified and nemochonk_family.vulkan_default_dmtp5(card, vram)) if vulkan else nemochonk_family.default_dmtp5(backend, card, unified, vram_gib=vram)
+        return nemochonk_family.DRAFT_NOT_DOWNLOADED_WORDS if on else ""
     except Exception:  # noqa: BLE001 - a line, never a reason not to start
         return ""
 

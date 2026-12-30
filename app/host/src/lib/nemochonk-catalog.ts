@@ -73,6 +73,7 @@ export function orderNemochonkSizes<T extends { model: string; offered?: boolean
 export const NEMOCHONK_ROW_KEYS = [
   'tier', 'tier_word', 'placement', 'mode', 'words', 'recommended', 'unified', 'context', 'warnings', 'feasible', 'need_more_gb', 'vision', 'dmtp5', 'kv', 'elastic', 'resident_pct',
   'backend', 'mac', 'no_card', 'cards', 'shipped', 'backend_words', 'vision_words', 'vision_device', 'vision_ram_gib', 'drafting_words',
+  'look', // only on a row for the AMD Vulkan engine: lookup drafting (--spec 1) is its default on this card
 ] as const;
 
 /** Drafting is ON by default (0.2.36: Fast Partial-MTP on verified cards): mirrors server/nemochonk.mjs NEMOCHONK_DEFAULT_DMTP5 and nemochonk_fit.DMTP5_VRAM_GIB. */
