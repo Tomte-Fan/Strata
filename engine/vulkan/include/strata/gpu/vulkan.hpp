@@ -10,6 +10,7 @@
 // a machine with no driver at all.  runtime.cpp feeds them the VkPhysicalDevice properties and the
 // VK_EXT_physical_device_drm node numbers it read.
 #pragma once
+#include <cstdio>
 
 #include <mutex>
 #include <atomic>
@@ -143,6 +144,9 @@ bool allocation_range(const void* p, uint64_t* base, uint64_t* bytes);
 /// True when `a` is a VkDeviceAddress inside a live allocation (and when it is not one at all).  A table the
 /// engine may publish either as tokens or as translated addresses needs this to tell the two apart.
 bool address_is_live(uint64_t a);
+
+// After a failed submit: the address the card faulted at, as the driver tells it (VK_EXT_device_fault), one line each.
+void fault_report(std::FILE* f);
 
 /// Counters for tests and the dispatch-cost budget.
 struct Stats {
