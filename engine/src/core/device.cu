@@ -19,7 +19,7 @@ void check(cudaError_t e, const char* what) {
 // A NaN pattern, not zero.  Zeros read from uninitialised memory are indistinguishable from real zeros in a
 // dequantized weight or a masked attention score, which is exactly the kind of wrong-but-plausible value the
 // Phase 1 harnesses kept catching.
-#if !defined(STRATA_GPU_METAL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_VULKAN)
 __global__ void poison_kernel(float* p, uint64_t n_floats) {
     const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_floats) p[i] = __int_as_float(0x7fc00000);
@@ -241,7 +241,7 @@ std::string gpu_arch_problem(int ordinal) {
 }
 
 std::string device_code_error() {
-#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
     return "";   // gpu_arch_problem() checks the HIP architectures against STRATA_HIP_ARCHS, before this point
 #else
     // every .cu of the engine is compiled for the same CMAKE_CUDA_ARCHITECTURES, so this kernel stands for all
@@ -259,6 +259,14 @@ DeviceInfo device_info(int ordinal) {
     if (count == 0) {
 #if defined(STRATA_USE_HIP)
         throw CudaError(std::string("no HIP device is present; this engine was compiled for ") + STRATA_HIP_ARCHS, -1);
+#elif defined(STRATA_GPU_VULKAN)
+        // strata::gpu::g_init_error says WHY (no RADV driver, no AMD card, a refused subgroup pin...); it is
+        // the same sentence strata-device --list-devices prints.  A Vulkan loader with only llvmpipe gets the
+        // software-filter message, never a run into a CPU "device".
+        throw CudaError(strata::gpu::g_init_error.empty()
+                            ? "no Vulkan (RADV) device is present; Strata's Vulkan backend needs an AMD GPU on the Mesa RADV driver"
+                            : strata::gpu::g_init_error,
+                        -1);
 #else
         throw CudaError("no CUDA device is present; Strata needs an NVIDIA GPU (RTX 20 series or newer)", -1);
 #endif
@@ -305,6 +313,11 @@ DeviceInfo device_info(int ordinal) {
 #elif defined(STRATA_USE_HIP)
     d.arch = base_arch(p.gcnArchName);
     if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
+#elif defined(STRATA_GPU_VULKAN)
+    // The Vulkan backend has no compute-capability gate: the RADV driver is the compiler, RDNA2 (gfx1030) is
+    // accepted coopmat-free, and an unidentified chip stays "" - a refusal there is the device
+    // gate's job at selection time (runtime.cpp already refused non-RDNA/llvmpipe devices before we get here).
+    d.arch = p.gcnArchName;   // filled by the runtime from the RADV deviceName / PCI-id tables (vulkan.hpp)
 #else
     // #236: the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON: Pascal sm_60, Volta sm_70) runs on the cards it
     // was built for - refusing them below 7.5 there made the flag useless; the release engine keeps 7.5
@@ -335,6 +348,12 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     if (poison_) {
         uint32_t* h = (uint32_t*) strata::gpu::host_view(base_);
         for (uint64_t i = 0; i < bytes / sizeof(float); ++i) h[i] = 0x7fc00000u;
+    }
+#elif defined(STRATA_GPU_VULKAN)   // no CPU view; dispatch the poison_fill kernel (this is the first device work)
+    if (poison_) {
+        const strata::gpu::Error e = strata::gpu::poison_fill(base_, bytes);
+        if (e != strata::gpu::kSuccess)
+            throw CudaError(std::string("poison_fill: ") + strata::gpu::error_string(e), (int) e);
     }
 #else
     if (poison_) {
