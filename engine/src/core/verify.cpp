@@ -7966,6 +7966,10 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 if (q != cudaErrorNotReady && *seq < want) {
                     trace_ev("NEVER-RANG", k, l, (int64_t) q);
                     trace_dump(stderr);
+#if defined(STRATA_GPU_VULKAN)
+                    strata::gpu::vulkan::fault_report(stderr);
+                    dump_plan(stderr);
+#endif
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
                     return false;
@@ -8640,6 +8644,32 @@ void Verifier::ensure_head_logits(int T, bool sync) const {
 // slot is reused between windows: translation is idempotent (a live address stays), zeros stay zero (the
 // shaders' loop bound is the live n_groups, and they skip zero blobs), and an entry that matches no device
 // allocation - a pinned arena alias, say - is zeroed with one warning rather than left to fault the GPU.
+// The plan slots as the CPU left them, on the error path only: the counts, the group starts and every pointer that is no
+// live allocation (a shader that read one of those would fault).
+void Verifier::dump_plan(std::FILE* f) const {
+    if (h_plan_ == nullptr) return;
+    const int64_t cap = sink_.cap, ptr_off = ((4 + (cap + 1) + 2 * cap) + 1) & ~1ll;
+    std::fprintf(f, "strata verify: seq %u flag %u flagA %u flagB %u, last window %d tokens, layer %u\n", *(volatile uint32_t*) h_seq_,
+                 *(volatile uint32_t*) h_flag_, *(volatile uint32_t*) h_flagA_, *(volatile uint32_t*) h_flagB_, last_t_, cur_layer_);
+    for (int grp = 0; grp < 2; ++grp) {
+        const int32_t* p = h_plan_ + (size_t) grp * (size_t) plan_i32_;
+        std::fprintf(f, "strata verify: plan slot %d: counts %d %d %d %d (cap %lld)\n", grp, p[0], p[1], p[2], p[3], (long long) cap);
+        const struct { const char* name; const unsigned long long* v; const int32_t* start; int64_t n; } t[3] = {
+            {"ptr", (const unsigned long long*) (p + ptr_off), p + 4, std::min<int64_t>(std::max(p[0], 0), cap)},
+            {"ptr2", (const unsigned long long*) (p + ptr_off) + cap, p + ptr_off + 4 * cap, std::min<int64_t>(std::max(p[2], 0), cap)},
+            {"dst2", (const unsigned long long*) (p + dst2_off_), nullptr, std::min<int64_t>(std::max(p[2], 0), sink_.staging_cap)}};
+        for (const auto& e : t) {
+            std::fprintf(f, "  %s (%lld):", e.name, (long long) e.n);
+            for (int64_t i = 0; i < e.n; ++i) {
+                std::fprintf(f, " 0x%llx%s", e.v[i], e.v[i] != 0 && !strata::gpu::vulkan::address_is_live(e.v[i]) ? "(!)" : "");
+                if (e.start != nullptr) std::fprintf(f, "@%d", e.start[i]);
+            }
+            std::fprintf(f, "\n");
+        }
+    }
+    std::fflush(f);
+}
+
 void Verifier::fixup_plan_ptrs() {
     const int64_t cap = sink_.cap;
     unsigned long long* fields[3] = { sink_.ptr, sink_.ptr2, sink_.dst2 };

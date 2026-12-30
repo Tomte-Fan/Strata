@@ -149,13 +149,18 @@ void main() {
     // live, like CUDA's `const int ng = *n_groups`: the table is the engine's plan slot, refilled every window,
     // and entries at or past the live count are zeroed by the fresh plan.  pc.ng stays in the push block for its
     // size but names nothing.
-    // The first group's table entries are read together with the live count, not after it: one dependent round trip
-    // less before the rows start (a small call is a chain of such trips).  In bounds: the grid has at most cap group
-    // rows, the blob table cap entries and the start table cap + 1; an entry at or past the count is never used.
+    // The first group's address is read together with the live count, not after it: one dependent round trip less before
+    // the rows start.  In bounds: the grid has at most cap group rows, the blob table cap entries and the start table
+    // cap + 1; an entry at or past the count is never used.
+    // Its entry range is read only once the address is there.  With all three in flight, an RX 9070 XT (RADV 26.3.3) now
+    // and then used the range (s0, s1) as the address in iq_down: a page fault and a window that never rang, after long
+    // prompts, Flash-Next IQ3_S (2027-01-01; the cause is not known, the table itself was right).
     const int g0 = int(gl_WorkGroupID.y);
     const uint64_t blob0 = gblob[g0];
-    const int s0 = gstart[g0], s1 = gstart[g0 + 1];
     const int ng = gng[0];   // live, as in native_*_kernel
+    // every address has its top bit set, so g1 is g0 (an entry of 0 is skipped below)
+    const int g1 = g0 + int(uint(blob0 >> 63) ^ 1u);
+    const int s0 = gstart[g1], s1 = gstart[g1 + 1];
     for (int g = g0; g < ng; g += int(gl_NumWorkGroups.y)) {
         const uint64_t bg = g == g0 ? blob0 : gblob[g];
         if (bg == 0) continue;   // never deref IQ(0): the guard against a plan entry the port could not translate

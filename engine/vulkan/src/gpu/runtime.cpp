@@ -1145,6 +1145,7 @@ struct StreamImpl {
     std::unordered_map<VkFence, int> fence_waiters;
     std::vector<VkFence> zombie_fences;            // retired while another thread waited on them: the last waiter frees them
     bool persist = false;                          // the open cb is a graph's prerecording: no ONE_TIME_SUBMIT
+    int mark_slot = -1;                            // STRATA_VK_MARKERS: its slot of Rt::marks
     bool capturing = false;
     int ts_slot = -1;                              // STRATA_VK_PROFILE: the open segment's timestamp pair
     VkQueryPool cmd_pool = VK_NULL_HANDLE;         // STRATA_VK_PROFILE=2: a stamp after each command
@@ -1199,6 +1200,9 @@ struct Runtime {
     bool mixdot = false;
     bool idot = false;   // VK_KHR_shader_integer_dot_product enabled: the _dot4 twins of the i-quant modules run
     bool dev_coherent = false;   // VK_AMD_device_coherent_memory enabled: pinned host memory can be device-uncached
+    PFN_vkCmdWriteBufferMarkerAMD marker = nullptr;   // STRATA_VK_MARKERS=1: each dispatch notes its start and its end (marker_report)
+    bool want_marks = false;
+    HostAlloc marks;                                  // [kMarkSlots][2]: the last dispatch started and finished, a stream a slot
     PFN_vkGetMemoryHostPointerPropertiesEXT pfnGetMemoryHostPointerProperties = nullptr;
     bool map_placed = false;   // VK_EXT_map_memory_placed with memoryMapPlaced + memoryUnmapReserve (back_with_gtt)
     uint64_t placed_align = 4096;
@@ -1228,6 +1232,8 @@ struct Runtime {
     // dev_map with a driver call per buffer, and the verify window asks for every plan pointer of every layer -
     // 14 of 25 stack samples of a decode (2026-12-05)
     std::map<uint64_t, uint64_t> bda_map;
+    std::pair<uint64_t, uint64_t> freed[256] = {};   // the last freed ones (address, size), for fault_report
+    uint64_t n_freed = 0;
     std::map<uintptr_t, HostAlloc> host_map;
     std::vector<DevAlloc> retire;                  // freed buffers awaiting a quiet device
     // the maps above are read on every recorded command and changed by allocations on any thread (maps_mu); the
@@ -2171,6 +2177,45 @@ bool open_card() {
         feats.pNext = &abr_e;
         denable.push_back(VK_EXT_DEVICE_ADDRESS_BINDING_REPORT_EXTENSION_NAME);
     }
+    // VK_EXT_device_fault: after a page fault on the card the driver can name the address (fault_report); no cost before
+    VkPhysicalDeviceFaultFeaturesEXT flt_e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    if (have_dev(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &flt_e;
+        vkGetPhysicalDeviceFeatures2(g_rt.phys, &f2);
+        flt_e.deviceFaultVendorBinary = VK_FALSE;
+        flt_e.pNext = nullptr;
+        if (flt_e.deviceFault == VK_TRUE) {
+            flt_e.pNext = feats.pNext;
+            feats.pNext = &flt_e;
+            denable.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+        }
+    }
+#if defined(STRATA_VK_NEMOCHONK)
+    // the NemoChonk engine's shaders (nemochonk/shaders) read bytes, halves and bf16 words through 8- and 16-bit
+    // buffer references and compute in fp16 / int8: those features come on in its own build of this runtime only
+    VkPhysicalDeviceVulkan11Features v11_e{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    {
+        VkPhysicalDeviceVulkan11Features v11_q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+        VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        f2.pNext = &v11_q;
+        vkGetPhysicalDeviceFeatures2(g_rt.phys, &f2);
+        v11_e.storageBuffer16BitAccess = v11_q.storageBuffer16BitAccess;
+        v11_e.uniformAndStorageBuffer16BitAccess = v11_q.uniformAndStorageBuffer16BitAccess;
+        v11_e.pNext = feats.pNext;
+        feats.pNext = &v11_e;
+        v12.storageBuffer8BitAccess = v12_q.storageBuffer8BitAccess;
+        v12.uniformAndStorageBuffer8BitAccess = v12_q.uniformAndStorageBuffer8BitAccess;
+        v12.shaderInt8 = v12_q.shaderInt8;
+        v12.shaderFloat16 = v12_q.shaderFloat16;
+    }
+#endif
+    bool markers = false;
+    if (const char* e = std::getenv("STRATA_VK_MARKERS"); e && e[0] == '1' && have_dev(VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) {
+        denable.push_back(VK_AMD_BUFFER_MARKER_EXTENSION_NAME);
+        markers = true;
+    }
+    g_rt.want_marks = markers;
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.pNext = &feats;
     dci.queueCreateInfoCount = n_qci;
@@ -3367,7 +3412,55 @@ int shader_here(int idx) {
     return idx;
 }
 
+// STRATA_VK_MARKERS=1 (a debug switch, off by default): which dispatch the card was in when a window stopped.  The command processor writes a
+// dispatch's number before it starts and after it ends into pinned memory, which outlives the queue's reset; marker_report names them.
+constexpr uint32_t kMarkSlots = 256, kMarkRing = 1u << 18;
+struct Mark { const char* name; uint32_t groups[3]; uint32_t pc[6]; };
+bool markers_on() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_VK_MARKERS"); return e && e[0] == '1'; }();
+    return on;
+}
+std::vector<Mark>& mark_ring() { static std::vector<Mark> v(markers_on() ? kMarkRing : 1); return v; }
+// a graph's prerecorded commands run for the whole session: their names are kept, under numbers with the top bit set
+constexpr uint32_t kMarkKept = 0x80000000u;
+std::mutex g_kept_mu;
+std::vector<Mark>& kept_marks() { static std::vector<Mark> v; return v; }
+Mark mark_of(uint32_t id) {
+    if ((id & kMarkKept) == 0) return mark_ring()[id % kMarkRing];
+    std::lock_guard<std::mutex> lk(g_kept_mu);
+    const uint32_t i = id & ~kMarkKept;
+    return i < kept_marks().size() ? kept_marks()[i] : Mark{};
+}
+std::atomic<uint32_t> g_mark_no{1}, g_mark_slot{0};
+void marker_report(std::FILE* f) {
+    if (g_rt.marker == nullptr || g_rt.marks.base == nullptr) return;
+    const volatile uint32_t* w = static_cast<const volatile uint32_t*>(g_rt.marks.base);
+    for (uint32_t i = 0; i < kMarkSlots; ++i) {
+        const uint32_t a = w[2 * i], b = w[2 * i + 1];
+        if (a == 0) continue;
+        for (const uint32_t id : {a, b}) {
+            const Mark m = mark_of(id);
+            std::fprintf(f, "strata vulkan: stream %u %s dispatch %u: %s, groups %u x %u x %u, push %u %u %u %u %u %u%s\n", i, id == a && a != b ? "STARTED" : "finished", id,
+                         m.name ? m.name : "-", m.groups[0], m.groups[1], m.groups[2], m.pc[0], m.pc[1], m.pc[2], m.pc[3], m.pc[4], m.pc[5],
+                         a != b && id == a ? " (not finished)" : "");
+            if (a == b) break;
+        }
+    }
+}
+
+// the marker buffer, on a card's first dispatch (the allocator is up by then)
+void marks_open() {
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!g_rt.want_marks) return;
+    if (host_alloc_driver(kMarkSlots * 8, &g_rt.marks))
+        g_rt.marker = reinterpret_cast<PFN_vkCmdWriteBufferMarkerAMD>(vkGetDeviceProcAddr(g_rt.dev, "vkCmdWriteBufferMarkerAMD"));
+    g_rt.want_marks = false;
+    std::fprintf(stderr, "strata vulkan: dispatch markers %s\n", g_rt.marker != nullptr ? "on" : "not available");
+}
+
 bool record_dispatch(StreamImpl* s, const Rec& r, std::string* why) {
+    if (g_rt.want_marks) marks_open();
     const int shader = shader_here(r.shader);
     vulkan::PipelineImpl& pl = g_rt.pipelines[shader];
     if (!g_rt.pipe_created[shader]) {
@@ -3438,6 +3531,23 @@ bool record_dispatch(StreamImpl* s, const Rec& r, std::string* why) {
     // a dispatch with no bindings of its own still gets binding 0 (the codebooks): the static all-tables set
     if (!r.n_bind) set = g_rt.nobind_set;
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_rt.ppl, 0, 1, &set, 0, nullptr);
+    uint32_t mark = 0;
+    VkDeviceSize mark_at = 0;
+    if (g_rt.marker != nullptr) {
+        if (s->mark_slot < 0) s->mark_slot = int(g_mark_slot.fetch_add(1) % kMarkSlots);
+        mark_at = VkDeviceSize(s->mark_slot) * 8;
+        Mark m{kShaders[r.shader].name, {r.indirect ? 0u : r.groups[0], r.groups[1], r.groups[2]}, {}};
+        std::memcpy(m.pc, r.pc, std::min<size_t>(sizeof m.pc, r.pc_bytes));
+        if (s->persist) {
+            std::lock_guard<std::mutex> lk(g_kept_mu);
+            mark = kMarkKept | uint32_t(kept_marks().size());
+            kept_marks().push_back(m);
+        } else {
+            mark = g_mark_no.fetch_add(1) & ~kMarkKept;
+            mark_ring()[mark % kMarkRing] = m;
+        }
+        g_rt.marker(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_rt.marks.buf, mark_at, mark);
+    }
     if (r.indirect != nullptr) {
         // the arguments are written by an earlier dispatch; the stream's barrier between commands (all commands ->
         // all commands, memory write -> memory read) covers the indirect-command read
@@ -3451,6 +3561,7 @@ bool record_dispatch(StreamImpl* s, const Rec& r, std::string* why) {
     } else {
         vkCmdDispatch(cb, r.groups[0], r.groups[1], r.groups[2]);
     }
+    if (mark != 0) g_rt.marker(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, g_rt.marks.buf, mark_at + 4, mark);
     g_rt.n_dispatches.fetch_add(1);
     return true;
 }
@@ -4639,6 +4750,48 @@ bool buffer_base(const void* device_pointer, const void** base, uint64_t* offset
 }
 
 // The converse of address_is_dead: is this a VkDeviceAddress that some live allocation contains?
+void fault_report(std::FILE* f) {
+    if (!impl::g_ready || f == nullptr) return;
+    impl::marker_report(f);
+    const auto get = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(vkGetDeviceProcAddr(impl::g_rt.dev, "vkGetDeviceFaultInfoEXT"));
+    VkDeviceFaultCountsEXT n{VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT};
+    if (get == nullptr || get(impl::g_rt.dev, &n, nullptr) != VK_SUCCESS || n.addressInfoCount == 0) {
+        std::fprintf(f, "strata vulkan: the driver names no faulting address\n");
+        return;
+    }
+    std::vector<VkDeviceFaultAddressInfoEXT> at(n.addressInfoCount);
+    std::vector<VkDeviceFaultVendorInfoEXT> vendor(n.vendorInfoCount);
+    VkDeviceFaultInfoEXT info{VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT};
+    info.pAddressInfos = at.data();
+    info.pVendorInfos = vendor.data();
+    n.vendorBinarySize = 0;
+    if (get(impl::g_rt.dev, &n, &info) < 0) return;
+    for (uint32_t i = 0; i < n.addressInfoCount; ++i)
+        std::fprintf(f, "strata vulkan: the card faulted at 0x%llx (+- %llu, type %d), %s\n", (unsigned long long) at[i].reportedAddress,
+                     (unsigned long long) at[i].addressPrecision, (int) at[i].addressType,
+                     impl::bda_live(at[i].reportedAddress) ? "inside a live allocation" : "in no live allocation");
+    // what lies around that address, and which freed allocation held it
+    std::shared_lock<std::shared_mutex> ml(impl::g_rt.maps_mu);
+    for (uint32_t i = 0; i < n.addressInfoCount; ++i) {
+        const uint64_t a = at[i].reportedAddress;
+        auto hi = impl::g_rt.bda_map.upper_bound(a);
+        if (hi != impl::g_rt.bda_map.begin()) {
+            const auto lo = std::prev(hi);
+            std::fprintf(f, "strata vulkan: below it: 0x%llx, %llu bytes, its end %lld bytes before the address\n", (unsigned long long) lo->first,
+                         (unsigned long long) lo->second, (long long) (a - lo->first - lo->second));
+        }
+        if (hi != impl::g_rt.bda_map.end())
+            std::fprintf(f, "strata vulkan: above it: 0x%llx, %llu bytes, %llu bytes after the address\n", (unsigned long long) hi->first,
+                         (unsigned long long) hi->second, (unsigned long long) (hi->first - a));
+        for (uint64_t k = 0; k < 256 && k < impl::g_rt.n_freed; ++k) {
+            const auto& d = impl::g_rt.freed[(impl::g_rt.n_freed - 1 - k) % 256];
+            if (a + 4096 >= d.first && a < d.first + d.second + 4096)
+                std::fprintf(f, "strata vulkan: freed allocation 0x%llx, %llu bytes, held it (%llu frees ago)\n", (unsigned long long) d.first,
+                             (unsigned long long) d.second, (unsigned long long) k);
+        }
+    }
+}
+
 bool address_is_live(uint64_t a) {
     if (a == 0) return false;
     if (impl::g_ready && impl::g_rt.bda && impl::bda_live(a)) return true;
@@ -4861,7 +5014,10 @@ Error free_device(void* p) {
             std::lock_guard<std::mutex> rl(impl::g_rt.retire_mu);
             impl::g_rt.retire.push_back(it->second);   // a submitted cb may still reference it: destroy at quiet
         }
-        if (it->second.bda) impl::g_rt.bda_map.erase(it->second.bda);
+        if (it->second.bda) {
+            impl::g_rt.freed[impl::g_rt.n_freed++ % 256] = {it->second.bda, it->second.size};
+            impl::g_rt.bda_map.erase(it->second.bda);
+        }
         impl::g_rt.dev_map.erase(it);
         ml.unlock();
         impl::retire_locked();
