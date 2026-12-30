@@ -293,8 +293,8 @@ def _amd_apu(cfg: dict) -> bool:
 
 
 def vulkan_engine(exe) -> bool:
-    """Is `exe` the AMD Vulkan engine (its folder says backend vulkan: drafting.engine_family_of)?  The run config says "hip" for it too.  It reads no pictures
-    (nemochonk_family.VULKAN_NO_PICTURES_WORDS) and drafts with DMTP-5 by its own rule (VULKAN_DRAFTING_WORDS, vulkan_default_dmtp5), or with LOOK alone (look_args).  False when `exe` is not
+    """Is `exe` the AMD Vulkan engine (its folder says backend vulkan: drafting.engine_family_of)?  The run config says "hip" for it too.  It reads pictures
+    when its manifest says so (nemochonk_family.vulkan_exe_pictures) and drafts with DMTP-5 by its own rule (VULKAN_DRAFTING_WORDS, vulkan_default_dmtp5), or with LOOK alone (look_args).  False when `exe` is not
     given; never raises."""
     if not exe:
         return False
@@ -476,7 +476,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
         if total > 0:
             build = nemochonk_family.build_of_file(model) or nemochonk_family.DEFAULT_BUILD
             from strata_control import nemochonk_fit
-            vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if _vision_device_cfg(cfg) == "cpu" else 0.0
+            vision_ram = float(cfg.get("nemochonk_vision_ram_gib") or 0.0) if (_vision_device_cfg(cfg) == "cpu" or vulkan_engine(exe)) else 0.0      # (the AMD Vulkan engine: in RAM on either device)
             embd_ram = nemochonk_fit.embd_ram_gib(build)
             need_gib = nemochonk_fit.experts_gib(build)
             if "--peer-pool" in args:                            # the peer card holds a resident expert shard, so only the residual experts need pinned RAM
@@ -495,7 +495,7 @@ def memory_args(args: list[str], cfg: dict, mine: list[str], *, environ=None, ex
                     gib = round(min(gib, max(0.0, ttm_gib - 2.0)), 2)
             args = [*args, "--ram-gib", f"{gib:g}"]
     amd = str(cfg.get("backend") or "").lower() in ("hip", "rocm")          # an AMD card is read through the amdgpu files / ADL2, NVML has nothing for it
-    vulkan = amd and vulkan_engine(exe)                                       # the AMD Vulkan engine: no pictures (no room held for them); it drafts on every card it runs on and
+    vulkan = amd and vulkan_engine(exe)                                       # the AMD Vulkan engine: its picture reader takes no video memory (no room held for it); it drafts on every card it runs on and
     hip_names = _hip_names_for(cfg, exe) if amd else None                      # loads the drafter before it sizes its expert pool, so no drafter room is held either
     drafting = "--dmtp5" in args and not _amd_apu(cfg) and not cfg.get("unified") and not vulkan
     if drafting and "--dmtp5" not in mine and str(cfg.get("backend") or "").lower() != "sycl":
@@ -607,6 +607,10 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
             args += ["--cpu-threads", pw_val]
     overrides = [str(a) for a in mine]
     args = _pack_keys(args, cfg, overrides)
+    if "--vision" in args and "--vision" not in mine and str(cfg.get("backend") or "").lower() in ("hip", "rocm") and vulkan_engine(exe) and not nemochonk_family.vulkan_exe_pictures(exe):
+        args = _drop(_drop(args, "--vision"), "--vision-mode")      # an older AMD Vulkan engine does not know the flag and would not start: text only, as its INFO line says
+        if announce:
+            print(f"[strata] {nemochonk_family.VULKAN_NO_PICTURES_WORDS}", flush=True)
     if not vulkan_engine(exe):                       # the AMD Vulkan engine has no peer pool: it runs on the Main card alone
         args = _peer_pool_args(args, cfg)
     sycl = str(cfg.get("backend") or "").lower() == "sycl"

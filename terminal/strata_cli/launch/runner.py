@@ -2285,8 +2285,8 @@ class Runner:
         if self.is_nemochonk() and self.nemochonk_on_mac():
             if s.vision in ("on", "yes", "gpu"):
                 s.vision = "cpu"                                            # the Mac engine runs Pixtral vision on CPU in unified RAM (#12287)
-        elif self.is_nemochonk() and self.nemochonk_on_vulkan():
-            s.vision = "off"                                                # the AMD Vulkan engine reads no pictures yet (nemochonk_family.VULKAN_NO_PICTURES_WORDS): no Vision shard is fetched
+        elif self.is_nemochonk() and self.nemochonk_on_vulkan() and not self.nemochonk_vulkan_pictures():
+            s.vision = "off"                                                # an AMD Vulkan engine without the picture reader (nemochonk_family.VULKAN_NO_PICTURES_WORDS): no Vision shard is fetched
         elif self.is_nemochonk() and s.vision in ("on", "yes"):
             s.vision = self.nemochonk_vision_device()                      # the owner rule: a card under 24 GB reads pictures on the processor, 24 GB or more (and a unified-memory PC) on the card
         return s.vision
@@ -2333,7 +2333,7 @@ class Runner:
             build = nemochonk_family.build_of_file(bargs[bargs.index("--model") + 1]) if "--model" in bargs[:-1] else None
             build = build or (str(self.s.model) if str(self.s.model) in nemochonk_family.ALL_BUILDS else nemochonk_family.DEFAULT_BUILD)
             gpus = [{**g, "vram_gb": g.get("vram_gb") or (float(g.get("vram_total_mib") or 0) / 1024.0)} for g in gpus]
-            return nemochonk_fit.default_drafting(build, gpus, ram, backend=backend, unified=unified, vision=self.s.vision not in ("off", "no") and not vulkan,
+            return nemochonk_fit.default_drafting(build, gpus, ram, backend=backend, unified=unified, vision=self.s.vision not in ("off", "no") and (not vulkan or self.nemochonk_vulkan_pictures()),
                                                   ctx=int(self.s.context or nemochonk_family.DEFAULT_CONTEXT), vulkan=vulkan)
         except Exception:                                                   # noqa: BLE001 - not knowing the card: the plain start
             return False
@@ -2368,10 +2368,18 @@ class Runner:
             return True
 
     def nemochonk_on_vulkan(self) -> bool:
-        """The NemoChonk engine in use here is the AMD Vulkan engine (nemochonk_family.vulkan_engine): no pictures; its own drafting default."""
+        """The NemoChonk engine in use here is the AMD Vulkan engine (nemochonk_family.vulkan_engine): its own drafting default, pictures when it declares them."""
         try:
             from strata_control import nemochonk_family
             return nemochonk_family.vulkan_engine()
+        except Exception:                                                   # noqa: BLE001
+            return False
+
+    def nemochonk_vulkan_pictures(self) -> bool:
+        """The AMD Vulkan engine in use here reads pictures (nemochonk_family.vulkan_pictures)."""
+        try:
+            from strata_control import nemochonk_family
+            return nemochonk_family.vulkan_pictures()
         except Exception:                                                   # noqa: BLE001
             return False
 
@@ -2385,7 +2393,7 @@ class Runner:
         try:
             comp = self.catalog.computer()
             unified = any((g.get("unified_gb") or g.get("uma") or str(g.get("vendor") or "").lower() == "apple") for g in (comp.usable_gpus or comp.gpus or []))
-            return nemochonk_fit.vision_device(None, comp.main_vram_gb or None, unified)
+            return nemochonk_fit.vision_device(None, comp.main_vram_gb or None, unified, **({"vulkan": True} if self.nemochonk_on_vulkan() else {}))
         except Exception:                                                   # noqa: BLE001 - not knowing the card is the processor
             return "cpu"
 
