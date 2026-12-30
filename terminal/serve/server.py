@@ -4680,7 +4680,7 @@ class Vision:
             except (RuntimeError, OSError) as e:
                 text = str(e) + chr(10) + vision_log_tail(log, since=since)
                 if not vision_reader.retry_gpu_start(linux=sys.platform.startswith("linux"), arm=platform.machine().lower() in ("aarch64", "arm64"),
-                                                     hip="hip" in Path(str(args[0])).name.lower(), text=text, retries_done=retries,
+                                                     hip=vision_reader.is_amd_reader(args[0]), text=text, retries_done=retries,
                                                      next_start_s=time.monotonic() - first + vision_reader.CONTEXT_RETRY_WAIT_S):
                     if prof and retries:
                         print(f"vit-prof: GPU reader did not start after {retries} retries, {time.monotonic() - first:.2f} s", flush=True)
@@ -4710,7 +4710,7 @@ class Vision:
         never the NVIDIA card NVML answers first (#9823)."""
         args, _log, env = self.spawn
         name = Path(str(args[0])).name.lower()
-        amd = "hip" in name
+        amd = vision_reader.is_amd_reader(args[0])
         intel = "sycl" in name
         key = "HIP_VISIBLE_DEVICES" if amd else "ZE_AFFINITY_MASK" if intel else "CUDA_VISIBLE_DEVICES"
         return amd, intel, (env if env is not None else os.environ).get(key)
@@ -5569,7 +5569,7 @@ def engine_args(cfg: dict, exe: str | None = None, *, announce: bool = True) -> 
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args and vision_reader.keeps_reader_room(cfg["vision"].get("exe")):
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[strata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
