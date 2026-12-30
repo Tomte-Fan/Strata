@@ -449,6 +449,12 @@ public:
     int cur_block = -1;
     void sub(const char* name, const float* p, size_t n) { if (sub_cb) sub_cb(name, p, n); }
 
+    // PICTURES: while img_on, every [IMG] (id 10) row of a prompt chunk takes the next row of img_rows (the encoder's output, [n][D]) for its embedding
+    static constexpr int32_t kImgToken = 10;
+    std::vector<float> img_rows;
+    size_t img_next = 0;
+    bool img_on = false;
+
     // state
     int past = 0;
     std::vector<float*> gdp_S, gdp_prev;

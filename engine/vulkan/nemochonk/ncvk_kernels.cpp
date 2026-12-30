@@ -394,6 +394,20 @@ void relu2(Stream q, float* x, size_t n) { elem(q, 0, n, x, nullptr, nullptr); }
 void scale_inplace(Stream q, float* a, size_t n, float s) { elem(q, 1, n, a, nullptr, nullptr, 1, s); }
 void add_out(Stream q, float* o, const float* a, const float* b, size_t n) { elem(q, 2, n, a, b, o); }
 void add_inplace(Stream q, float* a, const float* b, size_t n) { elem(q, 3, n, a, b, nullptr); }
+static void vis_el(Stream q, int mode, size_t n, float* a, const float* b, float* c, int wp) {
+    PIPE(p, "nc_vis_el");
+    struct { uint64_t a, b, c; uint32_t n; int32_t wp, mode; } pc{addr(a), b ? addr(b) : 0, c ? addr(c) : 0, static_cast<uint32_t>(n), wp, mode};
+    launch(q, p, pc, stride_groups(n, 256));
+}
+void vis_rope(Stream q, float* t, const float* cs, int n, int wp) { vis_el(q, 0, static_cast<size_t>(n) * 1024, t, cs, nullptr, wp); }
+void vis_swiglu(Stream q, float* a, const float* b, size_t n) { vis_el(q, 1, n, a, b, nullptr, 1); }
+void vis_gelu(Stream q, float* a, size_t n) { vis_el(q, 2, n, a, nullptr, nullptr, 1); }
+void vis_unfold(Stream q, const float* x, float* out, int nt, int wp) { vis_el(q, 3, static_cast<size_t>(nt) * 8192, const_cast<float*>(x), nullptr, out, wp); }
+void vis_attn(Stream q, const float* qr, const float* k, const float* v, float* out, int n) {
+    static const vk::Pipeline p = pipe(vk::device_has_mixed_dot2() ? "nc_vis_attn_d2" : "nc_vis_attn");
+    struct { uint64_t q, k, v, o; int32_t n; float scale; } pc{addr(qr), addr(k), addr(v), addr(out), n, 0.08838834764831845f};  // 1 / sqrt(128)
+    launch(q, p, pc, cdiv(static_cast<size_t>(n), 64), 16);
+}
 void spread3(Stream q, const float* emb, float* st, int T, int D) { elem(q, 4, static_cast<size_t>(T) * D, emb, st, nullptr, D); }
 void wide_write(Stream q, const float* pre, const float* upd, float* out, float w0, float w1, float w2, float g0, float g1, float g2, int T, int D) {
     const float w[3] = {w0, w1, w2}, g[3] = {g0, g1, g2};

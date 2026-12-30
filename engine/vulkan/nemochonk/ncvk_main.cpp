@@ -210,6 +210,12 @@ static int strata_entry(int argc, char** argv) {
         else if (a == "--reserve-gib") o.reserve_gib = std::atof(nx().c_str());
         else if (a == "--pool-gib") o.pool_gib = std::atof(nx().c_str());
         else if (a == "--prefix-cache") so.prefix_cache = std::atoi(nx().c_str()) != 0;
+        else if (a == "--vision") so.vision = nx();
+        else if (a == "--vision-mode") {
+            const std::string m = nx();
+            so.vision_cpu = m == "cpu";
+            if (m != "gpu" && m != "cpu" && m != "auto") { std::fprintf(stderr, "--vision-mode takes auto, cpu or gpu\n"); return 2; }
+        }
         else if (a == "--max-ckpts") so.max_ckpts = std::max(1, std::atoi(nx().c_str()));
         else if (a == "--prof") o.prof = true;
         else if (a == "--dmtp5") o.dmtp5 = nx();
