@@ -233,6 +233,27 @@
 #include "qsa_prompt_attn_cm_spv.h"
 #include "iq_mmq_cm_spv.h"
 #include "iq_mmq_h11_spv.h"
+#include "iq_mmq_h11_f10_spv.h"
+#include "iq_mmq_h11_f11_spv.h"
+#include "iq_mmq_h11_f12_spv.h"
+#include "iq_mmq_h11_f13_spv.h"
+#include "iq_mmq_h11_f14_spv.h"
+#include "iq_mmq_h11_f16_spv.h"
+#include "iq_mmq_h11_f17_spv.h"
+#include "iq_mmq_h11_f18_spv.h"
+#include "iq_mmq_h11_f19_spv.h"
+#include "iq_mmq_h11_f20_spv.h"
+#include "iq_mmq_h11_f21_spv.h"
+#include "iq_mmq_h11_f22_spv.h"
+#include "iq_mmq_h11_f23_spv.h"
+#include "iq_mmq_h11_f29_spv.h"
+#include "iq_mmq_h11_f42_spv.h"
+#include "iq_mmq_h11_p18_spv.h"
+#include "iq_mmq_h11_p20_spv.h"
+#include "iq_mmq_h11_p21_spv.h"
+#include "iq_mmq_h11_p22_spv.h"
+#include "iq_mmq_h11_p23_spv.h"
+#include "iq_mmq_h11_p42_spv.h"
 #include "gdn_chunk_spv.h"
 #include "gdn_chunk_prep_spv.h"
 #include "gdn_chunk_prep16_spv.h"
@@ -245,6 +266,9 @@
 #include "qsa_prompt_attn_rf16_spv.h"
 #include "pf_gemm_cm_spv.h"
 #include "pf_gemm_cm256_spv.h"
+#include "pf_gemm_cmg_spv.h"
+#include "pf_hcd_cmg_spv.h"
+#include "pf_upmix_cmg_spv.h"
 #include "pf_upmix_cm_spv.h"
 #include "pf_upmix_d2_spv.h"
 #include "pf_hcd_cm_spv.h"
@@ -875,6 +899,29 @@ constexpr ShaderEntry kShaders[] = {
     {"qsa_prompt_attn_cm", "qsa_prompt_attn_cm", qsa_prompt_attn_cm_spv, sizeof(qsa_prompt_attn_cm_spv), false, 32, 256, kNeedCmF16},
     {"iq_mmq_cm", "iq_mmq_cm", iq_mmq_cm_spv, sizeof(iq_mmq_cm_spv), false, 32, 256, kNeedCmS8},
     {"iq_mmq_h11", "iq_mmq_h11", iq_mmq_h11_spv, sizeof(iq_mmq_h11_spv), false, 32, 256, kNeedCmF16},
+    // iq_mmq_h11.comp -DH11_FMT=<type>: one weight format a module (the fused prompt experts, fused_native.cpp)
+    {"iq_mmq_h11_f10", "iq_mmq_h11_f10", iq_mmq_h11_f10_spv, sizeof(iq_mmq_h11_f10_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f11", "iq_mmq_h11_f11", iq_mmq_h11_f11_spv, sizeof(iq_mmq_h11_f11_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f12", "iq_mmq_h11_f12", iq_mmq_h11_f12_spv, sizeof(iq_mmq_h11_f12_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f13", "iq_mmq_h11_f13", iq_mmq_h11_f13_spv, sizeof(iq_mmq_h11_f13_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f14", "iq_mmq_h11_f14", iq_mmq_h11_f14_spv, sizeof(iq_mmq_h11_f14_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f16", "iq_mmq_h11_f16", iq_mmq_h11_f16_spv, sizeof(iq_mmq_h11_f16_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f17", "iq_mmq_h11_f17", iq_mmq_h11_f17_spv, sizeof(iq_mmq_h11_f17_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f18", "iq_mmq_h11_f18", iq_mmq_h11_f18_spv, sizeof(iq_mmq_h11_f18_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f19", "iq_mmq_h11_f19", iq_mmq_h11_f19_spv, sizeof(iq_mmq_h11_f19_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f20", "iq_mmq_h11_f20", iq_mmq_h11_f20_spv, sizeof(iq_mmq_h11_f20_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f21", "iq_mmq_h11_f21", iq_mmq_h11_f21_spv, sizeof(iq_mmq_h11_f21_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f22", "iq_mmq_h11_f22", iq_mmq_h11_f22_spv, sizeof(iq_mmq_h11_f22_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f23", "iq_mmq_h11_f23", iq_mmq_h11_f23_spv, sizeof(iq_mmq_h11_f23_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f29", "iq_mmq_h11_f29", iq_mmq_h11_f29_spv, sizeof(iq_mmq_h11_f29_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_f42", "iq_mmq_h11_f42", iq_mmq_h11_f42_spv, sizeof(iq_mmq_h11_f42_spv), false, 32, 256, kNeedCmF16},
+    // -DH11_PFMT=<type>: the same with the next K stage loaded ahead of the products (STRATA_VK_H11_PF)
+    {"iq_mmq_h11_p18", "iq_mmq_h11_p18", iq_mmq_h11_p18_spv, sizeof(iq_mmq_h11_p18_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p20", "iq_mmq_h11_p20", iq_mmq_h11_p20_spv, sizeof(iq_mmq_h11_p20_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p21", "iq_mmq_h11_p21", iq_mmq_h11_p21_spv, sizeof(iq_mmq_h11_p21_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p22", "iq_mmq_h11_p22", iq_mmq_h11_p22_spv, sizeof(iq_mmq_h11_p22_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p23", "iq_mmq_h11_p23", iq_mmq_h11_p23_spv, sizeof(iq_mmq_h11_p23_spv), false, 32, 256, kNeedCmF16},
+    {"iq_mmq_h11_p42", "iq_mmq_h11_p42", iq_mmq_h11_p42_spv, sizeof(iq_mmq_h11_p42_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk", "gdn_chunk", gdn_chunk_spv, sizeof(gdn_chunk_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk_prep", "gdn_chunk", gdn_chunk_prep_spv, sizeof(gdn_chunk_prep_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=1
     {"gdn_chunk_prep16", "gdn_chunk", gdn_chunk_prep16_spv, sizeof(gdn_chunk_prep16_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=2
@@ -887,6 +934,9 @@ constexpr ShaderEntry kShaders[] = {
     {"qsa_prompt_attn_rf16", "qsa_prompt_attn_rf", qsa_prompt_attn_rf16_spv, sizeof(qsa_prompt_attn_rf16_spv), false, 32, 128, kNeedCmF16},   // -DBL=16
     {"pf_gemm_cm", "pf_gemm_cm", pf_gemm_cm_spv, sizeof(pf_gemm_cm_spv), false, 32, 256, kNeedCmF16},
     {"pf_gemm_cm256", "pf_gemm_cm256", pf_gemm_cm256_spv, sizeof(pf_gemm_cm256_spv), false, 32, 256, kNeedCmF16},
+    {"pf_gemm_cmg", "pf_gemm_cmg", pf_gemm_cmg_spv, sizeof(pf_gemm_cmg_spv), false, 32, 256, kNeedCmF16},
+    {"pf_hcd_cmg", "pf_hcd_cmg", pf_hcd_cmg_spv, sizeof(pf_hcd_cmg_spv), false, 32, 256, kNeedCmF16},
+    {"pf_upmix_cmg", "pf_upmix_cmg", pf_upmix_cmg_spv, sizeof(pf_upmix_cmg_spv), false, 32, 256, kNeedCmF16},
     // the hyper-connection read's up projection + gr_mix_r (gr_upmix): pf_gemm_cm's subgroup layout, and pf_gemm_big_d2's
     {"pf_upmix_cm", "pf_upmix_cm", pf_upmix_cm_spv, sizeof(pf_upmix_cm_spv), false, 32, 256, kNeedCmF16},
     {"pf_upmix_d2", "pf_upmix_d2", pf_upmix_d2_spv, sizeof(pf_upmix_d2_spv), false, 32, 256},

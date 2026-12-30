@@ -184,6 +184,13 @@ int main() {
     run_case(23, 20, 4000);                    // its IQ4_XS gate/up layer
     run_case(22, 42, 4000);                    // IQ2_S gate/up, Q2_0 down
     run_case(18, 42, 4000);                    // IQ3_XXS gate/up, Q2_0 down
+    run_case(12, 7, 4000);                     // Unsloth's Flash-Next UD-Q4_K_XL: Q4_K gate/up with Q5_1 down, Q5_K or Q6_K with Q8_0
+    run_case(13, 8, 4000);
+    run_case(14, 8, 4000);
+    run_case(23, 7, 4000);
+    run_case(14, 14, 4000, 2048, 512);         // Qwen4's UD-Q6_K_XL
+    run_case(14, 8, 4000, 2048, 512);
+    run_case(8, 8, 4000, 2048, 512);
     // Qwen4-35B-A3B's Unsloth files (n_embd 2048, n_ff 512): UD-Q4_K_XL's three pairs, UD-IQ4_XS's IQ4_XS / Q4_K
     run_case(12, 13, 4000, 2048, 512);
     run_case(12, 14, 4000, 2048, 512);

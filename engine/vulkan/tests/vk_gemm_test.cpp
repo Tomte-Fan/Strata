@@ -320,7 +320,20 @@ int main() {
                                 {"N512 K2560", 512, 2560}};
         const char* bt = std::getenv("VK_GEMM_BENCH_T");   // another prompt length (the short prompts' skinny products)
         const int64_t T = bt != nullptr ? std::atoll(bt) : 3999;
+        const char* only = std::getenv("VK_GEMM_BENCH_ONLY");   // only the shapes whose name holds one of these ','-separated words
+        const char* er = std::getenv("VK_GEMM_BENCH_REPS");     // timed repetitions (10), after as many untimed ones
+        const int reps = er != nullptr && std::atoi(er) > 0 ? std::atoi(er) : 10;
         for (const Shape& sh : shapes) {
+            if (only != nullptr && *only) {
+                bool hit = false;
+                std::string o(only);
+                for (size_t a = 0; a <= o.size();) {
+                    const size_t b2 = o.find(',', a) == std::string::npos ? o.size() : o.find(',', a);
+                    if (b2 > a && std::string(sh.name).find(o.substr(a, b2 - a)) != std::string::npos) hit = true;
+                    a = b2 + 1;
+                }
+                if (!hit) continue;
+            }
             std::vector<uint16_t> x(size_t(T * sh.K)), w(size_t(sh.N * sh.K));
             for (auto& v : x) v = f16_from_f32(unit() * 2.0f - 1.0f);
             for (auto& v : w) v = f16_from_f32(unit() * 0.1f - 0.05f);
@@ -340,9 +353,8 @@ int main() {
                         gemm.f16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dw), static_cast<float*>(dy),
                                  T, sh.N, sh.K, 0, 0.0f);
                 };
-                run();
+                for (int r = 0; r < reps; ++r) run();
                 stream_synchronize(stream);
-                const int reps = 10;
                 const auto t0 = std::chrono::steady_clock::now();
                 for (int r = 0; r < reps; ++r) run();
                 stream_synchronize(stream);
