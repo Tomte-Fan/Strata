@@ -1,0 +1,129 @@
+// qsa_topk.comp - topk_512_step of kernels/cuda/qsa.cu:307 (the token path's selection).
+//
+// One 256-thread block selects the `width` largest cells of the step's n_kv scores, ties broken by the LOWEST
+// cell index, and emits them ASCENDING.  That is the order `qsa_index_step`'s consumer and the CUDA capture
+// contract require (`ref/qsa.py` pins the same rule; numpy is `np.lexsort((arange, -scores))`).
+//
+// The algorithm is the CUDA kernel's, step for step:
+//   * a total-order key over the f32 bits, so one integer comparison gives numpy's order (+0 for -0, NaN
+//     never selected);
+//   * binary lifting for the threshold: the largest key `v` with count(key >= v) >= width;
+//   * every chunk counts its strictly-greater and equal cells; a chunk's equal cells use the shared
+//     `eq_budget = width - count(> threshold)` in ascending order;
+//   * the per-chunk selections are prefix-summed and the emit walks each chunk ASCENDING, which is the tie
+//     rule itself.
+//
+// One block, 256 threads, no shuffle: the reductions are shared-memory scans like CUDA's.  Not pinned.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    uint64_t scores;
+    uint64_t step;
+    uint64_t ids;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+
+#define TOPK_THREADS 256
+
+shared int s_a[TOPK_THREADS];
+shared int s_b[TOPK_THREADS];
+shared int s_cgt;
+
+// Total order over f32: the same key as qsa.cu's order_key (+0 for -0, NaN never selected).
+uint order_key(float s) {
+    const float v = s + 0.0f;
+    if (v != v) return 0u;
+    const uint b = floatBitsToUint(v);
+    return (b & 0x80000000u) != 0u ? ~b : (b | 0x80000000u);
+}
+
+void main() {
+    const int n_kv = I32(pc.step).i[1];
+    const int width = I32(pc.step).i[3];
+    const int t = int(gl_LocalInvocationIndex);
+    const int chunk = (n_kv + TOPK_THREADS - 1) / TOPK_THREADS;
+    const int lo = t * chunk;
+    int hi = lo + chunk;
+    if (hi > n_kv) hi = n_kv;
+
+    // binary lifting: the largest key v with count(key >= v) >= width
+    uint v = 0u;
+    for (int bit = 31; bit >= 0; --bit) {
+        const uint cand = v | (1u << uint(bit));
+        int c = 0;
+        for (int j = lo; j < hi; ++j)
+            if (order_key(F32(pc.scores).f[uint(j)]) >= cand) ++c;
+        s_a[t] = c;
+        barrier();
+        for (int s = TOPK_THREADS / 2; s > 0; s >>= 1) {
+            if (t < s) s_a[t] += s_a[t + s];
+            barrier();
+        }
+        const int tot = s_a[0];
+        barrier();
+        if (tot >= width) v = cand;
+    }
+    const uint thr = v;
+
+    // counts of the strictly-greater and equal cells, then thread 0's exclusive prefixes
+    int gt = 0, eq = 0;
+    for (int j = lo; j < hi; ++j) {
+        const uint k = order_key(F32(pc.scores).f[uint(j)]);
+        if (k > thr) ++gt;
+        else if (k == thr) ++eq;
+    }
+    s_a[t] = gt;
+    s_b[t] = eq;
+    barrier();
+    if (t == 0) {
+        int ag = 0, ae = 0;
+        for (int i = 0; i < TOPK_THREADS; ++i) {
+            const int g = s_a[i], e = s_b[i];
+            s_a[i] = ag;
+            s_b[i] = ae;
+            ag += g;
+            ae += e;
+        }
+        s_cgt = ag;   // where the equal-to-threshold cells start
+    }
+    barrier();
+    const int off_eq = s_b[t];
+    const int eq_budget = width - s_cgt;
+
+    // how many this chunk selects, so the ascending emit lands at its prefix
+    int sel = 0;
+    {
+        int e = off_eq;
+        for (int j = lo; j < hi; ++j) {
+            const uint k = order_key(F32(pc.scores).f[uint(j)]);
+            if (k > thr) ++sel;
+            else if (k == thr && e < eq_budget) { ++sel; ++e; }
+        }
+    }
+    s_a[t] = sel;
+    barrier();
+    if (t == 0) {
+        int a = 0;
+        for (int i = 0; i < TOPK_THREADS; ++i) {
+            const int c = s_a[i];
+            s_a[i] = a;
+            a += c;
+        }
+    }
+    barrier();
+
+    // emit, walking the cells ASCENDING: that is the "first by index" tie rule
+    int w = s_a[t];
+    int e = off_eq;
+    for (int j = lo; j < hi; ++j) {
+        const uint k = order_key(F32(pc.scores).f[uint(j)]);
+        if (k > thr) I32(pc.ids).i[uint(w++)] = j;
+        else if (k == thr && e < eq_budget) { ++e; I32(pc.ids).i[uint(w++)] = j; }
+    }
+}
