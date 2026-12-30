@@ -83,6 +83,14 @@ void repack_s8k(const uint8_t* src, int N, int K, uint8_t* dst) {
     for (auto& t : th) t.join();
 }
 
+// the cards the loans to the expert cache were measured on: on by default there
+static bool loans_measured() {
+    gpu::DeviceProp dp{};
+    if (gpu::get_device_properties(&dp, 0) != gpu::kSuccess) return false;
+    for (const char* k : {"GFX1201", "9070", "NAVI21", "6900", "7900 XTX"}) if (std::strstr(dp.name, k)) return true;
+    return false;
+}
+
 void Engine::load(const Opts& op) {
     o = op;
     if (const char* e = std::getenv("NCVK_WIN_LOSSY")) o.lossy = std::atoi(e) != 0;  // (lossy verify windows: Opts::lossy)
@@ -204,19 +212,26 @@ void Engine::load(const Opts& op) {
 
     if (CH <= 0) {
         // the prompt buffers grow with the chunk (~0.9 MiB a row), and what they take is taken from the expert pool.  A card with little
-        // VRAM (under 14 GiB free here: the 16 GB cards) reads the prompt 1024 rows at a time, every other card 2048.  --chunk / --tmax sets it.
+        // VRAM (under 14 GiB free here: the 16 GB cards) reads the prompt 1024 rows at a time without the loan
+        // below and 2048 with it, every other card 2048 and 4096.  --chunk / --tmax sets it.
         //   RX 6900 XT, 2026-12-20, --ctx 32768: 2048 -> 1024 rows gives 3123 -> 3509 resident experts, decode 49.3 -> 51.1 tok/s
         //     (4096 + 256), 8 chats x 200 50.2 -> 52.3, prompt 1200 -> 971 tok/s (HIP 0.1.85: 380 / 48.8)
         //   RX 9070 XT, 2026-12-20, the resident experts computed beside the miss copy: 3084 -> 3472 resident experts, 8 chats x 200
         //     63.3 -> 66.5 tok/s, 4096-token prompt ~1830 -> ~1390 tok/s (HIP from main, gfx1201: 64.2-65.1 / 576-608)
+        //   With the prompt rows lent to the expert cache between prompts (kLoanPrompt) 2048 rows cost a small card's chats next to nothing:
+        //   RX 6900 XT, 2026-12-28: an 8048-token prompt 796 -> 1072 tok/s, decode after it 57.4 -> 56.5, an 8-turn conversation 60.4 -> 60.1
+        //   RX 9070 XT, 2026-12-28: an agent's turns of ~1850 new tokens 1.82-2.10 -> 1.27-1.56 s to the first token, decode in them
+        //     87.3 -> 89.2, a conversation 73.8 -> 72.6, 8 chats 74.7 -> 74.2; the same tokens on both
         const double fgc = free_gib();
-        CH = (fgc > 0 && fgc < 14.0) ? 1024 : 2048;
-        // RX 6900 XT, 2026-12-28, with the prompt rows lent to the expert cache between prompts (kLoanPrompt): an 8048-token prompt
-        //   796 -> 1072 tok/s with 2048 rows, decode after it 57.4 -> 56.5, an 8-turn conversation 60.4 -> 60.1, the same tokens
-        gpu::DeviceProp dp{};
-        const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
         const char* pl = std::getenv("NCVK_PROMPT_LOAN");
-        if ((std::strstr(nm, "NAVI21") || std::strstr(nm, "6900")) && (!pl || std::atoi(pl) != 0)) CH = 2048;
+        const bool lent = pl ? std::atoi(pl) != 0 : loans_measured();
+        //     --ctx 131072: that prompt 1054 -> 1521 tok/s, decode after it 88.8 -> 85.7, the conversation 71.9 -> 70.5
+        //   4096 rows, 2026-12-28, the same tokens.  RX 7900 XTX: an 8048-token prompt 1945 -> 2310 tok/s (HIP 0.1.96: 2331), the 200 tokens after
+        //     it 144.5 -> 136.8 tok/s, prompt and a reply of 943 tokens 8.84 -> 8.26 s, a conversation 121.4 -> 119.7; --ctx 131072: 1845 -> 2212.
+        //     Not on the 16 GB cards: at --ctx 131072 the RX 6900 XT gains 6% of the prompt for 4% of a conversation, the RX 9070 XT's
+        //     conversation falls from 70.5 to 57.8 tok/s
+        const bool small = fgc > 0 && fgc < 14.0;
+        CH = lent ? (small ? 2048 : 4096) : (small ? 1024 : 2048);
     }
     alloc_state();
     if (!o.dmtp5.empty()) o.spec = true;
@@ -247,8 +262,9 @@ void Engine::load(const Opts& op) {
     tiles_cap = 2 * (static_cast<size_t>(CH) * 10 / 8 + 1100);
     tiles_d = dalloc<Tile>(tiles_cap);
     tiles_h = halloc<Tile>(tiles_cap);
-    y1 = dalloc<float>(static_cast<size_t>(CH) * 10 * 4096);
-    xall = dalloc<float>(static_cast<size_t>(CH) * 10 * 768);
+    // (the verify windows keep their missed experts in y1's first 10 * kHistSlots expert slots: the layer ring, n_lring)
+    y1 = dalloc_rows(static_cast<size_t>(CH), 10 * 4096, o.spec ? 10 * kHistSlots * scratch_bytes / (10 * 4096 * 4) + 1 : 16);
+    xall = dalloc_rows(static_cast<size_t>(CH), 10 * 768);
     rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     pool = new Pool(std::max(2u, std::min(12u, std::thread::hardware_concurrency() / 2)));
@@ -460,12 +476,7 @@ void Engine::alloc_state() {
     // (server phases, tok/s without -> with, 2026-12-22: greedy chat 57.4 -> 58.8, sampled 55.9 -> 57.4, conversation 55.1 -> 56.5, long
     // prompt 55.2 -> 56.2; the same tokens), the RX 7900 XTX (--dmtp5 server with the prompt-end admissions, 2026-12-23: conversation
     // 193.1-193.6 -> 206.5-206.9, regenerate 162.7-164.1 -> 173.3-174.7, long prompt 148.8-150.9 -> 158.9-159.3)
-    bool loan_card = false;
-    {
-        gpu::DeviceProp dp{};
-        const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
-        for (const char* k : {"GFX1201", "9070", "NAVI21", "6900", "7900 XTX"}) if (std::strstr(nm, k)) loan_card = true;
-    }
+    const bool loan_card = loans_measured();
     {
         const char* e = std::getenv("NCVK_KV_LOAN");
         const char* eb = std::getenv("NCVK_KV_BAND");
@@ -495,20 +506,22 @@ void Engine::alloc_state() {
     qn = dalloc_rows(C, 24 * 128); kn = dalloc_rows(C, 72 * 128); beta = dalloc<float>(C * 72); decay = dalloc<float>(C * 24);
     gout = dalloc_rows(C, 24 * 64); gu = dalloc_rows(C, 1536);
     qd = dalloc_rows(C, 4096); ikr = dalloc<float>(C * 128); ato = dalloc_rows(C, 4096);
-    glog = dalloc<float>(C * 512); wts = dalloc<float>(C * 10); zin = dalloc<float>(C * 768);
-    eo = dalloc_rows(C, 10 * 768); zr = dalloc<float>(C * 768); zn = dalloc<float>(C * 768);
+    glog = dalloc<float>(C * 512); wts = dalloc<float>(C * 10); zin = dalloc_rows(C, 768);
+    eo = dalloc_rows(C, 10 * 768); zr = dalloc_rows(C, 768); zn = dalloc_rows(C, 768);
     ur = dalloc_rows(C, 3072); us = dalloc_rows(C, 3072); um = dalloc_rows(C, 3072); uf = dalloc_rows(C, 3072);
-    hbuf = dalloc_rows(C, 12288); xin = dalloc<float>(C * 768); obuf = dalloc<float>(C * 768);
+    hbuf = dalloc_rows(C, 12288); xin = dalloc_rows(C, 768); obuf = dalloc_rows(C, 768);
     emb = dalloc_rows(C, 3072); hfin = dalloc_rows(C, 3072);
     logits = dalloc<float>(static_cast<size_t>(64) * V);
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
-    am_d = dalloc<int32_t>(16); sel_d = dalloc<int32_t>(C * 2048);
-    qin = dalloc_rows(C, 3072); qi = dalloc<float>(C * 512); wi = dalloc<float>(C * 4);
+    am_d = dalloc<int32_t>(16); sel_d = reinterpret_cast<int32_t*>(dalloc_rows(C, 2048));
+    qin = dalloc_rows(C, 3072); qi = dalloc_rows(C, 512); wi = dalloc<float>(C * 4);
     scores = dalloc_rows(C, static_cast<size_t>(o.max_ctx));
     lg[kLoanPrompt].name = "the prompt chunk's rows";
     {
         const char* e = std::getenv("NCVK_PROMPT_LOAN");
-        lg[kLoanPrompt].on = e ? std::atoi(e) != 0 : loan_card;
+        lg[kLoanPrompt].on = lg[kLoanPromptB].on = lg[kLoanPromptC].on = e ? std::atoi(e) != 0 : loan_card;
+        lg[kLoanPromptB].name = "the prompt chunk's rows past 512";
+        lg[kLoanPromptC].name = "the prompt chunk's rows past 2048";
     }
     dpart = dalloc<float>(16 * 32 * 258);
     dsc = dalloc<float>(16 * 2048);
@@ -895,7 +908,7 @@ static void trace_state(Engine& E, int lid, int Tn, const char* what) {
 }
 
 void Engine::prefill_chunk(const int32_t* ids, int n, bool want_logits, int nlog) {
-    if (n > 1 && !vexact) loan_take(kLoanPrompt);  // a prompt chunk: its rows back from the cache
+    if (n > 1 && !vexact) prompt_take(n);  // a prompt chunk: its rows back from the cache
     // a prompt chunk reuses the scratch slots (the server runs its middle chunks through here, not forward()): the last step's misses are
     // gone from the ring, and a 1-token last chunk (forward -> step_begin -> promote_step) must not admit them
     if (n > 1 && !vexact) hist_ready = false;
@@ -995,7 +1008,7 @@ bool promo_pipe_wanted(double free_gib_after_fixed) {
 }
 
 void Engine::step_begin() {
-    loan_give(kLoanPrompt);  // (the prompt chunk's rows, after a prompt)
+    for (int g : {kLoanPrompt, kLoanPromptB, kLoanPromptC}) loan_give(g);  // (the prompt chunk's rows, after a prompt)
     if (promo_h) std::memset(promo_h, 0, moe_lids.size() * promo_w * sizeof(CopyEnt));
     promo_fill = 1;
     promote_step();  // (reads the last step's half of the ring)
@@ -1338,12 +1351,23 @@ uint8_t* Engine::dalloc_loan(size_t n, const void* src, int group) {
     return p;
 }
 
-float* Engine::dalloc_rows(size_t rows, size_t per_row) {
+float* Engine::dalloc_rows(size_t rows, size_t per_row, size_t keep) {
     float* p = dalloc<float>(rows * per_row);
-    const size_t keep = 16;
-    if (rows > keep && (rows - keep) * per_row * 4 >= (4u << 20))
-        lg[kLoanPrompt].loans.push_back(Loan{reinterpret_cast<uint8_t*>(p + keep * per_row), (rows - keep) * per_row * 4, nullptr});
+    const size_t at[4] = {0, kPromptB, kPromptC, rows};
+    const int grp[3] = {kLoanPrompt, kLoanPromptB, kLoanPromptC};
+    for (int i = 0; i < 3; ++i) {
+        const size_t a = std::max(at[i], keep), b = i == 2 ? rows : std::min(at[i + 1], rows);
+        if (b > a && (b - a) * per_row * 4 >= (4u << 20))
+            lg[grp[i]].loans.push_back(Loan{reinterpret_cast<uint8_t*>(p + a * per_row), (b - a) * per_row * 4, nullptr});
+    }
     return p;
+}
+
+void Engine::prompt_take(int rows) {
+    // (64 rows early: a product's last tile may be written whole)
+    loan_take(kLoanPrompt);
+    if (rows > kPromptB - 64) loan_take(kLoanPromptB);
+    if (rows > kPromptC - 64) loan_take(kLoanPromptC);
 }
 
 bool Engine::loan_ok() const { return ed_h && window_moe_rows_ok(); }

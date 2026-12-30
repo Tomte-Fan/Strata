@@ -13,6 +13,7 @@
 #include <cmath>
 #include <deque>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -58,24 +59,34 @@ std::string pct_decode(const std::string& s) {
 struct Ckpt {
     std::vector<int> toks;      // tokens covered by the state (size == past)
     std::vector<ImgSig> imgs;   // the pictures whose [IMG] tokens lie in toks (whole pictures only)
-    std::vector<float> blob;    // per GDP layer: ssm state, conv tails
+    std::shared_ptr<std::vector<float>> blob;   // per GDP layer: ssm state, conv tails
     uint64_t used = 0;
     // (a drafting server) the DMTP-5 drafter's state at the same position: its window (INT8 K / V and scales, 4.2 MiB at W = 8192), its
     // position and h_prev, so a request that resumes here drafts from its first token with the whole window
     bool has_mtp = false;
     int mtp_mpos = 0, mtp_mpos_lo = 0;
-    std::vector<uint8_t> mtp;   // h_prev [D] f32, kc [W][256] i8, vc [W][256] i8, ks [W] f32, vs [W] f32
+    std::shared_ptr<std::vector<uint8_t>> mtp;   // h_prev [D] f32, kc [W][256] i8, vc [W][256] i8, ks [W] f32, vs [W] f32
     // (the end of a plain decode) the logits row after the last token it covers: a request whose prompt is exactly toks resumes here with
     // no prompt row to run.  A stopped answer's checkpoint covers every token it emitted but the last; its continuation (the prompt, the
     // answer) found no checkpoint shorter than itself but the end of the prompt and ran the answer again as a prompt
     std::vector<float> logits;
+    std::shared_future<void> ready;   // blob and mtp are filled (ckpt_save: a worker copies them out of the pinned buffer)
+};
+
+// The card copies a checkpoint into this pinned buffer (~5 ms); a worker moves it to the checkpoint's own memory beside the next work.
+// Copied there directly, a new checkpoint's 32 MB of fresh pages cost ~30 ms, twice before a turn's first token.
+struct CkptPin {
+    uint8_t* p = nullptr;
+    size_t bytes = 0;
+    std::shared_future<void> busy;    // the worker still reads it
 };
 
 constexpr size_t kSsm = 24 * 64 * 128, kPrev = 3 * 16896;
 
 // the drafter's part of a checkpoint (queued with the GDP copies; the caller waits).  Only a window that follows the trunk exactly: after
 // the waiting cells went in, its next cell is the trunk's last position (mpos == past - 1), h_prev that position's hidden row
-void ckpt_save_mtp(Engine& e, Ckpt& c) {
+size_t ckpt_mtp_bytes(const Engine& e) { return static_cast<size_t>(e.D) * 4 + static_cast<size_t>(e.mtp->W) * 520; }
+void ckpt_save_mtp(Engine& e, Ckpt& c, uint8_t* pin = nullptr) {
     MtpState& m = *e.mtp;
     mtp_flush(e);
     c.has_mtp = m.mpos == e.past - 1;
@@ -86,8 +97,8 @@ void ckpt_save_mtp(Engine& e, Ckpt& c) {
     const size_t W = static_cast<size_t>(m.W), D = static_cast<size_t>(e.D);
     c.mtp_mpos = m.mpos;
     c.mtp_mpos_lo = m.mpos_lo;
-    c.mtp.resize(D * 4 + W * 512 + W * 8);
-    uint8_t* b = c.mtp.data();
+    if (!pin) c.mtp = std::make_shared<std::vector<uint8_t>>(ckpt_mtp_bytes(e));
+    uint8_t* b = pin ? pin : c.mtp->data();
     e.q.memcpy(b, m.h_prev, D * 4);
     e.q.memcpy(b + D * 4, m.kc, W * 256);
     e.q.memcpy(b + D * 4 + W * 256, m.vc, W * 256);
@@ -95,31 +106,44 @@ void ckpt_save_mtp(Engine& e, Ckpt& c) {
     e.q.memcpy(b + D * 4 + W * 512 + W * 4, m.vs, W * 4);
 }
 
-void ckpt_save(Engine& e, Ckpt& c, bool save_mtp) {
-    const size_t n = e.gdp_S.size();
-    c.blob.resize(n * (kSsm + kPrev));
+void ckpt_save(Engine& e, Ckpt& c, bool save_mtp, CkptPin& pin) {
+    const size_t n = e.gdp_S.size(), nb = n * (kSsm + kPrev) * 4, nm = save_mtp ? ckpt_mtp_bytes(e) : 0;
+    if (pin.busy.valid()) pin.busy.wait();
+    if (pin.bytes < nb + nm) {
+        pin.p = e.halloc<uint8_t>(nb + nm);  // (at most twice in a server's life: without and with the drafter's part)
+        if (!pin.p) throw std::runtime_error("pinned allocation failed (checkpoint)");
+        pin.bytes = nb + nm;
+    }
     for (size_t i = 0; i < n; ++i) {
-        float* b = c.blob.data() + i * (kSsm + kPrev);
+        float* b = reinterpret_cast<float*>(pin.p) + i * (kSsm + kPrev);
         e.q.memcpy(b, e.gdp_S[i], kSsm * 4);
         e.q.memcpy(b + kSsm, e.gdp_prev[i], kPrev * 4);
     }
     c.has_mtp = false;
-    if (save_mtp) ckpt_save_mtp(e, c);
+    if (save_mtp) ckpt_save_mtp(e, c, pin.p + nb);
     e.q.wait();
+    c.blob = std::make_shared<std::vector<float>>();
+    if (c.has_mtp) c.mtp = std::make_shared<std::vector<uint8_t>>();
+    c.ready = pin.busy = std::async(std::launch::async, [blob = c.blob, mtp = c.has_mtp ? c.mtp : nullptr, src = pin.p, nb, nm]() {
+        const float* f = reinterpret_cast<const float*>(src);
+        blob->assign(f, f + nb / 4);
+        if (mtp) mtp->assign(src + nb, src + nb + nm);
+    }).share();
 }
 
 // restore_mtp: the drafter's window too (the checkpoint has one and the request drafts)
 void ckpt_restore(Engine& e, const Ckpt& c, bool restore_mtp) {
+    if (c.ready.valid()) c.ready.get();
     const size_t n = e.gdp_S.size();
     for (size_t i = 0; i < n; ++i) {
-        const float* b = c.blob.data() + i * (kSsm + kPrev);
+        const float* b = c.blob->data() + i * (kSsm + kPrev);
         e.q.memcpy(e.gdp_S[i], b, kSsm * 4);
         e.q.memcpy(e.gdp_prev[i], b + kSsm, kPrev * 4);
     }
     if (restore_mtp) {
         MtpState& m = *e.mtp;
         const size_t W = static_cast<size_t>(m.W), D = static_cast<size_t>(e.D);
-        const uint8_t* b = c.mtp.data();
+        const uint8_t* b = c.mtp->data();
         e.q.memcpy(m.h_prev, b, D * 4);
         e.q.memcpy(m.kc, b + D * 4, W * 256);
         e.q.memcpy(m.vc, b + D * 4 + W * 256, W * 256);
@@ -314,11 +338,13 @@ int run_serve(Engine& e, const ServeOpts& so) {
     };
     // save_mtp: the drafter's window follows the trunk (a drafting request): the checkpoint keeps it.  save_logits: the logits row 0 is
     // the one after the state's last token (the end of a plain decode loop): the checkpoint keeps it
+    CkptPin ck_pin[2];
+    int ck_n = 0;
     auto add_ckpt = [&](bool save_mtp, bool save_logits = false) {
         if (!so.prefix_cache || e.past < 16) return;
         for (auto& c : cks) {
             if (c.toks.size() == static_cast<size_t>(e.past) && lcp(c.toks, live, c.toks.size()) == c.toks.size()) {
-                if (save_mtp && !c.has_mtp) { ckpt_save_mtp(e, c); e.q.wait(); }
+                if (save_mtp && !c.has_mtp) { if (c.ready.valid()) c.ready.wait(); ckpt_save_mtp(e, c); e.q.wait(); }
                 if (save_logits && c.logits.empty()) { c.logits.resize(static_cast<size_t>(V)); e.q.memcpy(c.logits.data(), e.logits, static_cast<size_t>(V) * 4).wait(); }
                 c.used = ++clock;
                 return;
@@ -335,7 +361,7 @@ int run_serve(Engine& e, const ServeOpts& so) {
         c.toks.assign(live.begin(), live.begin() + e.past);
         c.imgs = std::move(c_imgs);
         if (save_logits) { c.logits.resize(static_cast<size_t>(V)); e.q.memcpy(c.logits.data(), e.logits, static_cast<size_t>(V) * 4); }
-        ckpt_save(e, c, save_mtp);
+        ckpt_save(e, c, save_mtp, ck_pin[ck_n ^= 1]);  // (two buffers: the prompt's last two checkpoints come 15 ms apart)
         c.used = ++clock;
         cks.push_back(std::move(c));
     };
@@ -550,15 +576,17 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 if (pt < n && pt > reused) pre_tail = pt;
             }
             // NCVK_PP_WIN=N: up to N prompt rows run as verify windows of 8 rows, the decode step's products, not as a chunk (a chunk's expert
-            // tiles have room for 16-64 rows, and all its missed experts come before its last layer).  Off by default: the rows are the decode
-            // step's bits, not the chunk's, so an answer may differ.  A short turn after a kept prompt, ms for 8 / 20 / 32 / 48 / 64 new
+            // tiles have room for 16-64 rows, and all its missed experts come before its last layer).  0: off.  The rows are the decode
+            // step's bits, not the chunk's, so an answer may differ from the one with it off.  A short turn after a kept prompt, ms for 8 / 20 / 32 / 48 / 64 new
             // tokens, chunk -> windows, 2026-12-28: RX 7900 XTX 104 / 148 / 163 / 180 / 206 -> 43 / 83 / 117 / 168 / 241, RX 6900 XT
             // 138 / 264 / 305 / 348 / 417 -> 76 / 164 / 278 / 370 / 540: 32 is a good N on both
-            static const int pp_win = std::getenv("NCVK_PP_WIN") ? std::atoi(std::getenv("NCVK_PP_WIN")) : 0;
+            static const int pp_win = std::getenv("NCVK_PP_WIN") ? std::atoi(std::getenv("NCVK_PP_WIN")) : 32;
             while (o < n) {
                 int T = std::min(tmax, n - o);
                 const int to4k = 4096 - (o % 4096);
-                if (to4k < T) T = to4k;
+                // (a checkpoint at every 4096th token, but not for a few rows past it: they would cost a chunk of their own, ~190 ms for 23 rows on
+                //  the RX 7900 XTX, and the prompt's end has a checkpoint)
+                if (to4k < T && n - (o + to4k) >= 256) T = to4k;
                 if (o < pre_tail && o + T > pre_tail) T = pre_tail - o;
                 e.pp_last = o + T == pre_tail;
                 if (T <= pp_win && e.window_exact()) {
