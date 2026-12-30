@@ -9,7 +9,7 @@ static int fails = 0;
 
 int main() {
     using namespace strata::core;
-#if defined(STRATA_USE_HIP)
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_VULKAN)
     CHECK(!adapt_mid_default_on());
 #else
     CHECK(adapt_mid_default_on());

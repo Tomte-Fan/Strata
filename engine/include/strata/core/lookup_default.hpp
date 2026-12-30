@@ -2,6 +2,8 @@
 // Header-only so a test can pin every condition.  Metal holds 8 rows in its windows (metal/src/engine/window.cpp MAXT) and has
 // no 12-row verify window: "metal window: window size out of range" ended the first Qwen serve request there, so a Metal
 // build keeps the option off.  (SYCL's generate.cpp has no such default at all.)
+// Vulkan (STRATA_GPU_VULKAN): the 8-row build's windows (kVerifyMaxT) with the long window of kVerifyLongT rows as two groups, so the
+// rule below holds there as it is; Qwen4's default drafter on that engine is DFlash2, which turns the option off.
 #pragma once
 
 namespace strata::core {

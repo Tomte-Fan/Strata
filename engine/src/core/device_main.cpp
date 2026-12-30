@@ -5,6 +5,9 @@
 // architecture, and this refuses to RUN on one.
 #include "strata/core/device.hpp"
 #include "strata/plan/plan.hpp"
+#if defined(STRATA_GPU_VULKAN)
+#include "strata/gpu/runtime.hpp"   // strata::gpu::device_count: the skip-77 answer below
+#endif
 
 #include <cstdio>
 #include <cstring>
@@ -120,6 +123,14 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "strata-device: %s\n", e.what());
+#if defined(STRATA_GPU_VULKAN)
+        // A machine with no usable Vulkan device (no loader, no ICD, no AMD card, no VK_EXT_physical_device_drm):
+        // device_count() re-runs the same init, finds nothing, and says so.  The device checks run this binary as the
+        // device test, so the no-device answer is a SKIP (ctest SKIP_RETURN_CODE 77), never a failure; a device
+        // that enumerates and then fails here stays a real failure.
+        int nvk = 0;
+        if (strata::gpu::device_count(&nvk) == strata::gpu::kSuccess && nvk == 0) return 77;
+#endif
         return 1;
     }
 }
