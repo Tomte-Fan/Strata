@@ -10,6 +10,12 @@
 //                 device's own mixed
 //   gr_mix_r      F-1's gated mean (R, rs, w): against float64, and mode 6 (column quads) against mode 8 (the first,
 //                 grid-stride form) BIT FOR BIT at T = 1, 37 and 3999, signed zeros included
+//   gr_upmix      the fused up projection + gated mean (pf_upmix_cm / pf_upmix_d2) against the pair it replaces
+//                 (Gemm::bf16, then gr_mix_r) BIT FOR BIT at T = 33, 77, 1000 and 4000, with and without the FP32
+//                 mixed, and against float64; SKIP where the card has neither form
+//   hcdown        strata_pf_hcdown_bf16 (the down and inject projections as one product, prefill_hcd.cpp) against the
+//                 two separate Gemm::bf16 products: lo bit for bit where it runs unsplit, and both outputs within 1e-5 of
+//                 sum|term| of float64 on sampled tokens, at T = 64, 1000, 4096 and 16057 with xn16's padded stride
 //   gr_write      the gated residual, against a double reference per element relative to the terms, with inj's row
 //                 stride both equal to hc and padded
 //
@@ -20,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "strata/core/geometry.hpp"
@@ -29,8 +36,10 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/prefill/gemm.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/vulkan_forms.hpp"
+#include "../../src/prefill/wmma_gemm.h"
 
 using namespace strata::gpu;
 using namespace strata::gpu::vulkan;
@@ -537,6 +546,163 @@ int main() {
     }
 
 
+    // ---- gr_upmix: the up projection with gr_mix_r as its epilogue, against the pair (Gemm::bf16 + gr_mix_r) BIT FOR
+    // BIT.  lo16 like the SiLU's outputs, w_up like the weights (both well inside FP16's normal range, as the kernels
+    // assume), R / rs / w as in the gr_mix_r check above (saturated columns, signed zeros).
+    for (const int64_t Tu : {int64_t(33), int64_t(77), int64_t(1000), int64_t(4000)}) {
+        const size_t nRD = size_t(Tu) * D, nM = size_t(Tu) * N;
+        std::vector<uint16_t> lo16(size_t(Tu) * LR), wu(size_t(D) * LR);
+        for (auto& v : lo16) v = bf16_from_f32(unit() < 0.3f ? -0.25f * unit() : 3.0f * unit());
+        for (auto& v : wu) v = bf16_from_f32((unit() * 2.0f - 1.0f) * 0.08f);
+        std::vector<float> R(nRD), rs(size_t(Tu) * HC), w((size_t) D);
+        for (auto& v : R) v = (unit() * 2.0f - 1.0f) * (unit() < 0.01f ? 300.0f : 3.0f);
+        for (auto& v : rs) v = 0.05f + unit() * 2.0f;
+        for (auto& v : w) v = unit() * 3.0f - 1.0f;
+        for (size_t i = 0; i < nRD; i += 61) R[i] = (i & 1u) ? -0.0f : 0.0f;
+        void* dlo = dev_alloc(lo16.size() * 2);
+        void* dwu = dev_alloc(wu.size() * 2);
+        void* dR = dev_alloc(nRD * 4);
+        void* drs = dev_alloc(rs.size() * 4);
+        void* dw = dev_alloc(w.size() * 4);
+        void* dg = dev_alloc(nRD * 4);
+        void* dm[2] = {dev_alloc(nM * 4), dev_alloc(nM * 4)};
+        void* d16[2] = {dev_alloc(nM * 2), dev_alloc(nM * 2)};
+        void* dh[2] = {dev_alloc(nM * 2), dev_alloc(nM * 2)};
+        bool ok = dlo && dwu && dR && drs && dw && dg;
+        for (int k = 0; k < 2; ++k) ok = ok && dm[k] && d16[k] && dh[k];
+        CHECK(ok);
+        if (ok) {
+            CHECK(upload(dlo, lo16.data(), lo16.size() * 2));
+            CHECK(upload(dwu, wu.data(), wu.size() * 2));
+            CHECK(upload(dR, R.data(), nRD * 4));
+            CHECK(upload(drs, rs.data(), rs.size() * 4));
+            CHECK(upload(dw, w.data(), w.size() * 4));
+            Gemm gemm;
+            std::string err;
+            CHECK(gemm.init_external(stream, nullptr, 0, nullptr, 0, err));
+            bool ran = true;
+            for (int shape = 0; shape < 2 && ran; ++shape) {   // 0: FP32 mixed and both images; 1: the images alone
+                for (int k = 0; k < 2; ++k) {
+                    CHECK_OK(memset_device(dm[k], 0xA5, nM * 4));
+                    CHECK_OK(memset_device(d16[k], 0xA5, nM * 2));
+                    CHECK_OK(memset_device(dh[k], 0xA5, nM * 2));
+                }
+                float* m0 = shape == 0 ? static_cast<float*>(dm[0]) : nullptr;
+                float* m1 = shape == 0 ? static_cast<float*>(dm[1]) : nullptr;
+                gemm.bf16(static_cast<const uint16_t*>(dlo), static_cast<const uint16_t*>(dwu), static_cast<float*>(dg), Tu,
+                          D, LR, 0, 0.0f);
+                gr_mix_r(static_cast<const float*>(dR), static_cast<const float*>(drs), static_cast<const float*>(dw),
+                         static_cast<const float*>(dg), m0, static_cast<uint16_t*>(d16[0]), Tu, stream,
+                         static_cast<uint16_t*>(dh[0]));
+                ran = gr_upmix(static_cast<const uint16_t*>(dlo), static_cast<const uint16_t*>(dwu),
+                               static_cast<const float*>(dR), static_cast<const float*>(drs), static_cast<const float*>(dw),
+                               m1, static_cast<uint16_t*>(d16[1]), static_cast<uint16_t*>(dh[1]), Tu, stream);
+                CHECK_OK(stream_synchronize(stream));
+                if (!ran) {
+                    std::printf("vk_prefill_gr_test: gr_upmix: SKIP (no fused form on this card)\n");
+                    break;
+                }
+                bool same = true;
+                std::vector<uint8_t> a(nM * 4), b(nM * 4);
+                for (void** bufs : {dm, d16, dh}) {
+                    const size_t bytes = bufs == dm ? nM * 4 : nM * 2;
+                    CHECK(download(a.data(), bufs[0], bytes));
+                    CHECK(download(b.data(), bufs[1], bytes));
+                    same = same && std::memcmp(a.data(), b.data(), bytes) == 0;
+                }
+                double rel = 0.0;
+                if (shape == 0 && Tu <= 77) {   // and it is the fused read at all: float64 from the same inputs
+                    std::vector<float> got(nM), want(nM);
+                    CHECK(download(got.data(), dm[1], nM * 4));
+                    std::vector<double> lod(lo16.size());
+                    for (size_t i = 0; i < lo16.size(); ++i) lod[i] = f32_from_bf16(lo16[i]);
+                    for (int64_t t = 0; t < Tu; ++t)
+                        for (int d = 0; d < N; ++d) {
+                            double acc = 0;
+                            for (int c = 0; c < HC; ++c) {
+                                double gg = 0;
+                                const uint16_t* wr = &wu[size_t(c * N + d) * LR];
+                                for (int k = 0; k < LR; ++k) gg += lod[size_t(t * LR + k)] * double(f32_from_bf16(wr[k]));
+                                const size_t j = size_t(t * D + c * N + d);
+                                const double x = double(R[j]) * double(rs[size_t(t * HC + c)]) * double(w[size_t(c * N + d)]);
+                                acc += x / (1.0 + std::exp(-gg));
+                            }
+                            want[size_t(t * N + d)] = float(acc / double(HC));
+                        }
+                    rel = rel_l1(want, got);
+                }
+                ++g_checks;
+                std::printf("vk_prefill_gr_test: gr_upmix T %lld (%s): %s the pair", (long long) Tu,
+                            shape == 0 ? "mixed + images" : "images alone", same ? "bitwise" : "*** DIFFERS FROM ***");
+                if (shape == 0 && Tu <= 77) std::printf("; rel %.3e to float64", rel);
+                std::printf("\n");
+                if (!same || rel > 1e-5) ++g_fail;
+            }
+        }
+        for (void* p : {dlo, dwu, dR, drs, dw, dg, dm[0], dm[1], d16[0], d16[1], dh[0], dh[1]})
+            if (p) CHECK_OK(free_device(p));
+    }
+
+    // ---- strata_pf_hcdown_bf16: down + inject in one product over the padded xn16, against the two products
+    for (const int64_t Th : {int64_t(64), int64_t(1000), int64_t(4096), int64_t(16057)}) {
+        const int64_t ldx = D + 64;
+        std::vector<uint16_t> x(size_t(Th) * ldx), wd(size_t(LR) * D), wi(size_t(HC) * D);
+        for (auto& v : x) v = bf16_from_f32((unit() * 2.0f - 1.0f) * (unit() < 0.02f ? 8.0f : 1.0f));
+        for (auto& v : wd) v = bf16_from_f32((unit() * 2.0f - 1.0f) * 0.03f);
+        for (auto& v : wi) v = bf16_from_f32((unit() * 2.0f - 1.0f) * 0.03f);
+        void* dx = dev_alloc(x.size() * 2);
+        void* dwd = dev_alloc(wd.size() * 2);
+        void* dwi = dev_alloc(wi.size() * 2);
+        void* dlo[2] = {dev_alloc(size_t(Th) * LR * 4), dev_alloc(size_t(Th) * LR * 4)};
+        void* dinj[2] = {dev_alloc(size_t(Th) * HC * 4), dev_alloc(size_t(Th) * HC * 4)};
+        const bool ok = dx && dwd && dwi && dlo[0] && dlo[1] && dinj[0] && dinj[1];
+        CHECK(ok);
+        if (ok) {
+            CHECK(upload(dx, x.data(), x.size() * 2));
+            CHECK(upload(dwd, wd.data(), wd.size() * 2));
+            CHECK(upload(dwi, wi.data(), wi.size() * 2));
+            Gemm gemm;
+            std::string err;
+            CHECK(gemm.init_external(stream, nullptr, 0, nullptr, 0, err));
+            gemm.bf16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dwd), static_cast<float*>(dlo[0]), Th, LR,
+                      D, 0, 0.0f, ldx);
+            gemm.bf16(static_cast<const uint16_t*>(dx), static_cast<const uint16_t*>(dwi), static_cast<float*>(dinj[0]), Th, HC,
+                      D, 0, 0.0f, ldx);
+            const bool ran = strata_pf_hcdown_bf16(static_cast<const uint16_t*>(dx), ldx, static_cast<const uint16_t*>(dwd),
+                                                   static_cast<const uint16_t*>(dwi), LR, HC, static_cast<float*>(dlo[1]),
+                                                   static_cast<float*>(dinj[1]), Th, D, stream);
+            CHECK(ran);
+            CHECK_OK(stream_synchronize(stream));
+            std::vector<float> lo0(size_t(Th) * LR), lo1(lo0.size()), in0(size_t(Th) * HC), in1(in0.size());
+            CHECK(download(lo0.data(), dlo[0], lo0.size() * 4));
+            CHECK(download(lo1.data(), dlo[1], lo1.size() * 4));
+            CHECK(download(in0.data(), dinj[0], in0.size() * 4));
+            CHECK(download(in1.data(), dinj[1], in1.size() * 4));
+            const bool lo_same = std::memcmp(lo0.data(), lo1.data(), lo0.size() * 4) == 0;
+            size_t inj_same = 0;
+            for (size_t i = 0; i < in0.size(); ++i) inj_same += std::memcmp(&in0[i], &in1[i], 4) == 0;
+            double worst = 0.0;   // float64 on sampled tokens, relative to the sum of |term|
+            for (int64_t t = 0; t < Th; t += 61)
+                for (int n = 0; n < LR + HC; ++n) {
+                    const uint16_t* wr = n < LR ? &wd[size_t(n) * D] : &wi[size_t(n - LR) * D];
+                    double acc = 0, mag = 0;
+                    for (int k = 0; k < D; ++k) {
+                        const double term = double(f32_from_bf16(x[size_t(t * ldx + k)])) * double(f32_from_bf16(wr[k]));
+                        acc += term;
+                        mag += std::fabs(term);
+                    }
+                    const double got = n < LR ? lo1[size_t(t * LR + n)] : in1[size_t(t * HC + n - LR)];
+                    worst = std::max(worst, std::fabs(got - acc) / (mag > 0 ? mag : 1.0));
+                }
+            ++g_checks;
+            std::printf("vk_prefill_gr_test: hcdown T %lld: lo %s the separate down product, inj %zu of %zu the same bits; "
+                        "worst %.2e of sum|term| (float64, sampled)\n", (long long) Th, lo_same ? "bitwise" : "not bitwise", inj_same,
+                        in0.size(), worst);
+            if (worst > 1e-5) ++g_fail;
+        }
+        for (void* p : {dx, dwd, dwi, dlo[0], dlo[1], dinj[0], dinj[1]}) if (p) CHECK_OK(free_device(p));
+    }
+
     // ---- gr_write_norm_rs: F-2 (write, then the next half's norm over the rows just written)
     {
         std::vector<float> R(static_cast<size_t>(T * D)), bo(static_cast<size_t>(T * N)),
@@ -609,6 +775,55 @@ int main() {
             std::printf("vk_prefill_gr_test: gr_write_norm_rs rs worst rel %.2e, image %s\n", worst_rs,
                         img ? "exact" : "*** NO ***");
             if (worst_rs > 1e-6 || !img) ++g_fail;
+            // the 16-byte form (pf_gr_w4) against mode 7's scalar loop, bit for bit: R, rs and both images, with the
+            // padded image stride the prompt uses (D + 64) and the plain one
+            for (const int64_t ldw : {int64_t(D), int64_t(D + 64)}) {
+                void* p[2][4] = {};
+                bool okp = true;
+                for (int k = 0; k < 2; ++k) {
+                    p[k][0] = dev_alloc(R.size() * 4);
+                    p[k][1] = dev_alloc(size_t(T * HC) * 4);
+                    p[k][2] = dev_alloc(size_t(T) * size_t(ldw) * 2);
+                    p[k][3] = dev_alloc(size_t(T) * size_t(ldw) * 2);
+                    for (void* q : p[k]) okp = okp && q != nullptr;
+                }
+                CHECK(okp);
+                if (okp) {
+                    for (int k = 0; k < 2; ++k) {
+                        CHECK(upload(p[k][0], R.data(), R.size() * 4));
+                        auto f = k == 0 ? gr_write_norm_rs_first_form
+                                        : [](float* a, const float* b, const float* c, int64_t cl, const float* w, float e,
+                                             float* r, uint16_t* x, int64_t tt, void* st, uint16_t* xl, int64_t l) {
+                                              gr_write_norm_rs(a, b, c, cl, w, e, r, x, tt, st, xl, l);
+                                          };
+                        f(static_cast<float*>(p[k][0]), static_cast<const float*>(dbo), static_cast<const float*>(dinj), HC,
+                          static_cast<const float*>(dw), eps, static_cast<float*>(p[k][1]), static_cast<uint16_t*>(p[k][2]), T,
+                          stream, static_cast<uint16_t*>(p[k][3]), ldw);
+                    }
+                    CHECK_OK(stream_synchronize(stream));
+                    bool same = true;
+                    const size_t bytes[4] = {R.size() * 4, size_t(T * HC) * 4, size_t(T) * size_t(ldw) * 2,
+                                             size_t(T) * size_t(ldw) * 2};
+                    for (int j = 0; j < 4; ++j) {
+                        std::vector<uint8_t> a(bytes[j]), b(bytes[j]);
+                        CHECK(download(a.data(), p[0][j], bytes[j]));
+                        CHECK(download(b.data(), p[1][j], bytes[j]));
+                        if (j >= 2)   // the pad columns are not written by either form
+                            for (int64_t t = 0; t < T; ++t)
+                                for (int64_t d = D; d < ldw; ++d) {
+                                    a[size_t((t * ldw + d) * 2)] = b[size_t((t * ldw + d) * 2)] = 0;
+                                    a[size_t((t * ldw + d) * 2 + 1)] = b[size_t((t * ldw + d) * 2 + 1)] = 0;
+                                }
+                        same = same && std::memcmp(a.data(), b.data(), bytes[j]) == 0;
+                    }
+                    ++g_checks;
+                    std::printf("vk_prefill_gr_test: gr_write_norm_rs ldx %lld: the 16-byte form %s mode 7\n", (long long) ldw,
+                                same ? "bitwise" : "*** DIFFERS FROM ***");
+                    if (!same) ++g_fail;
+                }
+                for (auto& k : p)
+                    for (void* q : k) if (q) CHECK_OK(free_device(q));
+            }
         }
         for (void* p : {dR, dbo, dinj, dw, drs, dx16, dlo}) if (p) CHECK_OK(free_device(p));
     }
