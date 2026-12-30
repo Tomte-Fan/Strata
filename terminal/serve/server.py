@@ -5207,7 +5207,7 @@ def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
             g = gpu_reader((gl or [0])[0], amd=False)
             if g.ok() and (g.read() or {}).get("unified"):
                 return None
-        got = gpu_vram_mib(gl or [0], hip=(backend == "hip"))
+        got = gpu_vram_mib(gl or [0], hip=engine_component.make_of(backend) == "hip")   # the Vulkan engine's cards are AMD's
         return float(next(iter(got.values()))) if got else None
     except Exception:                                        # noqa: BLE001 - an unreadable card keeps the plain 0.35, never stops a start
         return None
@@ -5810,7 +5810,7 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         if sycl_cards:
             env["ZE_AFFINITY_MASK"] = ",".join(str(i) for i in sycl_cards)
             env.setdefault("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu")
-    elif cfg.get("backend") == "hip":                # AMD: numbered as HIP numbers them (hip_visible)
+    elif engine_component.make_of(cfg.get("backend")) == "hip":   # AMD (HIP, and the Vulkan engine, which reads HIP's numbering): hip_visible
         hip_sel = hip_visible(cfg)
         if hip_sel:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_sel)
@@ -6990,7 +6990,7 @@ class Service:
         telemetry.free_vram_mib; None when it can't be read (then nothing is refused)."""
         try:
             from serve.telemetry import free_vram_mib
-            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=getattr(self, "backend", None) == "hip")
+            return free_vram_mib(int(getattr(self, "gpu_index", 0) or 0), amd=engine_component.make_of(getattr(self, "backend", None)) == "hip")
         except Exception:
             return None
 
@@ -7738,7 +7738,7 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
-            amd = getattr(self, "backend", None) == "hip"
+            amd = engine_component.make_of(getattr(self, "backend", None)) == "hip"   # HIP or the Vulkan engine: the amdgpu files
             # The cards the HIP runtime itself enumerates, asked of the engine package, so the Windows ADL2 reader's card
             # number lines up with the engine's (#7900XTX + RX 550: the registry lists the old card first, HIP enumerates
             # only the XTX).  None before the engine starts, or off Windows: the reader keeps the registry's list.
