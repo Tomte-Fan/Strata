@@ -882,12 +882,28 @@ inline int64_t vk_q4_floor() {
     if (t <= 32.0) return 16;
     return std::min<int64_t>(kStreamAllMinDefault, (int64_t) std::llround(t / 64.0) * 64);
 }
+// The other builds (Flash-Next) on an RX 7900 XTX (gfx1100) with every layer on the fused kernels: 512 instead of 1,024.  Fresh prompts of
+// real source, IQ3_S, 32K context, 2026-12-29, medians of 5, ms, 1,024 (4 starts) -> 512 (-> 64, 2 starts): 367 tokens 812-819 -> 815 (787,
+// 790), 787 1,108-1,115 -> 946 (920, 923), 1,382 (read as 1,024 and the rest) 1,161-1,239 -> 1,141 (1,128, 1,134), 1,899 and up unchanged.
+// Below 367 tokens nothing is measured, so the floor is not 64.  A CPU share set by hand keeps its own limit; STRATA_VK_PF_FLOOR=0 keeps 1,024.
+inline int64_t vk_fn_floor() {
+    static const bool off = [] { const char* e = std::getenv("STRATA_VK_PF_FLOOR"); return e != nullptr && e[0] == '0' && e[1] == '\0'; }();
+    if (off || std::string_view(strata::core::kGeometryName) == "q4_lite" || g_stream_min_share > 0 || !switch_point_known()) return 0;
+    if (strata::kernels::cpu::expert_layout().n_layers <= 0 || !fused_ring()) return 0;
+    static const bool xtx = [] {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess && strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100");
+    }();
+    return xtx ? 512 : 0;
+}
 #endif
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
 #if defined(STRATA_GPU_VULKAN)
     if (const int64_t v = vk_q4_floor(); v > 0) return v;
+    if (const int64_t v = vk_fn_floor(); v > 0) return v;
 #endif
     if (strata::core::rdna23_active() && cpu_share_explicit() == -2.0 && fused_ring())
         return default_stream_floor();

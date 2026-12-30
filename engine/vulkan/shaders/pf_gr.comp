@@ -12,6 +12,11 @@
 //   mode 7  gr_write_norm_rs  gr_write of a row, then the next half's norm of it (F-2)
 //   mode 8  gr_mix_r      the first, grid-stride form: the fallback for unaligned buffers and vk-pgr's reference
 //
+// pf_gr_w4 (-DGRW4=1) is mode 7 with 16-byte loads and stores (kernels.cu's gr_write_norm_rs_kernel vector path): the
+// written row stays in registers for the image and goes through shared memory for the sum of squares, so the sum keeps
+// mode 7's order (thread i adds d = i + 256 k, k ascending) and rs and both images are mode 7's bits; R is not read
+// back.  The host sends it N % 4 == 0, N <= 4096 and 16-byte rows, 8-byte image rows (vk-pgr compares the two).
+//
 // These are kernels/prefill/kernels.cu's gr_{broadcast,norm,silu,mix,write}_kernel.  `act16` is BF16 here: its FP16
 // branch belongs to gfx103x's prompt path (set_act_f16, HIP only).  `sigm`/`__expf` are the fast-math forms the
 // CUDA uses, so the transcendental is `iq_expf`/exp2 - the same substitution the per-token kernels and the q8_1
@@ -29,6 +34,9 @@
 #extension GL_ARB_gpu_shader_int64 : require
 #extension GL_EXT_buffer_reference : require
 #extension GL_KHR_shader_subgroup_shuffle : require
+#ifdef GRW4
+#extension GL_EXT_control_flow_attributes : require
+#endif
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -59,6 +67,9 @@ float bf16_val(uint bits) { return uintBitsToFloat((bits & 0xFFFFu) << 16u); }
 void put_pair(uint64_t base, uint64_t at, uint lo, uint hi) { U32(base).u[uint(at >> 1u)] = (lo & 0xFFFFu) | (hi << 16u); }
 
 shared float sh[32];
+#ifdef GRW4
+shared vec4 xs4[1024];   // pf_gr_w4's row (N <= 4096)
+#endif
 
 // block_sum of kernels.cu: the 32-lane tree, the eight leaders, warp 0's tree, broadcast (256 threads)
 float block_sum_256(float v) {
@@ -121,6 +132,52 @@ void main() {
     const uint N = uint(pc.N);
     const uint D = N * uint(pc.hc);
     F32 A = F32(pc.a), B = F32(pc.b), C = F32(pc.c);
+
+#ifdef GRW4
+    {   // mode 7's vector form: one row (t, c) a workgroup
+        const uint hcn = uint(pc.hc), row = gl_WorkGroupID.x;
+        const uint t = row / hcn, c = row % hcn, N4 = N >> 2u;
+        F32x4 R4 = F32x4(pc.a + uint64_t(row) * uint64_t(N) * 4ul);
+        F32x4 B4 = F32x4(pc.b + uint64_t(t) * uint64_t(N) * 4ul);
+        F32x4 W4 = F32x4(pc.g + uint64_t(c) * uint64_t(N) * 4ul);
+        const float sc = 2.0f * sigm(C.f[uint(uint64_t(t) * uint64_t(pc.inj_ld) + uint64_t(c))] / float(pc.hc));
+        vec4 v[4];
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint d4 = tid + 256u * k;
+            if (d4 < N4) {
+                const vec4 r = R4.v[d4], b = B4.v[d4];
+                const vec4 x = vec4(fma(b.x, sc, r.x), fma(b.y, sc, r.y), fma(b.z, sc, r.z), fma(b.w, sc, r.w));
+                R4.v[d4] = x;
+                v[k] = x;
+                xs4[d4] = x;
+            }
+        }
+        barrier();
+        float ss = 0.0f;
+        for (uint d = tid; d < N; d += 256u) {
+            const float x = xs4[d >> 2u][d & 3u];
+            ss = fma(x, x, ss);
+        }
+        const float rs = 1.0f / sqrt(block_sum_256(ss) / float(N) + pc.eps);
+        if (tid == 0u) F32(pc.d).f[row] = rs;
+        const uint xo4 = uint((uint64_t(t) * uint64_t(pc.ldx > 0 ? pc.ldx : int64_t(D)) + uint64_t(c) * N) >> 2u);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            const uint d4 = tid + 256u * k;
+            if (d4 < N4) {
+                const vec4 w = W4.v[d4];
+                uint h[4], l[4];
+                [[unroll]] for (uint e = 0u; e < 4u; ++e) {
+                    const float y = v[k][e] * rs * w[e];
+                    h[e] = bf16_bits(y);
+                    l[e] = bf16_bits(y - bf16_val(h[e]));
+                }
+                U32x2(pc.e).u[xo4 + d4] = uvec2((h[0] & 0xFFFFu) | (h[1] << 16u), (h[2] & 0xFFFFu) | (h[3] << 16u));
+                if (pc.f != 0u) U32x2(pc.f).u[xo4 + d4] = uvec2((l[0] & 0xFFFFu) | (l[1] << 16u), (l[2] & 0xFFFFu) | (l[3] << 16u));
+            }
+        }
+        return;
+    }
+#endif
 
     if (pc.mode == 0) {   // gr_broadcast: one thread two elements (both are plain f32; the pair keeps the index math)
         const uint64_t total = uint64_t(pc.T) * D;
