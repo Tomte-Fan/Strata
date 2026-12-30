@@ -34,7 +34,7 @@ using namespace strata::gpu::vulkan;
 // just the name -> registry-index scan.  A module missing from the embedded set is a build bug: say so and
 // stop, as the CUDA side's missing-symbol link error does.
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     if (const auto it = cache.find(name); it != cache.end()) return it->second;
     Pipeline p = nullptr;
     for (int i = 0; i < shader_count(); ++i) {
@@ -230,7 +230,8 @@ const uint64_t* translated_host(const void* scratch_key, int cap) {
 }
 
 void* translated_table(const void* table, int cap) {
-    static std::map<std::pair<const void*, int>, void*> scratch;
+    static PerCard<std::map<std::pair<const void*, int>, void*>> scratch_;
+    auto& scratch = scratch_.here();
     void*& out = scratch[std::make_pair(table, cap)];
     // STRATA_VK_TABLE_STATS: how many translations, how many produced DIFFERENT bytes than the previous one for
     // the same (table, cap).  A captured launch bakes `out`, so a table whose contents move between calls is

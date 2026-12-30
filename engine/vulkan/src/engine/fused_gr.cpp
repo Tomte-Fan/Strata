@@ -324,7 +324,8 @@ uint64_t q8_scratch_bytes(int n_tok) { return uint64_t(n_tok) * (uint64_t(Q8_NKC
 // the read's own scratch when the caller gives none (fused_gr_read, a call without xn): one a stream, for 8 tokens
 float* q8_own_scratch(void* stream) {
     static std::mutex mu;
-    static std::map<void*, float*> slots;
+    static PerCard<std::map<void*, float*>> slots_;
+    auto& slots = slots_.here();
     std::lock_guard<std::mutex> lock(mu);
     auto it = slots.find(stream);
     if (it != slots.end()) return it->second;

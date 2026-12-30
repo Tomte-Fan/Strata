@@ -153,7 +153,7 @@ inline cudaError_t cudaDeviceGetPCIBusId(char* bus, int len, int) {
     if (bus != nullptr && len > 0) bus[0] = '\0';
     return strata::gpu::compat_detail::bad();
 }
-inline cudaError_t cudaDeviceDisablePeerAccess(int) { return cudaSuccess; }   // this backend drives one device: nothing to disable
+inline cudaError_t cudaDeviceDisablePeerAccess(int) { return cudaSuccess; }   // no card reads another's memory here: nothing to disable
 
 // ---- memory and copies
 template <class T> inline cudaError_t cudaMalloc(T** p, size_t n) { return strata::gpu::malloc_device(p, n); }
@@ -163,7 +163,7 @@ template <class T> inline cudaError_t cudaMallocHost(T** p, size_t n) { return s
 inline cudaError_t cudaFreeHost(void* p) { return strata::gpu::free_host(p); }
 template <class T> inline cudaError_t cudaHostGetDevicePointer(T** d, void* h, unsigned f) { return strata::gpu::host_device_pointer(d, h, f); }
 // cudaPointerGetAttributes: dflash2.cpp's QSA row staging (0.2.41, #10809) asks which card a pointer is on, so a
-// verifier on another card is copied, not read across.  Here every device pointer is on the one card (device 0); a
+// verifier on another card is copied, not read across.  A
 // pointer the runtime does not track gives an error, and the caller copies the row or takes its landmark fallback.
 enum cudaMemoryType { cudaMemoryTypeUnregistered = 0, cudaMemoryTypeHost = 1, cudaMemoryTypeDevice = 2, cudaMemoryTypeManaged = 3 };
 struct cudaPointerAttributes {

@@ -39,7 +39,7 @@ constexpr int FFC = (int) strata::core::kCompiledGeometry.n_ff;      // 640
 constexpr int KU = (int) strata::core::kCompiledGeometry.n_expert_used;   // 10 (pf_moe.comp's GEO_KU)
 
 Pipeline module_pipe(const char* name) {
-    static std::map<std::string, Pipeline> cache;
+    static thread_local std::map<std::string, Pipeline> cache;
     auto it = cache.find(name);
     if (it != cache.end()) return it->second;
     Pipeline p = nullptr;
@@ -183,16 +183,16 @@ bool aligned_addr(const void* p, uint64_t* a, uint64_t align) {
 // against 31-33 ms on pf_moe; RX 7900 XTX 18.3 against ~18 ms and RX 6900 XT 34.4 against ~34 ms, no gain, so off there.
 // Flash-Next's shape was not measured, so off.  STRATA_VK_COMB4=0 / 1 overrides.
 bool comb4_default() {
-    static const bool on = [] {
+    static PerCardOnce<bool> per_card;
+    return per_card.get([] {
         const char* e = std::getenv("STRATA_VK_COMB4");
         if (e != nullptr && e[0] != '\0') return e[0] != '0';
 #if defined(STRATA_HAVE_Q4S)
-        return std::string_view(strata::gpu::device_gfx(0)).substr(0, 5) == "gfx12";
+        return std::string_view(strata::gpu::vulkan::gfx_here()).substr(0, 5) == "gfx12";
 #else
         return false;
 #endif
-    }();
-    return on;
+    });
 }
 }  // namespace
 
@@ -204,12 +204,12 @@ bool comb4_default() {
 bool vk_dm16_default() { return false; }
 
 bool vk_dm16_allowed() {
-    static const bool ok = [] {
+    static PerCardOnce<bool> per_card;
+    return per_card.get([] {
         if (std::string_view(strata::core::kGeometryName) != "flash_next") return false;
-        const std::string_view gfx = strata::gpu::device_gfx(0);
+        const std::string_view gfx = strata::gpu::vulkan::gfx_here();
         return gfx.substr(0, 5) == "gfx11" || gfx.substr(0, 5) == "gfx12";
-    }();
-    return ok;
+    });
 }
 
 bool vk_combine4(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,

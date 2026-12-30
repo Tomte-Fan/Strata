@@ -52,8 +52,10 @@ Pipeline find(const char* name, const char* fallback) {
 }
 
 Pipeline pipe() {
-    static bool tried = false;
-    static Pipeline p = nullptr;
+    static PerCard<bool> tried_;
+    static PerCard<Pipeline> p_;
+    bool& tried = tried_.here();
+    Pipeline& p = p_.here();
     if (tried) return p;
     tried = true;
     p = find("qsa_prompt_attn", "the prompt keeps the decode attention");
@@ -70,8 +72,10 @@ Pipeline pipe_cm() {
     const char* e = std::getenv("STRATA_VK_PA_CM");
     if (e && e[0] == '0') return nullptr;
     if (!(e && e[0] == '1') && kHeadsPerKv > 8) return nullptr;
-    static bool tried = false;
-    static Pipeline p = nullptr;
+    static PerCard<bool> tried_;
+    static PerCard<Pipeline> p_;
+    bool& tried = tried_.here();
+    Pipeline& p = p_.here();
     if (tried) return p;
     tried = true;
     if (!device_has_coopmat(false, true) || !coopmat_layout().ok || coopmat_layout().elems != 8) return nullptr;   // 8 a lane
@@ -90,8 +94,10 @@ Pipeline pipe_r() {
     static const bool want = [] { const char* e = std::getenv("STRATA_VK_PA_R"); return !(e && e[0] == '0'); }();
     const char* cm = std::getenv("STRATA_VK_PA_CM");   // =0: the vector kernel everywhere (read at each call, as pipe_cm)
     if (!want || kHeadsPerKv > 8 || (cm && cm[0] == '0')) return nullptr;
-    static bool tried = false;
-    static Pipeline p = nullptr;
+    static PerCard<bool> tried_;
+    static PerCard<Pipeline> p_;
+    bool& tried = tried_.here();
+    Pipeline& p = p_.here();
     if (tried) return p;
     tried = true;
     if (!device_has_coopmat(false, true) || !coopmat_layout().ok || coopmat_layout().elems != 8) return nullptr;
@@ -133,8 +139,10 @@ Pipeline pipe_rf() {
     const char* cm = std::getenv("STRATA_VK_PA_CM");   // =0: the vector kernel everywhere
     if ((e && e[0] == '0') || (cm && cm[0] == '0')) return nullptr;
     if (!(e && e[0] == '1') && !rf_default()) return nullptr;
-    static bool tried = false;
-    static Pipeline p = nullptr;
+    static PerCard<bool> tried_;
+    static PerCard<Pipeline> p_;
+    bool& tried = tried_.here();
+    Pipeline& p = p_.here();
     if (tried) return p;
     tried = true;
     int bl = 0;
@@ -155,12 +163,13 @@ Pipeline pipe_rf() {
 Pipeline pipe_f16() {
     const char* e = std::getenv("STRATA_VK_PA_F16");
     if (e && e[0] == '0') return nullptr;
-    static bool tried = false;
-    static Pipeline p = nullptr;
-    static bool rdna2 = false;   // no FLOAT16 cooperative matrices
+    static PerCard<bool> tried_;
+    static PerCard<Pipeline> p_;
+    bool& tried = tried_.here();
+    Pipeline& p = p_.here();
+    const bool rdna2 = !device_has_coopmat(false, true);   // no FLOAT16 cooperative matrices
     if (!tried) {
         tried = true;
-        rdna2 = !device_has_coopmat(false, true);
         p = find("qsa_prompt_attn_f16", "fp16 pools keep qsa_prompt_attn");
     }
     if (!(e && e[0] == '1') && !rdna2) return nullptr;

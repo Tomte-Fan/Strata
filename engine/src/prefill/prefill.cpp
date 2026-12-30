@@ -1560,7 +1560,8 @@ inline bool pf_hcdown() {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_GPU_VULKAN)
 #if defined(STRATA_GPU_VULKAN)
     // the Vulkan engine's per-card answer where STRATA_PF_HCDOWN is not set (STRATA_VK_HCDOWN=0: the two products)
-    static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] ? e[0] == '1' : strata::prefill::vk_hcdown_default(); }();
+    static const int env = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] ? int(e[0] == '1') : -1; }();
+    const bool v = env >= 0 ? env == 1 : strata::prefill::vk_hcdown_default();
 #else
     static const bool v = [] { const char* e = std::getenv("STRATA_PF_HCDOWN"); return e && e[0] == '1'; }();
 #endif
@@ -6449,7 +6450,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             // the wait lands on the next stage's marks ("ple" 46, "gemm gate/up" 844 ms on an RX 9070 XT, 16K) instead
             // of on "ple" (190 / 744).  No change without the timing: measured no faster (5322 / 5322 tok/s, 2026-12-22).
             if (pt.on && ple_next.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-                static cudaEvent_t fl = [] { cudaEvent_t e = nullptr; cudaEventCreateWithFlags(&e, cudaEventDisableTiming); return e; }();
+                static strata::gpu::vulkan::PerCardOnce<cudaEvent_t> per_card;
+                const cudaEvent_t fl = per_card.get([] { cudaEvent_t e = nullptr; cudaEventCreateWithFlags(&e, cudaEventDisableTiming); return e; });
                 if (fl != nullptr) cudaEventRecord(fl, m.cs);
             }
 #endif
