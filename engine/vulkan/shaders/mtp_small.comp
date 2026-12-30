@@ -1,0 +1,114 @@
+// mtp_small.comp - the MTP draft layer's small kernels (src/engine/mtp_small.cpp):
+//
+//   mode 0  gather_rows         verify_kernels.cu:719  dst row i = src row ids[i], in 4-byte words (grid stride)
+//   mode 1  mtp_select          verify_kernels.cu      R_dst = R_src row *row_dev; one thread then writes the token
+//                                                      to tok_dst, the probability to out_p[j] (binding 2) and the
+//                                                      token to out[j] (binding 1): out / out_p are host-mapped,
+//                                                      which carries no device address here, so they are bound
+//   mode 2  group_resident      s2_expert_grouped.cu:1201  the window's (token, expert) pairs grouped by expert, in
+//                                                      first-seen order, one workgroup of 128
+//
+// Copies and integer bookkeeping only: the gate is bitwise.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int mode;
+    int j;            // mtp_select: the output index
+    int flags;        // mtp_select: 1 = out bound, 2 = out_p and probs present
+    int k_per_tok;    // group_resident
+    int n;            // gather: rows; group_resident: pairs
+    uint row_w;       // gather: words a row; mtp_select: floats a row (the stride)
+    uint64_t blob;    // group_resident: bytes an expert
+    uint64_t a;       // gather: src; mtp_select: R_src; group_resident: ids
+    uint64_t b;       // gather: ids; mtp_select: ids; group_resident: base
+    uint64_t c;       // gather: dst; mtp_select: row_dev; group_resident: grp_ptr
+    uint64_t d;       // mtp_select: R_dst; group_resident: grp_start
+    uint64_t e;       // mtp_select: tok_dst; group_resident: counts
+    uint64_t f;       // mtp_select: probs; group_resident: ent_dst
+    uint64_t g;       // group_resident: ent_tok
+} pc;
+
+layout(std430, binding = 1) buffer OUTT { int out_tok[]; };
+layout(std430, binding = 2) buffer OUTP { float out_p[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64 { uint64_t v[]; };
+
+shared int e_s[128], first_s[128], size_s[128], gidx_s[128], gstart_s[129];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    if (pc.mode == 0) {
+        // grid stride over (row, word) as the CUDA's; a row's base is pointer arithmetic (rows past 4 G words)
+        const uint64_t total = uint64_t(pc.n) * uint64_t(pc.row_w);
+        const uint64_t st = uint64_t(gl_NumWorkGroups.x) * 256ul;
+        const uint64_t rb = uint64_t(pc.row_w) * 4ul;
+        I32 ids = I32(pc.b);
+        for (uint64_t i = uint64_t(gl_GlobalInvocationID.x); i < total; i += st) {
+            const uint r = uint(i / uint64_t(pc.row_w)), o = uint(i - uint64_t(r) * uint64_t(pc.row_w));
+            U32(pc.c + uint64_t(r) * rb).u[o] = U32(pc.a + uint64_t(ids.i[r]) * rb).u[o];
+        }
+        return;
+    }
+    if (pc.mode == 1) {   // one workgroup
+        const int row = I32(pc.c).i[0];
+        F32 dst = F32(pc.d);
+        F32 srow = F32(pc.a + uint64_t(row) * uint64_t(pc.row_w) * 4ul);
+        for (uint i = tid; i < pc.row_w; i += 256u) dst.f[i] = srow.f[i];
+        barrier();
+        if (tid == 0u) {
+            const int tok = I32(pc.b).i[row];
+            I32(pc.e).i[0] = tok;
+            if ((pc.flags & 2) != 0) out_p[pc.j] = F32(pc.f).f[row];
+            memoryBarrier();
+            if ((pc.flags & 1) != 0) out_tok[pc.j] = tok;
+        }
+        return;
+    }
+    // mode 2: one workgroup; threads 0..127 take the pairs
+    const int n = pc.n;
+    const int i = int(tid);
+    const bool live = tid < 128u;
+    const int e = (live && i < n) ? I32(pc.a).i[i] : -1;
+    if (live) e_s[i] = e;
+    barrier();
+    int first = i, rank = 0, size = 0;
+    if (live && i < n) {
+        for (int j = 0; j < i; ++j)
+            if (e_s[j] == e) { if (first == i) first = j; ++rank; }
+        if (first == i)
+            for (int j = i; j < n; ++j) size += e_s[j] == e ? 1 : 0;
+    }
+    if (live) {
+        first_s[i] = first;
+        size_s[i] = (i < n && first == i) ? size : 0;
+    }
+    barrier();
+    if (tid == 0u) {
+        int gi = 0, acc = 0;
+        for (int j = 0; j < n; ++j)
+            if (first_s[j] == j) {
+                gidx_s[j] = gi;
+                gstart_s[gi] = acc;
+                U64(pc.c).v[gi] = pc.b + uint64_t(e_s[j]) * pc.blob;
+                I32(pc.d).i[gi] = acc;
+                acc += size_s[j];
+                ++gi;
+            }
+        I32(pc.d).i[gi] = acc;
+        I32(pc.e).i[0] = gi;
+        I32(pc.e).i[1] = acc;
+    }
+    barrier();
+    if (live && i < n) {
+        const int at = gstart_s[gidx_s[first]] + rank;
+        I32(pc.f).i[at] = i;
+        I32(pc.g).i[at] = i / pc.k_per_tok;
+    }
+}
