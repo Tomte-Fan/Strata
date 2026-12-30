@@ -128,7 +128,7 @@ class Launch(unittest.TestCase):
         s = S.LaunchSettings(family="nemochonk", model="Compact", vision="on")
         with mock.patch.object(F, "vulkan_engine", return_value=True), mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
             text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=24.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 24.0}]))
-            self.assertIn("Pictures are not on the AMD Vulkan engine yet", text)
+            self.assertIn("This AMD Vulkan engine reads no pictures", text)
             off = S.LaunchSettings(family="nemochonk", model="Compact", vision="off")
             text = " | ".join(n.text for n in S.check_nemochonk(off, vram_gb=24.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 24.0}]))
             self.assertNotIn("Vulkan", text)
@@ -147,6 +147,73 @@ class Launch(unittest.TestCase):
             with self.subTest(vision=vision):
                 self.assertNotIn("SSD", notices(vision, vulkan=True))
                 self.assertIn("part read from the SSD", notices(vision, vulkan=False))             # the HIP engine reads pictures: its plan holds the reader, as before
+
+
+class Pictures(unittest.TestCase):
+    """An AMD Vulkan engine that declares its picture reader (nemochonk_family.VULKAN_PICTURES_FEATURE)."""
+
+    def test_only_an_engine_that_declares_them_reads_pictures(self):
+        for backend, features, want in (("vulkan", [F.VULKAN_PICTURES_FEATURE], True), ("vulkan", [], False), ("vulkan", None, False), ("hip", [F.VULKAN_PICTURES_FEATURE], False)):
+            with self.subTest(backend=backend, features=features), tempfile.TemporaryDirectory(prefix="strata-nemo-pic-") as td:
+                raw = {"backend": backend, **({} if features is None else {"features": features})}
+                item = mock.Mock(root=Path(td), local=True, backend=backend, raw=raw)
+                with mock.patch("strata_control.shape_engine.installed", return_value=[item]), mock.patch("strata_control.engine_component.pinned_folder", return_value=Path(td).name):
+                    self.assertIs(F.vulkan_pictures(), want)
+                    self.assertIs(F.vulkan_engine(), backend == "vulkan")
+                (Path(td) / "engine-component.json").write_text(json.dumps(raw), encoding="utf-8")
+                self.assertIs(F.vulkan_exe_pictures(str(Path(td) / F.EXE)), bool(features))
+        with mock.patch("strata_control.shape_engine.installed", return_value=[]):
+            self.assertIs(F.vulkan_pictures(), False)
+        self.assertIs(F.vulkan_exe_pictures(None), False)
+
+    def test_the_plan_puts_the_reader_in_ram_and_keeps_the_cards_experts(self):
+        from strata_control import nemochonk_fit as fit
+        card = {"vendor": "amd", "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0}
+        kw = dict(backend="hip", card=card, vulkan=True)
+        on, off = (fit.plan("Compact", [24.0], 128.0, vision=v, **kw) for v in (True, False))
+        self.assertEqual(on["vision_device"], "gpu")
+        self.assertIn("no video memory", on["vision_words"])
+        self.assertEqual(on["vram_use_gib"], off["vram_use_gib"])
+        self.assertAlmostEqual(on["vision_ram_gib"], F.gib_of(F.VISION_FILE), places=2)
+        self.assertEqual(fit.plan("Compact", [24.0], 128.0, vision=True, vision_device_choice="cpu", **kw)["vision_device"], "cpu")
+
+    def test_launch_reads_pictures_on_the_card(self):
+        for asked, want in (("on", "gpu"), ("cpu", "cpu"), ("gpu", "gpu"), ("off", "off")):
+            with self.subTest(asked=asked):
+                r = object.__new__(R.Runner)
+                r.s = S.LaunchSettings(family="nemochonk", vision=asked)
+                r._catalog = mock.Mock()
+                r._catalog.computer.return_value = mock.Mock(usable_gpus=[], gpus=[], main_vram_gb=24.0)
+                with mock.patch.object(R.Runner, "nemochonk_on_mac", return_value=False), mock.patch.object(F, "vulkan_engine", return_value=True), \
+                        mock.patch.object(F, "vulkan_pictures", return_value=True):
+                    self.assertEqual(r.resolved_vision(), want)
+
+    def test_nothing_is_said_against_pictures(self):
+        s = S.LaunchSettings(family="nemochonk", model="Compact", vision="on")
+        with mock.patch.object(F, "vulkan_engine", return_value=True), mock.patch.object(F, "vulkan_pictures", return_value=True), mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}):
+            text = " | ".join(n.text for n in S.check_nemochonk(s, vram_gb=24.0, ram_gb=128.0, vendor="amd", cards=[{"vendor": "amd", "vram_gb": 24.0}]))
+        self.assertNotIn("Vulkan", text)
+
+    def test_setup_writes_the_picture_keys(self):
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-vk-") as td, mock.patch.dict(os.environ, {F.BACKENDS_ENV: "all"}), mock.patch.object(F, "vulkan_pictures", return_value=True):
+            home_dir = Path(td)
+            case = Install()
+            case.prepare(home_dir, vision_file=True)
+            a = ns(models_dir=str(home_dir / "models"), model="Compact", context=65536, vision="yes", mtp="off")
+            self.assertEqual(case.run_install(a, home_dir, True), 0)
+            cfg = json.loads((home_dir / "strata-nemochonk-compact.json").read_text(encoding="utf-8"))
+            self.assertIn("--vision", cfg["args"])
+            self.assertEqual(cfg[F.VISION_DEVICE_KEY], "gpu")
+            self.assertGreater(cfg[F.VISION_RAM_KEY], 1.0)
+
+    def test_add_build_records_what_the_program_says(self):
+        from strata_control import local_engine as L
+        with tempfile.TemporaryDirectory(prefix="strata-nemo-feat-") as td:
+            exe = Path(td) / F.EXE
+            for body, want in (("echo nemochonk_pictures\necho something_else", [F.VULKAN_PICTURES_FEATURE]), ("echo no command >&2; exit 1", [])):
+                exe.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8")
+                exe.chmod(0o755)
+                self.assertEqual(L._nemochonk_features(exe, Path(td)), want)
 
 
 class Install(unittest.TestCase):

@@ -224,6 +224,7 @@ class ServeWithTheNcxEngine(unittest.TestCase):
     def test_expands_in_serve_covers_ncx_and_ncsy(self):
         self.assertTrue(NI.expands_in_serve({"engine": "ncx-serve-0"}))
         self.assertTrue(NI.expands_in_serve({"engine": "ncsy-serve-0"}))
+        self.assertTrue(NI.expands_in_serve({"engine": "ncvk-serve-0"}))
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-serve-0"}))
         self.assertFalse(NI.expands_in_serve({"engine": "strata-nemochonk-metal"}))
         self.assertFalse(NI.expands_in_serve(None))

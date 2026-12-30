@@ -247,6 +247,10 @@ static int strata_entry(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--features") {  // what `strata components add-build` writes into the manifest
+        std::printf("nemochonk_pictures\n");
+        return 0;
+    }
     if (argc >= 2 && (std::string(argv[1]) == "--version" || std::string(argv[1]) == "-v")) {
         std::printf("strata-nemochonk %s (ncvk runtime, NemoChonk .strata v3.1, Vulkan)\n", NCVK_VERSION);
         return 0;

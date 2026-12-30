@@ -262,8 +262,10 @@ METAL_NO_PICTURES_WORDS = "pictures are not on the Mac yet"
 METAL_NO_DRAFTING_WORDS = "drafting is off (--mtp on turns it on; it needs the 1 GiB DMTP5 file)"
 METAL_DRAFTING_WORDS = "drafting (DMTP5) is on: the 1 GiB DMTP5 file drafts, the answers stay the same (--mtp off turns it off)"
 #: The AMD Vulkan engine (engine/vulkan/nemochonk, `strata-nemochonk` added with `strata components add-build ... --backend vulkan`): the same --serve line protocol and flags as the HIP
-#: engine; it reads NO pictures yet (INFO images=0: serve answers a picture with a 400).  On it, a start plans no Vision shard.
-VULKAN_NO_PICTURES_WORDS = "pictures are not on the AMD Vulkan engine yet"
+#: engine.  It reads pictures when its manifest declares VULKAN_PICTURES_FEATURE (add-build asks the program: `--features`); an older one reads none (INFO images=0: serve answers a picture with
+#: a 400), and on it a start plans no Vision shard.  The card reads them in the prompt's own buffers: no video memory of the reader's, its weights in pinned RAM (measured, docs/AMD_VULKAN.md).
+VULKAN_PICTURES_FEATURE = "nemochonk_pictures"
+VULKAN_NO_PICTURES_WORDS = "this AMD Vulkan engine reads no pictures (a newer build does)"
 #: ... and it reads only the .strata packs (v3.1: Ultra, Compact), not the GSQ-RCO GGUF builds (GSQRCO_BUILDS).  On it those builds are never offered (offered_builds, nemochonk_fit.recommend), and
 #: a person who names one gets this line (vulkan_gsq_refusal): setup, `strata launch`, the server's start and the app's Load say it instead of starting an engine that cannot read the file.
 VULKAN_GSQ_WORDS = "the AMD Vulkan engine reads the .strata builds (Ultra, Compact); the GSQ-RCO GGUF builds need the HIP engine"
@@ -354,24 +356,53 @@ def vulkan_default_look(card: dict | None, vram_gib: float | None = None) -> boo
     return any(n in name for n in VULKAN_LOOK_DEFAULT_NAMES) and (vram is None or any(lo <= vram < hi for _gfx, lo, hi in VULKAN_LOOK_DEFAULT_CLASSES))
 
 
+def _engine_in_use(components=None):
+    """The NemoChonk engine package a start resolves: the chosen one (the pin; add-build pins it), else the newest released one (a local build is used only when chosen); None when there is none."""
+    from strata_control import engine_component as ec, shape_engine
+    have = shape_engine.installed(SHAPE, components)
+    if not have:
+        return None
+    pin = ec.pinned_folder(shape_engine.root(SHAPE, components))
+    picked = next((item for item in have if item.root.name == pin), None) if pin else None
+    if picked is None:
+        released = [item for item in have if not item.local]
+        picked = released[-1] if released else None
+    return picked
+
+
 def vulkan_engine(components=None) -> bool:
-    """Is the NemoChonk engine in use here the AMD Vulkan engine?  The package a start resolves: the chosen one (the pin; add-build pins it), else the newest released one (a local build is
-    used only when chosen).  False when none is installed; never raises (as qwen4_family.vulkan_engine)."""
+    """Is the NemoChonk engine in use here the AMD Vulkan engine (_engine_in_use)?  False when none is installed; never raises (as qwen4_family.vulkan_engine)."""
     try:
-        from strata_control import engine_component as ec, shape_engine
-        have = shape_engine.installed(SHAPE, components)
-        if not have:
-            return False
-        pin = ec.pinned_folder(shape_engine.root(SHAPE, components))
-        picked = next((item for item in have if item.root.name == pin), None) if pin else None
-        if picked is None:
-            released = [item for item in have if not item.local]
-            if not released:
-                return False
-            picked = released[-1]
-        return str(picked.backend or "").lower() == "vulkan"
+        picked = _engine_in_use(components)
+        return picked is not None and str(picked.backend or "").lower() == "vulkan"
     except Exception:                                        # noqa: BLE001
         return False
+
+
+def _declares_pictures(manifest) -> bool:
+    features = (manifest or {}).get("features")
+    return isinstance(features, (list, tuple, dict)) and VULKAN_PICTURES_FEATURE in features
+
+
+def vulkan_pictures(components=None) -> bool:
+    """Does the AMD Vulkan engine in use here read pictures (its manifest declares VULKAN_PICTURES_FEATURE)?  False for an older one, for any other engine and when none is installed; never raises."""
+    try:
+        picked = _engine_in_use(components)
+        return picked is not None and str(picked.backend or "").lower() == "vulkan" and _declares_pictures(picked.raw)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+def vulkan_exe_pictures(exe) -> bool:
+    """vulkan_pictures for the engine of a run config (`exe`: a path or a component reference): what the engine-component.json beside the program declares.  Never raises."""
+    try:
+        from strata_control import drafting
+        text = drafting.engine_file(exe) if exe else None
+        return text is not None and _declares_pictures(json.loads((Path(text).parent / "engine-component.json").read_text(encoding="utf-8")))
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
 #: THE switch (coordinator, 2026-12-18): which engine backends this release SHIPS a package for, per platform row of the feed.  Control, the launcher, setup, the model table (strata_mcp.py) and the app's fit
 #: offer NemoChonk on a computer only where its backend is True here; anywhere else the model is listed as "no engine here yet", never recommended, never downloaded.  rc0235 flips a value from the frozen
 #: notes (one edit); STRATA_NEMOCHONK_BACKENDS=all (or a list: cuda,hip) lifts it for a developer's run and for tests.
