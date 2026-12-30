@@ -1,0 +1,44 @@
+// ple_iq4nl.comp - ple.cu's ple_iq4nl_dequant: one IQ4_NL PLE row element, expanded.
+//
+// A row is `PLE_HEAD_DIM` = 160 values in five 18-byte blocks: an F16 scale then sixteen code bytes.  Element j
+// of a block takes the low nibble of `qs[j]` for j < 16 and the high nibble of `qs[j-16]` above - the split
+// halves is what the CUDA kernel's `j & 15` / `j < 16` reads, and it is the whole of this kernel.  One thread
+// a value; no reduction, no pin.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Pc {
+    int n;           // rows * PLE_HEAD_DIM
+    int head_dim;    // 160
+    int row_bytes;   // 90
+    int pad0;
+    uint64_t raw, dst;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+// The rows are 1-byte packed, and a buffer_reference's alignment must be at least its largest scalar (4), so
+// bytes are read out of a word view - the alignment the allocator guarantees, and the same address either way.
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+
+uint byte_at(uint64_t base, uint offset) {
+    return (U32(base).u[offset >> 2u] >> (8u * (offset & 3u))) & 0xFFu;
+}
+
+const int kIq4Nl[16] = int[16](-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113);
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pc.n)) return;
+    const uint r = i / uint(pc.head_dim);
+    const uint e = i - r * uint(pc.head_dim);
+    const uint b = e >> 5u, j = e & 31u;
+    const uint blk = r * uint(pc.row_bytes) + b * 18u;
+    const uint dbits = byte_at(pc.raw, blk) | (byte_at(pc.raw, blk + 1u) << 8u);
+    const float d = unpackHalf2x16(dbits).x;
+    const uint q = byte_at(pc.raw, blk + 2u + (j & 15u));
+    const uint code = j < 16u ? (q & 15u) : (q >> 4u);
+    F32(pc.dst).f[i] = d * float(kIq4Nl[code]);
+}

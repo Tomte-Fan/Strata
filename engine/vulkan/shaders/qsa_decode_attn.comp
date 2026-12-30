@@ -1,0 +1,310 @@
+// qsa_decode_attn.comp - qsa_decode_attn_step of kernels/cuda/qsa_decode_attn.cu: the
+// chunked decode attention over the selected cells, reading the KV POOLS directly through the page table.
+//
+// Two modes, one module:
+//   mode 0  chunk  one workgroup per (chunk of 64 selected cells, KV head), 256 threads, CUDA's shape.  The
+//                  workgroup stages this KV head's G query heads (12 on the pack), scores each cell with one
+//                  32-lane warp (8 dimensions a lane, CUDA's XOR tree), takes the chunk's max and exp-sum per
+//                  head, and accumulates P*V; it writes the chunk's partial acc/m/l to the scratch.
+//   mode 1  merge  one workgroup per query head, 256 threads (one per dimension): the log-sum-exp rescale of
+//                  the chunks and the division by L.  This is attn_merge_kernel's arithmetic (the v2 kernel is
+//                  bitwise the same on CUDA, so the simpler form is the one ported).
+//
+// grid.z is the query of a batch (1 for the decode step): each query has its own q row, its own ids and step
+// words and its own scratch slice, exactly the pointers qsa_decode_attn_batch hands its kernels.
+//
+// The grid is sized by the caller's CAPACITY; the real count is step[kStepWidth] on the device, so the step
+// captures (qsa.hpp's rule).  The four KV formats are read here: fp16, int8 + scales, q4_0, and K8V4
+// (int8 K + q4_0 V).  `q` is the (n_head, 256) query row, already normed and rotated.
+//
+// Numerics: CUDA's per-lane 8-value dot and its XOR tree, its fmaxf/expf softmax and its fmaf value
+// accumulation.  The gate compares the output against a float64 CPU attention, not bitwise (a softmax's exp
+// and its two-level rescale are not a fixed sequence of integer operations).
+//
+// Pins 32: every warp reduction is CUDA's 32-lane tree.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define HD 256
+#define CHUNK 64
+#define GMAX 16
+#define WARPS 8
+
+layout(push_constant) uniform Pc {
+    int mode;        // 0 = chunk, 1 = merge
+    int n_head_kv;
+    int page_size;
+    int n_chunks;
+    int cap;
+    int kv_mode;     // 0 fp16, 1 int8, 2 q4_0, 3 K8V4
+    int n_head;
+    float scale;     // 1 / sqrt(HD)
+    uint64_t q;
+    uint64_t p0;     // mode 0 k_pool, 1 k_q, 2 k_q4, 3 k_q
+    uint64_t p1;     // mode 0 v_pool, 1 v_q, 2 v_q4, 3 v_q4
+    uint64_t p2;     // mode 1 k_scale, 3 k_scale
+    uint64_t p3;     // mode 1 v_scale
+    uint64_t table;
+    uint64_t ids;
+    uint64_t step;
+    uint64_t scratch;
+    uint64_t attn;
+} pc;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32 { float f[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U64V { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U128V { uvec4 v[]; };
+
+uint rd8(uint64_t addr, uint off) { const uint w = U32(addr).u[off >> 2u]; return (w >> ((off & 3u) * 8u)) & 0xFFu; }
+uint rd16(uint64_t addr, uint idx) {
+    const uint w = U32(addr).u[idx >> 1u];
+    return (idx & 1u) != 0u ? (w >> 16u) : (w & 0xFFFFu);
+}
+float f16at(uint64_t addr, uint idx) { return unpackHalf2x16(rd16(addr, idx)).x; }
+int s8(uint64_t addr, uint off) { const int c = int(rd8(addr, off)); return c >= 128 ? c - 256 : c; }
+
+// One 8-value K slice for lane `lane` (d0 = lane * 8), per KV format.  The bodies are qsa_decode_attn.cu's
+// load8_f16 / load8_q8 / load8_q4.
+void load_k8(uint row, uint d0, out float v[8]) {
+    if (pc.kv_mode == 0) {
+        for (int j = 0; j < 8; ++j) v[j] = f16at(pc.p0, row * uint(HD) + d0 + uint(j));
+    } else if (pc.kv_mode == 2) {
+        const uint block = row * uint((HD / 32) * 18) + (d0 / 32u) * 18u;
+        const uint rem = d0 % 32u;
+        const uint j0 = (rem == 0u || rem == 16u) ? 0u : 8u;   // the byte index inside qs
+        const float d = unpackHalf2x16(rd8(pc.p0, block) | (rd8(pc.p0, block + 1u) << 8u)).x;
+        for (int k = 0; k < 8; ++k) {
+            const uint byte = rd8(pc.p0, block + 2u + j0 + uint(k));
+            const int q = int(rem < 16u ? (byte & 0xFu) : (byte >> 4u)) - 8;
+            v[k] = float(q) * d;
+        }
+    } else {   // modes 1 and 3: int8 codes + one scale per 64 values
+        const float s = f16at(pc.p2, row * uint(HD / 64) + d0 / 64u);
+        for (int j = 0; j < 8; ++j) v[j] = float(s8(pc.p0, row * uint(HD) + d0 + uint(j))) * s;
+    }
+}
+
+// One V element for the value loop (thread `t` is the dimension).
+float load_v1(uint row, uint t) {
+    if (pc.kv_mode == 0) return f16at(pc.p1, row * uint(HD) + t);
+    if (pc.kv_mode == 1) {
+        const float s = f16at(pc.p3, row * uint(HD / 64) + t / 64u);
+        return float(s8(pc.p1, row * uint(HD) + t)) * s;
+    }
+    // modes 2 and 3: V is q4_0 (rotated; the caller rotates the output back)
+    const uint block = row * uint((HD / 32) * 18) + (t / 32u) * 18u;
+    const uint rem = t % 32u;
+    const float d = unpackHalf2x16(rd8(pc.p1, block) | (rd8(pc.p1, block + 1u) << 8u)).x;
+    const uint byte = rd8(pc.p1, block + 2u + (rem < 16u ? rem : rem - 16u));
+    const int q = int(rem < 16u ? (byte & 0xFu) : (byte >> 4u)) - 8;
+    return float(q) * d;
+}
+
+float warp_sum(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v += subgroupShuffleXor(v, o);
+    return v;
+}
+float warp_max(float v) {
+    for (uint o = 16u; o > 0u; o >>= 1u) v = max(v, subgroupShuffleXor(v, o));
+    return v;
+}
+
+shared float sq[GMAX * HD];      // this KV head's G query heads (the pack: 12 x 1 KB = 12 KB)
+shared float sp[GMAX * CHUNK];   // scores, then probabilities [h][cell]
+shared int srow[CHUNK];          // the pool row of each selected cell, -1 when not resident
+
+// One query's slice of the batch's buffers: the CUDA passes `q + qid * n_head * HD`, `ids + qid * cap`,
+// `steps + qid * kStepCount` and the scratch at `qid * qsa_decode_attn_scratch_floats`, so the batch form is the
+// same kernel with grid.z = n_q and these offsets.  kStepCount is four int32 words (QsaStep).
+uint64_t step_words() { return 16u; }
+uint64_t scratch_stride() {   // qsa_decode_attn_scratch_floats: the partial acc, then m, then l, and its 64-float tail
+    return uint64_t(pc.n_chunks) * uint64_t(pc.n_head) * uint64_t(HD) +
+           2u * uint64_t(pc.n_chunks) * uint64_t(pc.n_head) + 64u;
+}
+
+void chunk_body() {
+    const int chunk = int(gl_WorkGroupID.x), kvh = int(gl_WorkGroupID.y);
+    const uint tid = gl_LocalInvocationIndex;
+    const uint lane = tid & 31u, warp = tid >> 5u;
+    const uint64_t qid = uint64_t(gl_WorkGroupID.z);
+    const int G = pc.n_head / pc.n_head_kv;
+    const uint64_t q_at = pc.q + qid * uint64_t(pc.n_head) * uint64_t(HD) * 4u;
+    const uint64_t ids_at = pc.ids + qid * uint64_t(pc.cap) * 4u;
+    const uint64_t step_at = pc.step + qid * step_words();
+    const uint64_t scratch_at = pc.scratch + qid * scratch_stride() * 4u;
+    const int n_ids = I32(step_at).i[3];
+    const int c0 = chunk * CHUNK;
+    const int n_here = min(CHUNK, n_ids - c0);
+    const int slot = kvh * pc.n_chunks + chunk;
+    if (n_here <= 0) {   // a chunk past the real width: the merge skips it
+        if (int(tid) < G) {
+            F32(scratch_at).f[uint(pc.n_chunks * pc.n_head * HD) + uint(slot * G + int(tid))] = -3.402823466e38f;
+            F32(scratch_at).f[uint(pc.n_chunks * pc.n_head * HD) + uint(pc.n_chunks * pc.n_head) + uint(slot * G + int(tid))] = 0.0f;
+        }
+        return;
+    }
+    for (int i = int(tid); i < G * HD; i += 256)
+        sq[i] = F32(q_at).f[uint(kvh * G) * uint(HD) + uint(i)];
+    if (tid < CHUNK) {
+        int r = -1;
+        if (int(tid) < n_here) {
+            const int cell = I32(ids_at).i[uint(c0 + int(tid))];
+            const int page = I32(pc.table).i[uint(cell / pc.page_size)];
+            if (page >= 0) r = (page * pc.n_head_kv + kvh) * pc.page_size + cell % pc.page_size;
+        }
+        srow[tid] = r;
+    }
+    barrier();
+
+    if (G == 12 && pc.kv_mode != 2) {
+        // qsa_decode_attn.cu's LANE_CELL form (STRATA_ATTN_LANECELL, HIP's gfx12 default) for int8 and fp16 K: thread t
+        // scores cell t % 64 for heads 3 (t / 64) .. +2 by itself - the same 8-term partial per former lane, then the
+        // former warp_sum's butterfly as lane 0 ran it (a[l] += a[l + o] for o = 16 .. 1), so every score is the warp
+        // form's bit for bit, without 12 shuffle reductions per cell.  A key row's 8 values are one load (int8: uvec2
+        // and the scale once per 64 values; fp16: uvec4); the format is chosen once, outside the loop.
+        const uint c = tid % uint(CHUNK), h0 = (tid / uint(CHUNK)) * 3u;
+        if (int(c) >= n_here || srow[c] < 0) {
+            for (uint j = 0u; j < 3u; ++j) sp[(h0 + j) * uint(CHUNK) + c] = -3.402823466e38f;
+        } else {
+            const uint row = uint(srow[c]);
+            float a0[32], a1[32], a2[32];
+#define LC_DOTS(l)                                                                                                     \
+            for (uint j = 0u; j < 3u; ++j) {                                                                          \
+                const uint qb = (h0 + j) * uint(HD) + (l) * 8u;                                                       \
+                const float s = k8[0] * sq[qb] + k8[1] * sq[qb + 1u] + k8[2] * sq[qb + 2u] + k8[3] * sq[qb + 3u] +    \
+                                k8[4] * sq[qb + 4u] + k8[5] * sq[qb + 5u] + k8[6] * sq[qb + 6u] + k8[7] * sq[qb + 7u]; \
+                if (j == 0u) a0[l] = s; else if (j == 1u) a1[l] = s; else a2[l] = s;                                  \
+            }
+            if (pc.kv_mode == 0) {
+                for (uint l = 0u; l < 32u; ++l) {
+                    const uvec4 w = U128V(pc.p0).v[(row * uint(HD) + l * 8u) >> 3u];
+                    float k8[8];
+                    k8[0] = unpackHalf2x16(w.x).x; k8[1] = unpackHalf2x16(w.x).y;
+                    k8[2] = unpackHalf2x16(w.y).x; k8[3] = unpackHalf2x16(w.y).y;
+                    k8[4] = unpackHalf2x16(w.z).x; k8[5] = unpackHalf2x16(w.z).y;
+                    k8[6] = unpackHalf2x16(w.w).x; k8[7] = unpackHalf2x16(w.w).y;
+                    LC_DOTS(l)
+                }
+            } else {
+                for (uint g = 0u; g < 4u; ++g) {
+                    const float sc = f16at(pc.p2, row * uint(HD / 64) + g);
+                    for (uint ll = 0u; ll < 8u; ++ll) {
+                        const uint l = g * 8u + ll;
+                        const uvec2 w = U64V(pc.p0).v[(row * uint(HD) + l * 8u) >> 3u];
+                        float k8[8];
+                        for (uint j = 0u; j < 4u; ++j) {
+                            k8[j] = float(int(w.x << (24u - 8u * j)) >> 24) * sc;
+                            k8[j + 4u] = float(int(w.y << (24u - 8u * j)) >> 24) * sc;
+                        }
+                        LC_DOTS(l)
+                    }
+                }
+            }
+#undef LC_DOTS
+            for (uint o = 16u; o > 0u; o >>= 1u)
+                for (uint l = 0u; l < o; ++l) {
+                    a0[l] = a0[l] + a0[l + o];
+                    a1[l] = a1[l] + a1[l + o];
+                    a2[l] = a2[l] + a2[l + o];
+                }
+            sp[(h0 + 0u) * uint(CHUNK) + c] = a0[0] * pc.scale;
+            sp[(h0 + 1u) * uint(CHUNK) + c] = a1[0] * pc.scale;
+            sp[(h0 + 2u) * uint(CHUNK) + c] = a2[0] * pc.scale;
+        }
+    } else
+    // scores: each warp takes cells warp, warp + 8, ...; each lane holds 8 of the 256 dimensions.
+    for (int c = int(warp); c < CHUNK; c += WARPS) {
+        if (c >= n_here || srow[c] < 0) {
+            if (int(lane) < G) sp[uint(lane) * uint(CHUNK) + uint(c)] = -3.402823466e38f;
+            continue;
+        }
+        float k8[8];
+        load_k8(uint(srow[c]), lane * 8u, k8);
+        for (int h = 0; h < G; ++h) {
+            const uint qb = uint(h) * uint(HD) + lane * 8u;
+            float s = k8[0] * sq[qb] + k8[1] * sq[qb + 1u] + k8[2] * sq[qb + 2u] + k8[3] * sq[qb + 3u] +
+                      k8[4] * sq[qb + 4u] + k8[5] * sq[qb + 5u] + k8[6] * sq[qb + 6u] + k8[7] * sq[qb + 7u];
+            s = warp_sum(s);
+            if (lane == 0u) sp[uint(h) * uint(CHUNK) + uint(c)] = s * pc.scale;
+        }
+    }
+    barrier();
+
+    // per-head chunk max and exp-sum: warp w handles heads w and w + 8
+    for (int h = int(warp); h < G; h += WARPS) {
+        const float a = sp[uint(h) * uint(CHUNK) + lane];
+        const float b = sp[uint(h) * uint(CHUNK) + lane + 32u];
+        const float m = warp_max(max(a, b));
+        const float ea = (int(lane) < n_here && srow[lane] >= 0) ? exp(a - m) : 0.0f;
+        const float eb = (int(lane) + 32 < n_here && srow[lane + 32u] >= 0) ? exp(b - m) : 0.0f;
+        sp[uint(h) * uint(CHUNK) + lane] = ea;
+        sp[uint(h) * uint(CHUNK) + lane + 32u] = eb;
+        const float l = warp_sum(ea + eb);
+        if (lane == 0u) {
+            const uint base = uint(pc.n_chunks * pc.n_head * HD) + uint(slot * G + h);
+            F32(scratch_at).f[base] = m;
+            F32(scratch_at).f[uint(pc.n_chunks * pc.n_head * HD) + uint(pc.n_chunks * pc.n_head) + uint(slot * G + h)] = l;
+        }
+    }
+    barrier();
+
+    // values: thread t owns dimension t for all G heads of this KV head
+    float acc[GMAX];
+    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    for (int c = 0; c < n_here; ++c) {
+        if (srow[c] < 0) continue;   // masked above, weight 0
+        const float v = load_v1(uint(srow[c]), tid);
+        for (int h = 0; h < G; ++h) acc[h] = fma(sp[uint(h) * uint(CHUNK) + uint(c)], v, acc[h]);
+    }
+    for (int h = 0; h < G; ++h)
+        F32(scratch_at).f[uint((slot * G + h) * HD) + tid] = acc[h];
+}
+
+void merge_body() {
+    const int h = int(gl_WorkGroupID.x);
+    const uint64_t qid = uint64_t(gl_WorkGroupID.z);
+    const uint64_t scratch_at = pc.scratch + qid * scratch_stride() * 4u;
+    const int G = pc.n_head / pc.n_head_kv;
+    const int kvh = h / G, hl = h % G;
+    const uint d = gl_LocalInvocationIndex;
+    const uint base_m = uint(pc.n_chunks * pc.n_head * HD);
+    const uint base_l = base_m + uint(pc.n_chunks * pc.n_head);
+    // attn_merge_v2_kernel (STRATA_ATTN_MERGE_V2, HIP's gfx12 default): bounded by the width - every chunk past it has
+    // m = -FLT_MAX and is skipped, so stopping there changes no bit - and the m, l and acc of four chunks loaded before
+    // they are used, the skip a select instead of a branch the loads would sit behind.  Same fma's, same order.
+    const int width = I32(pc.step + qid * step_words()).i[3];
+    const int n_act = width > 0 ? min(pc.n_chunks, (width - 1) / CHUNK + 1) : 0;
+    float M = -3.402823466e38f;
+    for (int c = 0; c < n_act; ++c) M = max(M, F32(scratch_at).f[base_m + uint((kvh * pc.n_chunks + c) * G + hl)]);
+    float L = 0.0f, acc = 0.0f;
+    for (int c0 = 0; c0 < n_act; c0 += 4) {
+        float mm[4], lv[4], av[4];
+        for (int u = 0; u < 4; ++u) {
+            const bool inr = c0 + u < n_act;
+            const uint at = uint((kvh * pc.n_chunks + min(c0 + u, n_act - 1)) * G + hl);
+            mm[u] = inr ? F32(scratch_at).f[base_m + at] : -3.402823466e38f;
+            lv[u] = inr ? F32(scratch_at).f[base_l + at] : 0.0f;
+            av[u] = inr ? F32(scratch_at).f[at * uint(HD) + d] : 0.0f;
+        }
+        for (int u = 0; u < 4; ++u) {
+            const float w = exp(mm[u] - M);
+            const float Ln = fma(lv[u], w, L), An = fma(av[u], w, acc);
+            const bool live = !(mm[u] == -3.402823466e38f);   // attn_merge_kernel's `continue`
+            L = live ? Ln : L;
+            acc = live ? An : acc;
+        }
+    }
+    F32(pc.attn).f[uint(qid * uint64_t(pc.n_head) * uint64_t(HD) + uint64_t(h * HD) + uint64_t(d))] =
+        L > 0.0f ? acc / L : 0.0f;
+}
+
+void main() {
+    if (pc.mode == 1) merge_body();
+    else chunk_body();
+}

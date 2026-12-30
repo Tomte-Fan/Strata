@@ -1,0 +1,177 @@
+// kv_q4.comp - the Q4_0 KV cache's append and gather, kernels/cuda/kv_q4.cu on Vulkan.
+//
+// Two modes, one module:
+//   mode 0  append  kv_append_q4_step / kv_append_q4_steps.  One workgroup per (KV head, token, plane), one
+//                   32-lane subgroup per 32-value q4_0 block (8 blocks for head_dim 256).  The window's
+//                   multi-cell form is the same dispatch with n_steps tokens: grid.y = n_steps * planes,
+//                   token j reading step + j * step_stride and its rows at j * n_head_kv * head_dim.
+//                   `q4_group` is the CUDA kernel's, lane for lane: the
+//                   tie-broken (largest |x|, then largest value) amax over the subgroup, d = mval / -8,
+//                   q = trunc(fma(x, 1/d, 8.5)) clamped to [0, 15], element t in the low nibble and t+16 in
+//                   the high one.
+//
+//                   The block is 18 packed bytes (2-byte scale + 16 code bytes), so two blocks share a 32-bit
+//                   word and their bytes are NOT word aligned.  CUDA stores one u16 scale and one u8 per lane;
+//                   this front-end has no 8/16-bit storage, so the bytes are written as AND/OR atomics on the
+//                   containing word.  Two lanes touching different bytes of one word cannot lose each other's
+//                   value: each byte's clear and set is a pair, and the other bytes are masked out.
+//
+//   mode 1  gather  kv_gather_q4_step.  One invocation per 4 values of one cell and head, the q8 reader's
+//                   shape.  A 4-value group never crosses a 16-value nibble half, so it reads the block's
+//                   scale and nibbles with byte extraction and stores four fp16 values as two words.
+//
+// The position and the real width come from `step` in DEVICE memory (the capturable rule).  The pools are
+// DESCRIPTOR bindings, not buffer references: the byte atomics need a shader storage block, and the pool's
+// byte offset inside its allocation is a push constant so the binding itself is at offset 0.
+//
+// Pins 32: `q4_group`'s reduction is CUDA's 32-lane XOR butterfly; a wave64 subgroup would tie-break across
+// two groups.  The q4_0 pool is [page][kv_head][page_size][head_dim/32] blocks of 18 bytes.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+#define STEP_POS 0
+#define STEP_WIDTH 3
+#define QK4_0 32
+#define Q4_BLOCK_BYTES 18
+
+layout(push_constant) uniform Pc {
+    int mode;             // 0 = append, 1 = gather
+    int n_head_kv;
+    int head_dim;         // 256 (the Hadamard transform's size)
+    int page_size;
+    int blocks;           // head_dim / 32
+    int step_stride;      // append: int32 words between two tokens' step records (0 for one token)
+    int planes;           // append: 1 when V shares K's pool and rows, else 2
+    int pad0;
+    uint k_off;           // byte offset of the K pool inside its bound base
+    uint v_off;
+    uint64_t table;
+    uint64_t b0;          // append: step      gather: ids
+    uint64_t b1;          // append: kcur      gather: step
+    uint64_t b2;          // append: vcur      gather: k_scratch
+    uint64_t b3;          // append: unused    gather: v_scratch
+} pc;
+
+// nameless blocks: one member name each (two blocks may not both add `w` to global scope)
+layout(std430, binding = 1) buffer POOL_K { uint kw[]; };
+layout(std430, binding = 2) buffer POOL_V { uint vw[]; };
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32B { uint u[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32B { int i[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer F32B { float f[]; };
+
+#include "f16_rne.glsl"
+
+// one byte through the containing word, for the aligned reads the gather does
+uint rd_k(uint off) { const uint a = pc.k_off + off; return (kw[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu; }
+uint rd_v(uint off) { const uint a = pc.v_off + off; return (vw[a >> 2u] >> ((a & 3u) * 8u)) & 0xFFu; }
+
+// one byte of the append's packed block, cleared then set: the pair makes concurrent bytes of one word safe
+void st_k(uint off, uint v) {
+    const uint a = pc.k_off + off, i = a >> 2u, sh = (a & 3u) * 8u;
+    atomicAnd(kw[i], ~(0xFFu << sh));
+    atomicOr(kw[i], v << sh);
+}
+void st_v(uint off, uint v) {
+    const uint a = pc.v_off + off, i = a >> 2u, sh = (a & 3u) * 8u;
+    atomicAnd(vw[i], ~(0xFFu << sh));
+    atomicOr(vw[i], v << sh);
+}
+
+// q4_group (kv_q4.cu:75): the tie-broken amax/mval butterfly, then ggml's q4_0 scale and code.
+void q4_group(float x, uint lane, out uint d_bits, out uint byte) {
+    float amax = abs(x), mval = x;
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+        const float a = subgroupShuffleXor(amax, o);
+        const float v = subgroupShuffleXor(mval, o);
+        if (a > amax || (a == amax && v > mval)) { amax = a; mval = v; }
+    }
+    const precise float d = mval / -8.0f;
+    const precise float inv = d != 0.0f ? 1.0f / d : 0.0f;
+    int q = int(fma(x, inv, 8.5f));            // __float2int_rz: truncation
+    const uint qc = uint(q < 0 ? 0 : (q > 15 ? 15 : q));
+    const uint qhi = subgroupShuffleXor(qc, 16u);   // lane t reads t + 16 (only t < 16 stores)
+    byte = qc | (qhi << 4u);
+    d_bits = f16_rtne_(d) & 0xFFFFu;
+}
+
+void append_cell() {
+    const uint z = gl_WorkGroupID.y;
+    const int step_idx = int(z) / pc.planes;
+    const bool is_v = (int(z) % pc.planes) == 1;
+    const uint64_t step_at = pc.b0 + uint64_t(step_idx) * uint64_t(pc.step_stride) * uint64_t(4);
+    const int pos = I32B(step_at).i[STEP_POS];
+    const uint tid = gl_LocalInvocationIndex;
+    const uint group = tid >> 5u, lane = tid & 31u;
+    const bool live = tid < uint(pc.blocks) * 32u;
+    const int h = int(gl_WorkGroupID.x);
+    if (!live) return;
+    // CUDA's step_off: every token's rows follow each other contiguously (its steps call has no row stride)
+    const uint step_off = uint(step_idx) * uint(pc.n_head_kv) * uint(pc.head_dim);
+    const uint at = step_off + uint(h) * uint(pc.head_dim) + group * uint(QK4_0) + lane;
+    const float x = is_v ? F32B(pc.b2).f[at] : F32B(pc.b1).f[at];
+    uint dbits = 0;
+    uint byte = 0;
+    q4_group(x, lane, dbits, byte);
+
+    const int page = I32B(pc.table).i[uint(pos / pc.page_size)];
+    if (page < 0) return;   // KV streaming: not resident, so VRAM is not written
+    const uint row = uint((page * pc.n_head_kv + h) * pc.page_size + pos % pc.page_size);
+    const uint base = row * uint(pc.blocks) * uint(Q4_BLOCK_BYTES) + group * uint(Q4_BLOCK_BYTES);
+    if (lane == 0u) {
+        if (is_v) { st_v(base, dbits & 0xFFu); st_v(base + 1u, (dbits >> 8u) & 0xFFu); }
+        else { st_k(base, dbits & 0xFFu); st_k(base + 1u, (dbits >> 8u) & 0xFFu); }
+    }
+    if (lane < 16u) {
+        if (is_v) st_v(base + 2u + lane, byte);
+        else st_k(base + 2u + lane, byte);
+    }
+}
+
+void gather_cells() {
+    const int n_ids = I32B(pc.b1).i[STEP_WIDTH];
+    const uint per = uint(pc.head_dim) / 4u;
+    const uint stride = uint(pc.n_head_kv) * per;
+    const uint total = uint(n_ids) * stride;
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= total) return;
+
+    const uint id = i / stride;
+    const uint rem = i - id * stride;
+    const uint h = rem / per, q4 = rem - h * per;
+    const int cell = I32B(pc.b0).i[id];
+    const int page = I32B(pc.table).i[uint(cell / pc.page_size)];
+    const uint row = uint((page * pc.n_head_kv + int(h)) * pc.page_size + cell % pc.page_size);
+    const uint d = q4 * 4u;
+    const uint base = row * uint(pc.blocks) * uint(Q4_BLOCK_BYTES) + (d / uint(QK4_0)) * uint(Q4_BLOCK_BYTES);
+    const uint nib = d - (d / uint(QK4_0)) * uint(QK4_0);   // 0, 4, .., 28: inside one nibble half
+
+    const uint kd_bits = rd_k(base) | (rd_k(base + 1u) << 8u);
+    const uint vd_bits = rd_v(base) | (rd_v(base + 1u) << 8u);
+    const float kd = unpackHalf2x16(kd_bits).x;
+    const float vd = unpackHalf2x16(vd_bits).x;
+    uint kh[4], vh[4];
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint t = nib + j;
+        const uint byte_at = base + 2u + (t < 16u ? t : (t - 16u));
+        const uint kb = rd_k(byte_at), vb = rd_v(byte_at);
+        const int kq = int(t < 16u ? (kb & 0xFu) : (kb >> 4u)) - 8;
+        const int vq = int(t < 16u ? (vb & 0xFu) : (vb >> 4u)) - 8;
+        kh[j] = f16_rtne_(float(kq) * kd);
+        vh[j] = f16_rtne_(float(vq) * vd);
+    }
+    const uint dst = (id * uint(pc.n_head_kv) + h) * per + q4;   // four halves = two words
+    U32B(pc.b2).u[dst * 2u] = kh[0] | (kh[1] << 16u);
+    U32B(pc.b2).u[dst * 2u + 1u] = kh[2] | (kh[3] << 16u);
+    U32B(pc.b3).u[dst * 2u] = vh[0] | (vh[1] << 16u);
+    U32B(pc.b3).u[dst * 2u + 1u] = vh[2] | (vh[3] << 16u);
+}
+
+void main() {
+    if (pc.mode == 1) gather_cells();
+    else append_cell();
+}
