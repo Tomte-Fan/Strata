@@ -234,6 +234,10 @@
 #include "iq_mmq_h11_spv.h"
 #include "gdn_chunk_spv.h"
 #include "gdn_chunk_prep_spv.h"
+#include "gdn_chunk_prep16_spv.h"
+#include "gdn_w12_spv.h"
+#include "gdn_w12_16_spv.h"
+#include "gdn_conv16_spv.h"
 #include "qsa_prompt_attn_r_spv.h"
 #include "qsa_prompt_attn_r16_spv.h"
 #include "qsa_prompt_attn_rf_spv.h"
@@ -245,6 +249,7 @@
 #include "pf_hcd_cm_spv.h"
 #include "pf_gemm_red_hcd_spv.h"
 #include "pf_gr_w4_spv.h"
+#include "pf_comb4_spv.h"
 #include "pf_gemm_red_spv.h"
 
 #include <algorithm>
@@ -780,6 +785,7 @@ constexpr ShaderEntry kShaders[] = {
     // tree), so it PINS 32; the rest are elementwise maps.
     {"pf_gr", "pf_gr", pf_gr_spv, sizeof(pf_gr_spv), false, 32, 256},
     {"pf_gr_w4", "pf_gr", pf_gr_w4_spv, sizeof(pf_gr_w4_spv), false, 32, 256},   // -DGRW4=1: gr_write_norm_rs's 16-byte form
+    {"pf_comb4", "pf_comb4", pf_comb4_spv, sizeof(pf_comb4_spv), false, 0, 256},   // moe_combine on 16-byte rows (no subgroup operation)
     // The prompt's weight dequantizer: one thread a 32-element group, a byte-wise decode, no subgroup operation.
     {"pf_dequant", "pf_dequant", pf_dequant_spv, sizeof(pf_dequant_spv), false, 0, 256},
     // The PLE's batched kernels: elementwise maps and a per-channel history walk, no subgroup operation.
@@ -869,6 +875,10 @@ constexpr ShaderEntry kShaders[] = {
     {"iq_mmq_h11", "iq_mmq_h11", iq_mmq_h11_spv, sizeof(iq_mmq_h11_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk", "gdn_chunk", gdn_chunk_spv, sizeof(gdn_chunk_spv), false, 32, 256, kNeedCmF16},
     {"gdn_chunk_prep", "gdn_chunk", gdn_chunk_prep_spv, sizeof(gdn_chunk_prep_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=1
+    {"gdn_chunk_prep16", "gdn_chunk", gdn_chunk_prep16_spv, sizeof(gdn_chunk_prep16_spv), false, 32, 128, kNeedCmF16},   // -DGDN_PREP=2
+    {"gdn_w12", "gdn_w12", gdn_w12_spv, sizeof(gdn_w12_spv), false, 32, 256, kNeedCmF16},
+    {"gdn_w12_16", "gdn_w12", gdn_w12_16_spv, sizeof(gdn_w12_16_spv), false, 32, 256, kNeedCmF16},   // -DBL=16
+    {"gdn_conv16", "gdn_conv16", gdn_conv16_spv, sizeof(gdn_conv16_spv), false, 32, 128},
     {"qsa_prompt_attn_r", "qsa_prompt_attn_r", qsa_prompt_attn_r_spv, sizeof(qsa_prompt_attn_r_spv), false, 32, 128, kNeedCmF16},
     {"qsa_prompt_attn_r16", "qsa_prompt_attn_r", qsa_prompt_attn_r16_spv, sizeof(qsa_prompt_attn_r16_spv), false, 32, 128, kNeedCmF16},   // -DBL=16
     {"qsa_prompt_attn_rf", "qsa_prompt_attn_rf", qsa_prompt_attn_rf_spv, sizeof(qsa_prompt_attn_rf_spv), false, 32, 128, kNeedCmF16},

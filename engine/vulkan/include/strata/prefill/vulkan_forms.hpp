@@ -26,6 +26,17 @@ bool vk_upmix_default();
 // the fused down + inject product on this card, unless STRATA_VK_HCDOWN=0 (=1 asks for it on any card).
 bool vk_hcdown_default();
 
+// moe_combine on 16-byte rows (prefill_moe.cpp, pf_comb4.comp; the bits of pf_moe's combine).  False, nothing
+// launched, where a buffer is not aligned or pf_comb4 is off on this card (STRATA_VK_COMB4; any_card: run it wherever
+// it applies, for the tests): the caller then runs pf_moe.
+bool vk_combine4(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
+                 int64_t T, void* stream, bool any_card = false);
+
+// moe_combine in its first form (pf_moe.comp mode 4, a thread an element), as moe_combine runs it where pf_comb4 does
+// not apply (prefill_moe.cpp)
+void moe_combine_first_form(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
+                            float* bo, int64_t T, void* stream, const float* row_sd = nullptr);
+
 // the split-k partials' scratch of a stream (prefill_gemm.cpp): its address, and its size in *bytes
 void* vk_split_scratch(void* stream, size_t* bytes);
 

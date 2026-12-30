@@ -114,13 +114,4 @@ bool df2_head_repack_i8(int, const void*, const int32_t*, int, int, int8_t*, flo
 
 }  // namespace strata::kernels
 
-namespace strata::prefill {
-
-// The fused conv + recurrence prompt kernel (HIP and CUDA): false, so prefill.cpp runs gdn_conv and gdn_recurrence.
-bool gdn_conv_recurrence_fused(float*, const float*, const float*, float*, float*, const float*, const float*,
-                               const float*, const float*, float, float, float*, uint16_t*, int64_t, void*, int64_t, bool*,
-                               int64_t, int64_t, bool, bool) {
-    return false;
-}
-
-}  // namespace strata::prefill
+// (gdn_conv_recurrence_fused, the fused conv + recurrence prompt kernel, is prefill_gdn.cpp's: STRATA_VK_GDN_FUSE)

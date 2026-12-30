@@ -18,6 +18,8 @@
 //                 sum|term| of float64 on sampled tokens, at T = 64, 1000, 4096 and 16057 with xn16's padded stride
 //   gr_write      the gated residual, against a double reference per element relative to the terms, with inj's row
 //                 stride both equal to hc and padded
+//   combine       moe_combine on 16-byte rows (pf_comb4) against pf_moe's form bit for bit, the rows grouped by expert
+//                 in a random order, at T = 1, 37, 1000, 4096; VK_PGR_BENCH=1 times both
 //
 // SKIPs with 77 where there is no AMD/RADV Vulkan device.
 #include <algorithm>
@@ -699,6 +701,26 @@ int main() {
                         "worst %.2e of sum|term| (float64, sampled)\n", (long long) Th, lo_same ? "bitwise" : "not bitwise", inj_same,
                         in0.size(), worst);
             if (worst > 1e-5) ++g_fail;
+            if (std::getenv("VK_PGR_BENCH") != nullptr && Th >= 4096) {   // GPU time of the fused product, 20 calls
+                Event e0 = nullptr, e1 = nullptr;
+                CHECK_OK(event_create(&e0));
+                CHECK_OK(event_create(&e1));
+                auto call = [&] {
+                    strata_pf_hcdown_bf16(static_cast<const uint16_t*>(dx), ldx, static_cast<const uint16_t*>(dwd),
+                                          static_cast<const uint16_t*>(dwi), LR, HC, static_cast<float*>(dlo[1]),
+                                          static_cast<float*>(dinj[1]), Th, D, stream);
+                };
+                call();
+                CHECK_OK(event_record(e0, stream));
+                for (int i = 0; i < 20; ++i) call();
+                CHECK_OK(event_record(e1, stream));
+                CHECK_OK(stream_synchronize(stream));
+                float ms = 0;
+                event_elapsed_ms(&ms, e0, e1);
+                std::printf("vk_prefill_gr_test: bench hcdown T %lld %8.1f us a call\n", (long long) Th, 1000.0 * ms / 20);
+                CHECK_OK(event_destroy(e0));
+                CHECK_OK(event_destroy(e1));
+            }
         }
         for (void* p : {dx, dwd, dwi, dlo[0], dlo[1], dinj[0], dinj[1]}) if (p) CHECK_OK(free_device(p));
     }
@@ -826,6 +848,94 @@ int main() {
             }
         }
         for (void* p : {dR, dbo, dinj, dw, drs, dx16, dlo}) if (p) CHECK_OK(free_device(p));
+    }
+
+    // ---- moe_combine on 16-byte rows (pf_comb4) against its first form (pf_moe mode 4) BIT FOR BIT, at a few chunk
+    // sizes.  VK_PGR_BENCH=1 also times both (GPU timestamps, 20 calls each).
+    {
+        constexpr int KU = (int) strata::core::kCompiledGeometry.n_expert_used;
+        const bool bench = std::getenv("VK_PGR_BENCH") != nullptr;
+        for (const int64_t Tc : {int64_t(1), int64_t(37), int64_t(1000), int64_t(4096)}) {
+            const size_t rows = size_t(Tc) * KU;
+            std::vector<float> Dm(rows * N), w(rows), shared(size_t(Tc) * N), sg(static_cast<size_t>(Tc));
+            std::vector<int32_t> slot(rows);
+            for (auto& v : Dm) v = (unit() * 2.0f - 1.0f) * 3.0f;
+            for (auto& v : shared) v = unit() * 2.0f - 1.0f;
+            for (auto& v : sg) v = unit() * 8.0f - 4.0f;
+            for (size_t i = 0; i < rows; ++i) slot[i] = int32_t(i);
+            for (size_t i = rows; i > 1; --i) std::swap(slot[i - 1], slot[rnd() % i]);   // the rows grouped by expert, in any order
+            for (int64_t t = 0; t < Tc; ++t) {
+                float sum = 0;
+                for (int k = 0; k < KU; ++k) sum += (w[size_t(t * KU + k)] = 0.05f + unit());
+                for (int k = 0; k < KU; ++k) w[size_t(t * KU + k)] /= sum;
+            }
+            void *dDm = dev_alloc(Dm.size() * 4), *dw = dev_alloc(w.size() * 4), *dsh = dev_alloc(shared.size() * 4),
+                 *dsg = dev_alloc(sg.size() * 4), *dslot = dev_alloc(slot.size() * 4), *dbo0 = dev_alloc(size_t(Tc) * N * 4),
+                 *dbo1 = dev_alloc(size_t(Tc) * N * 4);
+            const bool ok = dDm && dw && dsh && dsg && dslot && dbo0 && dbo1;
+            CHECK(ok);
+            if (ok) {
+                CHECK(upload(dDm, Dm.data(), Dm.size() * 4));
+                CHECK(upload(dw, w.data(), w.size() * 4));
+                CHECK(upload(dsh, shared.data(), shared.size() * 4));
+                CHECK(upload(dsg, sg.data(), sg.size() * 4));
+                CHECK(upload(dslot, slot.data(), slot.size() * 4));
+                auto comb = [&](int form, void* bo) {
+                    if (form == 0)
+                        moe_combine_first_form(static_cast<const float*>(dDm), static_cast<const int32_t*>(dslot),
+                                               static_cast<const float*>(dw), static_cast<const float*>(dsh),
+                                               static_cast<const float*>(dsg), static_cast<float*>(bo), Tc, stream);
+                    else
+                        CHECK(vk_combine4(static_cast<const float*>(dDm), static_cast<const int32_t*>(dslot), static_cast<const float*>(dw),
+                                          static_cast<const float*>(dsh), static_cast<const float*>(dsg), static_cast<float*>(bo), Tc, stream,
+                                          /*any_card=*/true));
+                };
+                comb(0, dbo0);
+                comb(1, dbo1);
+                CHECK_OK(stream_synchronize(stream));
+                std::vector<float> b0(size_t(Tc) * N), b1(size_t(Tc) * N);
+                CHECK(download(b0.data(), dbo0, b0.size() * 4));
+                CHECK(download(b1.data(), dbo1, b1.size() * 4));
+                double worst = 0;   // against float64, relative to sum |term|
+                for (int64_t t = 0; t < Tc; ++t)
+                    for (int d = 0; d < N; d += 7) {
+                        double s = 0, a = 0;
+                        for (int k = 0; k < KU; ++k) {
+                            const double term = double(w[size_t(t * KU + k)]) * Dm[size_t(slot[size_t(t * KU + k)]) * N + d];
+                            s += term;
+                            a += std::fabs(term);
+                        }
+                        const double g = 1.0 / (1.0 + std::exp(-double(sg[size_t(t)])));
+                        s += double(shared[size_t(t * N + d)]) * g;
+                        a += std::fabs(double(shared[size_t(t * N + d)]) * g);
+                        worst = std::max(worst, std::fabs(double(b1[size_t(t * N + d)]) - s) / (a > 1e-30 ? a : 1e-30));
+                    }
+                const bool same = std::memcmp(b0.data(), b1.data(), b0.size() * 4) == 0;
+                ++g_checks;
+                std::printf("vk_prefill_gr_test: moe_combine T %lld: pf_comb4 %s pf_moe; worst rel %.2e of sum|term|\n",
+                            (long long) Tc, same ? "bitwise" : "*** DIFFERS FROM ***", worst);
+                if (!same || worst > 1e-5) ++g_fail;
+                if (bench && Tc >= 1000) {   // GPU time of each form, 20 calls
+                    Event e0 = nullptr, e1 = nullptr;
+                    CHECK_OK(event_create(&e0));
+                    CHECK_OK(event_create(&e1));
+                    for (int form = 0; form < 2; ++form) {
+                        comb(form, dbo0);
+                        CHECK_OK(event_record(e0, stream));
+                        for (int i = 0; i < 20; ++i) comb(form, dbo0);
+                        CHECK_OK(event_record(e1, stream));
+                        CHECK_OK(stream_synchronize(stream));
+                        float ms = 0;
+                        event_elapsed_ms(&ms, e0, e1);
+                        std::printf("vk_prefill_gr_test: bench combine T %lld %-8s %8.1f us a call\n", (long long) Tc,
+                                    form == 0 ? "pf_moe" : "pf_comb4", 1000.0 * ms / 20);
+                    }
+                    CHECK_OK(event_destroy(e0));
+                    CHECK_OK(event_destroy(e1));
+                }
+            }
+            for (void* q : {dDm, dw, dsh, dsg, dslot, dbo0, dbo1}) if (q) CHECK_OK(free_device(q));
+        }
     }
 
     // ---- native_ple_postops_batch: the PLE over a chunk
