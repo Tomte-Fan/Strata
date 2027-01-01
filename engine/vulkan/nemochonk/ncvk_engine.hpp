@@ -126,7 +126,8 @@ struct Opts {
     // VRAM kept free beside the pool (activations and KV are allocated before it): runtime + driver headroom.  0.6 GiB: through the server
     // (four prompts, 256 tokens) the 6900 XT 49.2-49.3 -> 49.8 tok/s, the 7900 XTX 91.5-92.5 -> 92.2-92.8, the 9070 XT --speed decode
     // 55.5 -> 56.3; at 0.4 the 6900 XT fell to 48.3 (the driver then places buffers outside VRAM).  --reserve-gib X sets it.
-    double reserve_gib = 0.6;
+    int logit_rows = 64;         // the most rows of logits a call asks for (the server: a verify window's)
+    double reserve_gib = -1;      // (-1: 0.6, or 0.2 on a card nothing else uses; Engine::load)
     double pool_gib = -1;         // expert pool cap (-1: all that fits)
     double vram_gib = 0;          // total VRAM budget cap (0: the whole card): the expert pool gets what is left of it after the trunk and state
     bool prof = false;
@@ -274,10 +275,10 @@ public:
     bool async_ok = false;
     void fold_counters();
     // decode expert cache (promote_step in ncvk_engine.cpp)
-    struct Slot { uint8_t* ptr; uint32_t bytes; int expert; uint64_t last; };
+    struct Slot { uint8_t* ptr; uint32_t bytes; int expert; uint64_t last; uint64_t used = 0; };  // last: its key in `lru`; used: the last step that read it
     std::vector<Slot> slots;
     std::vector<int> exp_slot;                                       // per expert: its slot, or -1
-    std::map<uint32_t, std::set<std::pair<uint64_t, int>>> lru;      // per slot size: (last step used, slot)
+    std::map<uint32_t, std::set<std::pair<uint64_t, int>>> lru;      // per slot size: (cache_key, slot)
     ExpDev* ed_h = nullptr;                                          // the directory in pinned host memory (null: device copy, no cache)
     int32_t *hist_d = nullptr, *hist_h = nullptr;                    // the decode step's routed ids [moe layer][10], then their scratch slots
     CopyEnt* ring_ents = nullptr;                                    // the miss ring (MissRing): the layer's copy entries and the step's counter
@@ -296,6 +297,10 @@ public:
     int ring_base() const { return promo_pipe ? ring_half * (nstep / 2) : 0; }
     int ring_slots() const { return promo_pipe ? nstep / 2 : nstep; }
     uint64_t tick_no = 0;
+    double cache_heat = 0, heat_now = 0;  // NCVK_CACHE_HEAT=H (tokens; 0: LRU); the tokens decoded so far
+    std::vector<double> heat;             // per expert (heat_add)
+    void heat_add(int g);
+    uint64_t cache_key(int g) const;
     int max_promote = 32;
     long n_promoted = 0;
     gpu::Event ev_hist = nullptr;
@@ -375,7 +380,7 @@ public:
     double ls_lent = 0, ls_used = 0, ls_win = 0, ls_want = 0, ls_demand = 0;  // statistics
     void lend_init();
     std::vector<double> lend_rate;     // [layer][C] misses a window row brought lately
-    double lend_margin = 1.25;         // lent = rate * T * margin + 1 (NCVK_WIN_LEND_MARGIN)
+    double lend_margin = 1.25, lend_add = 1.0;  // lent = rate * T * margin + add (NCVK_WIN_LEND_MARGIN, NCVK_WIN_LEND_ADD)
     void lend_begin(int T);
     void lend_end();
     // (a test) NCVK_CACHE_CHECK=1: the expert cache's books against the card: every cached slot holds its expert's bytes (read back and
@@ -404,13 +409,17 @@ public:
     //    changed nothing.
     //  kLoanPrompt (NCVK_PROMPT_LOAN=0 / 1: off / on; on by default on the RX 9070 XT): a prompt chunk's activation rows past the first 16 (about 0.7 MiB a row, 0.64 GiB with
     //    1024-row chunks), used only by a prompt chunk (each takes them back); decode steps and verify windows read 8 rows at most.
-    //  kLoanKv0.. (NCVK_KV_LOAN=0 / 1: off / on, on by default on the RX 9070 XT; NCVK_KV_BAND=N positions a band, 8192): the attention layers' KV cache in bands (band 0 is never
+    //  kLoanKv0.. (NCVK_KV_LOAN=0 / 1: off / on, on by default on the RX 9070 XT; NCVK_KV_BAND=N positions a band, 2048): the attention layers' KV cache in bands (band 0 is never
     //    lent): the bands past the conversation's end (kv_lend_from: reset, a resumed request), taken back as it grows into them (kv_need,
     //    before a step's admissions).  20 KiB a position over the 8 attention layers: 160 MiB a band, 0.47 GiB of --ctx 32768.
     //    kLoanPrompt and the KV bands: RX 9070 XT, 2026-12-22, plain server, every phase identical, decode tok/s off -> on: --ctx 32768
     //    chat 68.5 -> 70.3, sampled 68.4 -> 70.3, conversation 65.8 -> 67.9, regenerate 67.2 -> 69.2, a 8599-token prompt 66.5 -> 68.2;
     //    --ctx 65536 chat 66.1 -> 69.3, sampled 65.9 -> 69.2, conversation 63.3 -> 66.8, 8599-token prompt 64.0 -> 67.4.
-    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanPromptB = 4, kLoanPromptC = 5, kLoanRing = 6, kLoanKv0 = 7;
+    static constexpr int kLoanHist = 0, kLoanPrompt = 1, kLoanDraftStep = 2, kLoanDraftWin = 3, kLoanPromptB = 4, kLoanPromptC = 5, kLoanRing = 6, kLoanWide = 7, kLoanKv0 = 8;
+    //  kLoanWide: the GDP history past the states of a window of kWideFrom tokens; a longer window (a looked-up one) takes it back for 16 steps
+    static constexpr int kWideFrom = 4;
+    int wide_hold = 0;                  // steps the long windows' history stays with the engine after one
+    static int lring_slots();           // the layer ring's slots (NCVK_WIN_LRING)
     //  kLoanRing (NCVK_RING_STEP=N: a decode step's misses land in N slots): the scratch slots past nstep, which only a prompt chunk uses
     //  kLoanPromptB / C: the prompt rows past kPromptB / kPromptC, taken back only by a chunk that long, so a short turn leaves them lent
     static constexpr int kPromptB = 512, kPromptC = 2048;
@@ -499,6 +508,7 @@ public:
 
     std::vector<std::pair<uint8_t*, size_t>> dev_blocks;  // every dalloc
     size_t tracked_bytes = 0;  // device bytes allocated through dalloc
+    double others_gib = -1;       // VRAM other programs used when the load began (-1: not known)
     double free_gib() {
         size_t fb = 0, tb = 0;
         gpu::mem_get_info(&fb, &tb);

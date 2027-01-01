@@ -374,6 +374,7 @@ int cmd_bench_window(Engine& E, const Prompt& pr, int reps) {
             }
         }
     }
+    const bool same = std::getenv("NCVK_BW_SAME") != nullptr;
     prefill(E, pr.ids);
     std::vector<int32_t> y{E.next_token_greedy()};
     E.sync();
@@ -398,6 +399,12 @@ int cmd_bench_window(Engine& E, const Prompt& pr, int reps) {
         E.prof.n.clear();
         t0 = now_s();
         for (int k = 0; k < reps && i + T < static_cast<int>(y.size()); ++k) {
+            if (same) {  // (the same tokens again and all of them kept: no expert is missed after the first windows, as HIP's tprof)
+                E.verify(y.data(), T);
+                E.rollback(T - 1);
+                emitted += T;
+                continue;
+            }
             E.verify(y.data() + i, T);
             n_acc = 0;
             while (n_acc < T - 1 && E.am_h[n_acc] == y[static_cast<size_t>(i + n_acc) + 1]) ++n_acc;

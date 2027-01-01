@@ -546,12 +546,13 @@ void Engine::dma_init() {
     const char* e = std::getenv("NCVK_DMA");
     // On by default for the verify windows (1) of the RX 6900 XT, 2026-12-29, off -> on, the same replies: agent sessions (48 turns a run)
     // 81.8-82.4 -> 93.8-94.2 tok/s, the answer to a long prompt 81.8-82.0 -> 91.2, sampled chat the same.  Single steps too (3): no gain.
-    // RX 7900 XTX: 159.4-167.5 -> 188.5-190.2, but off: 6 of ~1,700 replayed turns gave another reply with it, 2 of ~1,400 without, cause
-    // not found (that card has a faulty memory bit).  Other cards: not measured, off
+    // RX 7900 XTX: 159.4-167.5 -> 188.5-190.2.  Off there at first: 6 of ~1,700 replayed turns gave another reply with it, 2 of ~1,400
+    // without, cause not found (that card has a faulty memory bit).  On since 2027-01-02: 3,207 greedy turns with it and 1,104 without, all
+    // the same replies; chat 147 -> 149.5 tok/s, sampled chat 130 -> 135.  Other cards: not measured, off
     // RX 9070 XT, the same day: every step (3), agent sessions 91.1-91.6 -> 105.9 tok/s (1: 103.5-103.7), chat 74.6 -> 77.0, the same replies
     gpu::DeviceProp dp{};
     const char* nm = gpu::get_device_properties(&dp, 0) == gpu::kSuccess ? dp.name : "";
-    const int def = std::strstr(nm, "NAVI21") || std::strstr(nm, "6900") ? 1 : std::strstr(nm, "GFX1201") || std::strstr(nm, "9070") ? 3 : 0;
+    const int def = std::strstr(nm, "NAVI21") || std::strstr(nm, "6900") || std::strstr(nm, "7900 XTX") ? 1 : std::strstr(nm, "GFX1201") || std::strstr(nm, "9070") ? 3 : 0;
     dma_mode = e ? std::atoi(e) : def;
     auto off = [](const char* n) { const char* v = std::getenv(n); return v && v[0] == '0'; };
     if (dma_mode == 0 || !ed_h || !uniform_flags || !ring_ents || !ring_cnt || !ones_d || off("NCVK_HITS_FIRST") || std::getenv("NCVK_NO_RING") || std::getenv("NCVK_NO_OVERLAP") ||

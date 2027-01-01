@@ -1,0 +1,70 @@
+// nc_cand.comp - the sampler's candidates of rows of logits: every entry of a row that can be among its kTop largest, so the host reads some
+// 10 KB a row instead of 1 MB.  A bin is an eighth of a logit under the row's largest entry; the bins that hold the kTop largest entries are
+// kept whole.  The bin only grows as the logit falls, so the kept entries include the kTop largest, equal logits too; the host sorts them as
+// it sorts a whole row (ncvk_serve.cpp).  A row with an entry that is not finite is flagged: the host reads it whole.
+// Workgroup (x, y): entries [4096 x, 4096 x + 4096) of row y.  mode 0: the largest entry; 1: the histogram; 2: the last bin kept (x = 0);
+// 3: the kept entries.  work [row][264]: the largest entry (ordered bits), a flag, the last bin, 5 free, 256 bins.
+// out [row][2 + 2 cap]: the count, the flag, then (index, logit bits)
+#version 460
+#include "nc_common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t logits, work, res; int V, mode, top, cap; } p;
+shared uint s_h[256];
+uint ordered(uint b) { return (b >> 31) != 0u ? ~b : b | 0x80000000u; }
+uint unordered(uint u) { return (u >> 31) != 0u ? u & 0x7FFFFFFFu : ~u; }
+void main() {
+    const uint row = gl_WorkGroupID.y, V = uint(p.V), tid = gl_LocalInvocationID.x;
+    const uint64_t src = p.logits + uint64_t(row) * uint64_t(V) * 4ul;
+    U32 w = U32(p.work + uint64_t(row) * 1056ul);
+    U32 o = U32(p.res + uint64_t(row) * uint64_t(8u + 8u * uint(p.cap)));
+    if (p.mode == 2) {
+        if (tid != 0u) return;
+        uint c = 0u, b = 0u;
+        for (; b < 256u; ++b) { c += w.v[8u + b]; if (c >= uint(p.top)) break; }
+        w.v[2] = min(b, 255u);
+        o.v[0] = 0u;
+        o.v[1] = w.v[1];
+        return;
+    }
+    const uint i0 = gl_WorkGroupID.x * 4096u + tid;
+    if (p.mode == 0) {
+        uint m = 0u, bad = 0u;
+        [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+            const uint i = i0 + 256u * k;
+            if (i >= V) break;
+            const uint b = U32(src).v[i];
+            if ((b & 0x7F800000u) == 0x7F800000u) bad = 1u;
+            else m = max(m, ordered(b));
+        }
+        m = subgroupMax(m);
+        bad = subgroupOr(bad);
+        if (subgroupElect()) {
+            atomicMax(w.v[0], m);
+            if (bad != 0u) atomicOr(w.v[1], 1u);
+        }
+        return;
+    }
+    const float mx = uintBitsToFloat(unordered(w.v[0]));
+    if (p.mode == 1) {
+        s_h[tid] = 0u;
+        barrier();
+        [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+            const uint i = i0 + 256u * k;
+            if (i >= V) break;
+            atomicAdd(s_h[uint(min((mx - F32(src).v[i]) * 8.0, 255.0))], 1u);
+        }
+        barrier();
+        if (s_h[tid] != 0u) atomicAdd(w.v[8u + tid], s_h[tid]);
+        return;
+    }
+    const uint last = w.v[2];
+    [[unroll]] for (uint k = 0u; k < 16u; ++k) {
+        const uint i = i0 + 256u * k;
+        if (i >= V) break;
+        const float x = F32(src).v[i];
+        if (uint(min((mx - x) * 8.0, 255.0)) <= last) {
+            const uint n = atomicAdd(o.v[0], 1u);
+            if (n < uint(p.cap)) { o.v[2u + 2u * n] = i; o.v[3u + 2u * n] = floatBitsToUint(x); }
+        }
+    }
+}

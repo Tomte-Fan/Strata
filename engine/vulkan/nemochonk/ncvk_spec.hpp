@@ -110,8 +110,8 @@ struct SpecRun {
     int32_t y = 0;  // the last emitted token (not fed yet)
     // a sampled request (Opts::spec_sampled): the host's sampler for one logits row [V], called once a token and in the answer's order, so it
     // draws the random numbers a plain decode loop draws.  Empty: greedy
-    std::function<int32_t(const float* row)> pick;
-    float* rows = nullptr;    // (with pick) pinned [kHistSlots][V]: the window's logits rows on the host
+    std::function<int32_t(int row)> pick;   // the sampled token of a row of Engine::logits
+    std::function<void(int n)> fetch;       // (with pick) called first: n rows of logits are there
     int since_win = 0;  // cycles since the last window (Engine::hist_loan)
     SpecRun(Engine& e, Look& l, SpecStats& s, const SpecOpts& o) : E(e), lk(l), st(s), so(o) {}
     void begin(const int32_t* prompt, int n, int32_t y0, bool mtp);

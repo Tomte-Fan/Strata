@@ -91,6 +91,12 @@ static bool loans_measured() {
     return false;
 }
 
+// ... and the values that leave a chat more cached experts, on by default on the same cards (2027-01-01, --ctx 32768 with --dmtp5, the same
+// greedy replies; tok/s before -> after, chat / sampled at temperature 0.7):
+//   RX 7900 XTX 138-141 / 115 -> 147 / 130     RX 6900 XT 64.0 / 60.9 -> 67.3 / 64.5     RX 9070 XT chat 90.7 -> 101.6
+// (the sampled figures with the candidates picked on the card, nc_cand.comp)
+static int env_or(const char* n, int dflt) { const char* e = std::getenv(n); return e ? std::atoi(e) : dflt; }
+
 // ... and those the prompt's early routing and its slices were measured on (Engine::pp_early, Engine::SL)
 static bool pp_fast_measured() {
     gpu::DeviceProp dp{};
@@ -102,6 +108,10 @@ void Engine::load(const Opts& op) {
     o = op;
     if (const char* e = std::getenv("NCVK_WIN_LOSSY")) o.lossy = std::atoi(e) != 0;  // (lossy verify windows: Opts::lossy)
     CH = o.chunk;
+    {
+        size_t fb = 0, tb = 0;
+        if (gpu::mem_get_info(&fb, &tb) == gpu::kSuccess && tb >= fb) others_gib = static_cast<double>(tb - fb) / 1073741824.0;
+    }
     if (!mf.open(o.pack)) throw std::runtime_error("cannot open pack " + o.pack);
     if (std::memcmp(mf.p, "STRATA\0\1", 8) != 0) throw std::runtime_error("not a .strata pack");
     for (int i = 0; i < 6; ++i) {
@@ -276,9 +286,10 @@ void Engine::load(const Opts& op) {
                    : (fg0 > 0 && fg0 < 14.0 ? (pipe_wanted ? 192 : 128) : (pipe_wanted ? 128 : kScratch));
         // a decode step keeps nstep of them and lends the rest to the expert cache until the next prompt (NCVK_RING_STEP; NCVK_RING_STEP=512:
         // none lent).  RX 9070 XT, --dmtp5 server at --ctx 32768, 2027-01-01, 192 -> 64 of 192: chat 89.4-89.7 -> 91.3 tok/s, the same
-        // tokens and prompt speed; 64 slots for the prompt too: chat 92.6, a 9821-token prompt 3151 -> 2721 tok/s
+        // tokens and prompt speed; 64 slots for the prompt too: chat 92.6, a 9821-token prompt 3151 -> 2721 tok/s.  16 with the other values of
+        // loans_measured(): measured together with them; the RX 6900 XT 67.3 -> 62.3, so the other cards keep theirs
         const char* st = std::getenv("NCVK_RING_STEP");
-        nstep = st ? std::max(kScratch, std::min(nring, std::atoi(st))) : pipe_wanted && fg0 > 0 && fg0 < 14.0 && loans_measured() ? kScratch : nring;
+        nstep = st ? std::max(16, std::min(nring, std::atoi(st))) : pipe_wanted && fg0 > 0 && fg0 < 14.0 && loans_measured() ? 16 : nring;
         std::fprintf(stderr, "[ncvk] decode miss ring: %d slots of %.2f MiB (a prompt chunk: %d)\n", nstep, scratch_bytes / 1048576.0, nring);
     }
     scratch[0] = dalloc<uint8_t>(scratch_bytes * static_cast<size_t>(nring));
@@ -301,8 +312,8 @@ void Engine::load(const Opts& op) {
     rf2_h = halloc<uint8_t>(static_cast<size_t>(CH) * 10);
     if (!idx_h || !rows_h || !pos_h || !rf1_h || !rf2_h) throw std::runtime_error("pinned prompt lists: allocation failed");
     if (gpu::event_create(&ev_route) != gpu::kSuccess) throw std::runtime_error("event creation failed");
-    // (the verify windows keep their missed experts in y1's first 10 * kHistSlots expert slots: the layer ring, n_lring)
-    y1 = dalloc_rows(static_cast<size_t>(Y1R), 10 * 4096, o.spec ? 10 * kHistSlots * scratch_bytes / (10 * 4096 * 4) + 1 : 16);
+    // (the verify windows keep their missed experts in y1's first lring_slots() expert slots: the layer ring, n_lring)
+    y1 = dalloc_rows(static_cast<size_t>(Y1R), 10 * 4096, o.spec ? std::max<size_t>(16, static_cast<size_t>(lring_slots()) * scratch_bytes / (10 * 4096 * 4) + 1) : 16);
     xall = dalloc_rows(static_cast<size_t>(CH), 10 * 768);
     rf1_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
     rf2_d = dalloc<uint8_t>(static_cast<size_t>(CH) * 10);
@@ -323,6 +334,11 @@ void Engine::load(const Opts& op) {
     for (auto& e : ents) if (e.flags != 3) uniform_flags = false;
     std::fprintf(stderr, "[ncvk] expert flags uniform (FWHT on w1 and w2): %d\n", uniform_flags ? 1 : 0);
     double fg = free_gib();
+    // kept free: 0.6 GiB, or 0.2 on a card nothing else uses (a desktop's programs come and go: with them on the card the driver would move
+    // buffers out of the VRAM); --reserve-gib and NCVK_RESERVE_GIB set it
+    if (const char* e = std::getenv("NCVK_RESERVE_GIB")) o.reserve_gib = std::atof(e);
+    else if (o.reserve_gib < 0) o.reserve_gib = loans_measured() && others_gib >= 0 && others_gib < 0.25 ? 0.2 : 0.6;
+    std::fprintf(stderr, "[ncvk] VRAM kept free: %.2f GiB (other programs use %.2f GiB)\n", o.reserve_gib, others_gib);
     double budget = fg > 0 ? fg - o.reserve_gib : 20.0;
     if (o.pool_gib >= 0) budget = std::min(budget, o.pool_gib);
     if (o.vram_gib > 0) budget = std::min(budget, o.vram_gib - tracked_bytes / 1073741824.0);
@@ -471,9 +487,8 @@ void Engine::load(const Opts& op) {
             vitems_d = dalloc<VItem>(2 * 10 * kHistSlots);
             whist_d = dalloc<int32_t>(moe_lids.size() * 160);
             whist_h = halloc<int32_t>(moe_lids.size() * 160);
-            n_lring = static_cast<int>(std::min<size_t>(static_cast<size_t>(Y1R) * 10 * 4096 * 4 / scratch_bytes, 10 * kHistSlots));
+            n_lring = static_cast<int>(std::min<size_t>(static_cast<size_t>(Y1R) * 10 * 4096 * 4 / scratch_bytes, static_cast<size_t>(lring_slots())));
             // NCVK_WIN_LRING=N: at most N layer ring slots (0: the misses past the step's ring are read from pinned RAM in the product)
-            if (const char* e = std::getenv("NCVK_WIN_LRING")) n_lring = std::max(0, std::min(n_lring, std::atoi(e)));
             uint32_t c[16] = {0, 0, static_cast<uint32_t>(n_lring)};  // ([8..14]: the lent slots, nc_moe_vdedup.comp)
             const uint64_t a = addr(y1);
             std::memcpy(c + 4, &a, 8);
@@ -520,7 +535,7 @@ void Engine::alloc_state() {
     {
         const char* e = std::getenv("NCVK_KV_LOAN");
         const char* eb = std::getenv("NCVK_KV_BAND");
-        const int B = eb ? std::max(1024, std::atoi(eb)) : 8192;
+        const int B = eb ? std::max(1024, std::atoi(eb)) : loan_card ? 2048 : 8192;
         if ((e ? std::atoi(e) != 0 : loan_card) && di > 0 && o.max_ctx >= 2 * B) {
             kv_band = B;
             for (int b = 1; (b + 1) * B <= o.max_ctx; ++b) {
@@ -551,7 +566,7 @@ void Engine::alloc_state() {
     ur = dalloc_rows(C, 3072); us = dalloc_rows(C, 3072); um = dalloc_rows(C, 3072); uf = dalloc_rows(C, 3072);
     hbuf = dalloc_rows(static_cast<size_t>(HB), 12288); xin = dalloc_rows(C, 768); obuf = dalloc_rows(C, 768);
     emb = dalloc_rows(C, 3072); hfin = dalloc_rows(C, 3072);
-    logits = dalloc<float>(static_cast<size_t>(64) * V);
+    logits = dalloc<float>(static_cast<size_t>(o.logit_rows) * V);
     ids_d = dalloc<int32_t>(C); idx_d = dalloc<int32_t>(C * 10); rows_d = dalloc<int32_t>(C * 10); pos_d = dalloc<int32_t>(C * 10);
     am_d = dalloc<int32_t>(16); sel_d = reinterpret_cast<int32_t*>(dalloc_rows(S, 2048));
     qin = dalloc_rows(S, 3072); qi = dalloc_rows(S, 512); wi = dalloc<float>(S * 4);
@@ -588,8 +603,18 @@ void Engine::alloc_spec() {
         lg[kLoanHist].fill = std::getenv("NCVK_HIST_FILL") != nullptr;
     }
     // (one buffer each for all the GDP layers: the cache carves its slots over them while a request does not draft)
-    float* sh = reinterpret_cast<float*>(dalloc_loan(gdp_S.size() * kHistSlots * nS * 4, nullptr, kLoanHist));
-    float* ph = reinterpret_cast<float*>(dalloc_loan(gdp_S.size() * kHistSlots * nP * 4, nullptr, kLoanHist));
+    const bool wide = env_or("NCVK_WIDE_LOAN", loans_measured()) != 0 && !hist_loan;
+    lg[kLoanWide].on = wide;
+    lg[kLoanWide].name = "the GDP history of long windows";
+    const size_t bS = gdp_S.size() * kHistSlots * nS, bP = gdp_S.size() * kHistSlots * nP;
+    float* sh = wide ? dalloc<float>(bS) : reinterpret_cast<float*>(dalloc_loan(bS * 4, nullptr, kLoanHist));
+    float* ph = wide ? dalloc<float>(bP) : reinterpret_cast<float*>(dalloc_loan(bP * 4, nullptr, kLoanHist));
+    if (wide)
+        for (size_t i = 0; i < gdp_S.size(); ++i) {
+            float* s0 = sh + i * kHistSlots * nS;
+            lg[kLoanHist].loans.push_back(Loan{reinterpret_cast<uint8_t*>(s0), kWideFrom * nS * 4, nullptr});
+            lg[kLoanWide].loans.push_back(Loan{reinterpret_cast<uint8_t*>(s0 + kWideFrom * nS), (kHistSlots - kWideFrom) * nS * 4, nullptr});
+        }
     for (size_t i = 0; i < gdp_S.size(); ++i) {
         gdp_S_hist.push_back(sh + i * kHistSlots * nS);
         gdp_prev_hist.push_back(ph + i * kHistSlots * nP);
@@ -1077,6 +1102,8 @@ bool promo_pipe_wanted(double free_gib_after_fixed) {
 
 void Engine::step_begin() {
     for (int g : {kLoanPrompt, kLoanPromptB, kLoanPromptC, kLoanRing}) loan_give(g);  // (the prompt chunk's rows and landing slots, after a prompt)
+    if (wide_hold > 0) --wide_hold;
+    else loan_give(kLoanWide);
     if (promo_h) std::memset(promo_h, 0, moe_lids.size() * promo_w * sizeof(CopyEnt));
     promo_fill = 1;
     if (dma) dma->check();
@@ -1100,11 +1127,11 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
     while (done < n) {
         const int c = std::min(CH, n - done);
         const bool last = (done + c == n);
-        prefill_chunk(ids + done, c, last, last ? std::min(nlog, std::min(c, 64)) : 0);
+        prefill_chunk(ids + done, c, last, last ? std::min(nlog, std::min(c, o.logit_rows)) : 0);
         done += c;
     }
     if (out) {
-        out->resize(static_cast<size_t>(std::min(nlog, 64)) * V);
+        out->resize(static_cast<size_t>(std::min(nlog, o.logit_rows)) * V);
         q.memcpy(out->data(), logits, out->size() * 4).wait();
         if (dma) { dma->check(); dma->step_done(); }
     }
@@ -1122,6 +1149,10 @@ void Engine::forward(const int32_t* ids, int n, std::vector<float>* out, int nlo
 void Engine::verify(const int32_t* vt, int T) {
     if (T < 1 || T > kHistSlots || gdp_S_hist.empty() || !am_h) throw std::runtime_error("verify: a window needs Opts::spec and 1..8 tokens");
     kv_need(past + T);  // (before the admissions and the lent slots)
+    if (T > kWideFrom) {
+        loan_take(kLoanWide);
+        wide_hold = 16;
+    }
     step_begin();
     if (ring_cnt) q.memset(ring_cnt, 0, 4);
     win_pos0 = past;
@@ -1211,6 +1242,10 @@ void Engine::init_cache() {
     }
     if (gpu::event_create(&ev_hist) != gpu::kSuccess) throw std::runtime_error("event creation failed");
     max_promote = std::getenv("NCVK_PROMOTE_MAX") ? std::atoi(std::getenv("NCVK_PROMOTE_MAX")) : nstep;
+    if (const char* e = std::getenv("NCVK_WIN_LEND_ADD")) lend_add = std::atof(e);
+    else if (loans_measured()) lend_add = 0.5;
+    if (const char* e = std::getenv("NCVK_CACHE_HEAT")) cache_heat = std::max(0.0, std::atof(e));
+    else if (loans_measured()) cache_heat = 128;
     pp_admit = std::getenv("NCVK_PP_ADMIT") ? std::max(0, std::atoi(std::getenv("NCVK_PP_ADMIT"))) : 80;
     pp_admit_rows = std::getenv("NCVK_PP_ADMIT_ROWS") ? std::max(1, std::atoi(std::getenv("NCVK_PP_ADMIT_ROWS"))) : 32;
     pp_admit_pct = std::getenv("NCVK_PP_ADMIT_PCT") ? std::clamp(std::atoi(std::getenv("NCVK_PP_ADMIT_PCT")), 0, 100) : 50;
@@ -1272,12 +1307,12 @@ void Engine::lend_begin(int T) {
                 Lent& le = lent[b];
                 le = Lent{-1, -1, 0};
                 tab[b] = 0;
-                const double want = lend_rate[static_cast<size_t>(li) * lend_c + c] * T * lend_margin + 1.0;
+                const double want = lend_rate[static_cast<size_t>(li) * lend_c + c] * T * lend_margin + lend_add;
                 if (j >= std::min(lend_stride, static_cast<int>(want))) continue;
                 ls_want += 1;
                 auto it = cls.begin();
-                while (it != cls.end() && it->first < tick_no && slots[it->second].expert >= 0 && !exp_host[slots[it->second].expert]) ++it;  // (no RAM copy: it stays)
-                if (it == cls.end() || it->first >= tick_no) continue;
+                while (it != cls.end() && (slots[it->second].used >= tick_no || (slots[it->second].expert >= 0 && !exp_host[slots[it->second].expert]))) ++it;  // (the last step's; no RAM copy: it stays)
+                if (it == cls.end()) continue;
                 const int s = it->second;
                 Slot& sl = slots[s];
                 le = Lent{s, sl.expert, it->first};
@@ -1329,8 +1364,9 @@ void Engine::lend_end() {
                             throw std::runtime_error("lent slot: a bad record");
                         }
                         sl.expert = g;
-                        sl.last = tick_no;
-                        cls.insert({tick_no, le.slot});
+                        sl.last = cache_key(g);
+                        sl.used = tick_no;
+                        cls.insert({sl.last, le.slot});
                         exp_slot[g] = le.slot;
                         exp_dev[g] = sl.ptr;
                         ed_h[g].ptr = addr(sl.ptr);
@@ -1409,6 +1445,11 @@ void Engine::cache_check(const char* where, const std::vector<int>* slots_only) 
     if (bad) throw std::runtime_error("cache check failed");
 }
 
+int Engine::lring_slots() {
+    static const int n = std::max(0, std::min(10 * kHistSlots, env_or("NCVK_WIN_LRING", loans_measured() ? 12 : 10 * kHistSlots)));
+    return n;
+}
+
 uint8_t* Engine::dalloc_loan(size_t n, const void* src, int group) {
     uint8_t* p = dalloc<uint8_t>(n);
     uint8_t* h = nullptr;
@@ -1452,6 +1493,12 @@ void Engine::loan_give(int g) {
         std::vector<uint32_t> cb;
         std::vector<double> have, got;
         for (const auto& kv : lru) { cb.push_back(kv.first); have.push_back(static_cast<double>(std::max<size_t>(1, kv.second.size()))); got.push_back(0); }
+        if (cache_heat > 0) {  // (by use count: as often as the cache lacks experts of the class; the small ones are the most numerous and the least cached)
+            std::map<uint32_t, double> lack;
+            for (const auto& en : ents) lack[en.body_bytes] += 1;
+            for (const auto& sl : slots) lack[sl.bytes] -= 1;
+            for (size_t c = 0; c < cb.size(); ++c) have[c] = std::max(1.0, lack[cb[c]]);
+        }
         for (const Loan& L : G.loans) {
             size_t off = 0;
             for (;;) {
@@ -1540,6 +1587,23 @@ void Engine::loan_take(int g) {
     G.cache = false;
 }
 
+// THE CACHE'S ORDER.  The victim is the slot with the lowest key.  cache_heat = 0: the step that used it last (LRU).  Else how often its
+// expert was used, a use counting half as much every 0.7 * cache_heat tokens: the sum over the uses of exp((t_use - t) / cache_heat).
+// Every expert's sum shrinks by the same factor from token to token, so the log of sum exp(t_use / cache_heat) keeps the order and only
+// changes at a use.  An expert keeps its sum while it is out of the cache.  What is cached changes no reply, only the time.
+void Engine::heat_add(int g) {
+    if (cache_heat <= 0) return;
+    if (heat.empty()) heat.assign(ents.size(), 0.0);
+    const double x = heat_now / cache_heat + 1.0, h = heat[static_cast<size_t>(g)];  // (0: never used)
+    heat[static_cast<size_t>(g)] = h <= 0 ? x : std::max(x, h) + std::log1p(std::exp(-std::fabs(x - h)));
+}
+
+uint64_t Engine::cache_key(int g) const {
+    if (cache_heat <= 0) return tick_no;
+    const double h = heat.empty() ? 0.0 : heat[static_cast<size_t>(g)];
+    return static_cast<uint64_t>((h > 0 ? h : heat_now / cache_heat + 1.0) * 1048576.0);
+}
+
 void Engine::promote_step() {
     if (!ed_h || !hist_ready) return;
     const double t0 = now_s();
@@ -1547,6 +1611,7 @@ void Engine::promote_step() {
     gpu::event_synchronize(ev_hist);
     if (cache_check_wanted() && !ck_admitted.empty()) { cache_check("admitted", &ck_admitted); ck_admitted.clear(); }
     ++tick_no;
+    heat_now += hist_win ? win_T : 1;
     // the last step's routing: stamp the hits, collect the misses that went through the scratch ring (their slab is in VRAM there now)
     std::vector<std::pair<int, int>> miss;  // (expert, scratch slot)
     const int nl = static_cast<int>(moe_lids.size());
@@ -1558,13 +1623,17 @@ void Engine::promote_step() {
             const int g = li * 512 + e;
             const int s = exp_slot[g];
             if (s >= 0) {
+                if (slots[s].used == tick_no) continue;
+                heat_add(g);
                 auto& cls = lru[slots[s].bytes];
                 cls.erase({slots[s].last, s});
-                slots[s].last = tick_no;
-                cls.insert({tick_no, s});
+                slots[s].last = cache_key(g);
+                slots[s].used = tick_no;
+                cls.insert({slots[s].last, s});
             } else {
                 const int k = hist_win ? whist_h[li * 160 + 80 + j] : hist_h[nl * 10 + li * 10 + j];
                 if (k >= 0 && k < nstep) miss.push_back({g, k});
+                if (k >= 0) heat_add(g);
             }
         }
     // admit them: the LRU slot of the same size the step did not use; the copy runs on the compute stream ahead of the next step's kernels,
@@ -1575,8 +1644,10 @@ void Engine::promote_step() {
         const int g = mk.first;
         auto it = lru.find(ents[g].body_bytes);
         if (it == lru.end() || it->second.empty()) continue;
-        const auto victim = *it->second.begin();
-        if (victim.first >= tick_no) continue;  // every slot of the class was used by the last step
+        auto vi = it->second.begin();
+        while (vi != it->second.end() && slots[vi->second].used >= tick_no) ++vi;
+        if (vi == it->second.end()) continue;  // every slot of the class was used by the last step
+        const auto victim = *vi;
         const int s = victim.second;
         Slot& sl = slots[s];
         const int gv = sl.expert;
@@ -1589,8 +1660,9 @@ void Engine::promote_step() {
         }
         it->second.erase(victim);
         sl.expert = g;
-        sl.last = tick_no;
-        it->second.insert({tick_no, s});
+        sl.last = cache_key(g);
+        sl.used = tick_no;
+        it->second.insert({sl.last, s});
         exp_slot[g] = s;
         exp_dev[g] = sl.ptr;
         const uint8_t* src = scratch[0] + static_cast<size_t>(ring_base() + mk.second) * scratch_bytes;
@@ -1657,7 +1729,8 @@ uint8_t* Engine::take_slot(int g, const std::vector<std::vector<int32_t>>* busy)
         const int old_n = n_layer * pp_admit_pct / 100;
         int seen = 0;
         for (const auto& v : it->second) {
-            if (v.first >= tick_no || static_cast<int>(adm_victims.size()) >= pp_admit) break;
+            if (static_cast<int>(adm_victims.size()) >= pp_admit) break;
+            if (slots[v.second].used >= tick_no) continue;
             const int gv = slots[v.second].expert;
             if (gv >= 0 && gv / 512 == layer && ++seen > old_n) break;
             if (gv < 0 || (gv / 512 == layer && exp_host[gv] && !(busy && !(*busy)[static_cast<size_t>(gv % 512)].empty())))
@@ -1676,8 +1749,10 @@ uint8_t* Engine::take_slot(int g, const std::vector<std::vector<int32_t>>* busy)
         ed_h[gv].vram = 0;
     }
     sl.expert = g;
-    sl.last = tick_no;
-    it->second.insert({tick_no, s});
+    heat_add(g);
+    sl.last = cache_key(g);
+    sl.used = tick_no;
+    it->second.insert({sl.last, s});
     exp_slot[g] = s;
     exp_dev[g] = sl.ptr;
     ed_h[g].ptr = addr(sl.ptr);

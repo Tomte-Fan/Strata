@@ -318,8 +318,8 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
         E.forward(&y, 1, nullptr, 1);
         const int32_t y0 = y;
         if (pick) {
-            E.q.memcpy(rows, E.logits, static_cast<size_t>(E.V) * 4).wait();
-            y = pick(rows);
+            fetch(1);
+            y = pick(0);
         } else {
             y = E.next_token_greedy();
         }
@@ -363,10 +363,9 @@ int SpecRun::cycle(int budget, int max_rows, int32_t* em) {
     if (pick) {
         // sampled: the plain loop's sampler on row 0, 1, ..: a row's token that equals the draft accepts it, the first other token is the
         // window's last one.  One draw a token emitted and none after it, so the answer is the plain loop's for the same seed
-        const size_t V = static_cast<size_t>(E.V);
-        E.q.memcpy(rows, E.logits, static_cast<size_t>(T) * V * 4).wait();
+        fetch(T);
         for (;;) {
-            bonus = pick(rows + static_cast<size_t>(n_acc) * V);
+            bonus = pick(n_acc);
             if (n_acc >= k || bonus != chain[n_acc] || bonus == EOS || n_acc >= budget - 1) break;
             ++n_acc;
         }

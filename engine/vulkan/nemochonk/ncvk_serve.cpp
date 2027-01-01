@@ -163,13 +163,50 @@ size_t lcp(const std::vector<int>& a, const std::vector<int>& b, size_t lim) {
     return i;
 }
 
+// one draw from the n largest logits lg (idx: their tokens), largest first
+int draw(const int* idx, const float* lg, int n, float temp, float top_p, float min_p, std::mt19937_64& rng) {
+    std::vector<double> p(static_cast<size_t>(n));
+    const double mx = lg[0];
+    double sum = 0;
+    for (int i = 0; i < n; ++i) { p[static_cast<size_t>(i)] = std::exp((lg[static_cast<size_t>(i)] - mx) / temp); sum += p[static_cast<size_t>(i)]; }
+    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
+    for (auto& v : p) v /= sum;
+    int keep = n;
+    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[static_cast<size_t>(i)] < min_p * p[0]) { keep = i; break; } }
+    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (c >= top_p) { keep = i + 1; break; } } }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += p[static_cast<size_t>(i)];
+    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
+    const double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
+    double c = 0;
+    for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (r <= c) return idx[static_cast<size_t>(i)]; }
+    return idx[0];
+}
+
+constexpr int kTop = 512, kCap = 2046;   // the candidates of a draw; the most entries nc_cand.comp returns a row
+
+// sample() from a row's candidates (nc_cand.comp: {count, flag, (index, logit bits) ..}), the same token; -1: they do not do, take the row
+int sample_cands(const uint32_t* c, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    const uint32_t m = c[0];
+    if (c[1] != 0 || m < static_cast<uint32_t>(kTop) || m > static_cast<uint32_t>(kCap)) return -1;
+    static thread_local std::vector<std::pair<float, int>> v;
+    v.resize(m);
+    for (uint32_t i = 0; i < m; ++i) { float x; std::memcpy(&x, c + 3 + 2 * i, 4); v[i] = {x, static_cast<int>(c[2 + 2 * i])}; }
+    const int n = top_k > 0 ? std::min(kTop, top_k) : kTop;
+    std::partial_sort(v.begin(), v.begin() + n, v.end(), [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
+    int idx[kTop];
+    float lg[kTop];
+    for (int i = 0; i < n; ++i) { idx[i] = v[static_cast<size_t>(i)].second; lg[i] = v[static_cast<size_t>(i)].first; }
+    return draw(idx, lg, n, temp, top_p, min_p, rng);
+}
+
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p).  A logit that is not finite counts as
 // -1e30 and a row whose weights sum to zero or to no number takes its top candidate (ncx_sample's rule).  The sort orders infinities and
 // never prefers a NaN found past its first NC entries (it compares false both ways), so the row itself is sorted unless a NaN is among
 // those entries or a candidate is not finite; only then a cleaned copy is sorted again.  A row of finite logits goes as before (a
 // separate pass over the row to find a NaN cost 0.07 ms a token on the CPU of this machine)
 int sample(const float* row, size_t V, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
-    const int NC = 512;
+    const int NC = kTop;
     int n = NC;
     if (top_k > 0) n = std::min(n, top_k);
     // the NC largest, equal logits by the lower index.  The NC-th largest of the 64-entry blocks' maxima is a floor under the row's NC-th
@@ -216,22 +253,9 @@ int sample(const float* row, size_t V, float temp, float top_p, float min_p, int
         top(clean.data());
     }
     const float* lg = bad ? clean.data() : row;
-    std::vector<double> p(static_cast<size_t>(n));
-    const double mx = lg[static_cast<size_t>(idx[0])];
-    double sum = 0;
-    for (int i = 0; i < n; ++i) { p[static_cast<size_t>(i)] = std::exp((lg[static_cast<size_t>(idx[static_cast<size_t>(i)])] - mx) / temp); sum += p[static_cast<size_t>(i)]; }
-    if (!(sum > 0.0) || !std::isfinite(sum)) return idx[0];
-    for (auto& v : p) v /= sum;
-    int keep = n;
-    if (min_p > 0) { for (int i = 0; i < n; ++i) if (p[static_cast<size_t>(i)] < min_p * p[0]) { keep = i; break; } }
-    if (top_p < 1.0f) { double c = 0; for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (c >= top_p) { keep = i + 1; break; } } }
-    double tot = 0;
-    for (int i = 0; i < keep; ++i) tot += p[static_cast<size_t>(i)];
-    if (!(tot > 0.0) || !std::isfinite(tot)) return idx[0];
-    const double r = std::uniform_real_distribution<double>(0.0, tot)(rng);
-    double c = 0;
-    for (int i = 0; i < keep; ++i) { c += p[static_cast<size_t>(i)]; if (r <= c) return idx[static_cast<size_t>(i)]; }
-    return idx[0];
+    std::vector<float> top_v(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) top_v[static_cast<size_t>(i)] = lg[static_cast<size_t>(idx[static_cast<size_t>(i)])];
+    return draw(idx.data(), top_v.data(), n, temp, top_p, min_p, rng);
 }
 
 struct Queue {
@@ -319,6 +343,37 @@ int run_serve(Engine& e, const ServeOpts& so) {
     e.reset();
     float* const row = e.halloc<float>(static_cast<size_t>(V) * Engine::kHistSlots);  // pinned: the sampled rows on the host
     if (!row) throw std::runtime_error("pinned logits rows: allocation failed");
+    // the sampler's candidates are picked on the card (nc_cand.comp); NCVK_GPU_CANDS=0: the host reads whole rows, 2 (a test): both, compared
+    const int gpu_cands = std::getenv("NCVK_GPU_CANDS") ? std::atoi(std::getenv("NCVK_GPU_CANDS")) : 1;
+    const size_t cstride = 2 + 2 * static_cast<size_t>(kCap);
+    uint32_t* const cand_w = gpu_cands ? e.dalloc<uint32_t>(static_cast<size_t>(Engine::kHistSlots) * 264) : nullptr;
+    uint32_t* const cand_d = gpu_cands ? e.dalloc<uint32_t>(static_cast<size_t>(Engine::kHistSlots) * cstride) : nullptr;
+    uint32_t* const cand_h = gpu_cands ? e.halloc<uint32_t>(static_cast<size_t>(Engine::kHistSlots) * cstride) : nullptr;
+    if (gpu_cands && !cand_h) throw std::runtime_error("pinned candidates: allocation failed");
+    long cand_n = 0, cand_whole = 0, cand_bad = 0;
+    auto fetch_rows = [&](int n) {
+        if (gpu_cands) {
+            cand_rows(e.q.s, e.logits, V, cand_w, cand_d, n, kTop, kCap);
+            e.q.memcpy(cand_h, cand_d, static_cast<size_t>(n) * cstride * 4).wait();
+        } else {
+            e.q.memcpy(row, e.logits, static_cast<size_t>(n) * V * 4).wait();
+        }
+    };
+    auto sample_row = [&](int r, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) -> int {
+        if (!gpu_cands) return sample(row + static_cast<size_t>(r) * V, static_cast<size_t>(V), temp, top_p, min_p, top_k, rng);
+        std::mt19937_64 before;
+        if (gpu_cands == 2) before = rng;
+        const int t = sample_cands(cand_h + static_cast<size_t>(r) * cstride, temp, top_p, min_p, top_k, rng);
+        ++cand_n;
+        if (t >= 0 && gpu_cands != 2) return t;
+        cand_whole += t < 0;
+        e.q.memcpy(row, e.logits + static_cast<size_t>(r) * V, static_cast<size_t>(V) * 4).wait();
+        if (t < 0) return sample(row, static_cast<size_t>(V), temp, top_p, min_p, top_k, rng);
+        const int w = sample(row, static_cast<size_t>(V), temp, top_p, min_p, top_k, before);
+        if (w != t) ++cand_bad;
+        if (cand_n % 500 == 0) std::fprintf(stderr, "[ncvk] candidates: %ld draws, %ld from the whole row, %ld that differ\n", cand_n, cand_whole, cand_bad);
+        return t;
+    };
     std::vector<ImgSig> live_imgs;  // the pictures of `live`, in order
     // the pictures inside the first n tokens of `live`; false when n cuts one in two (no checkpoint there)
     auto imgs_at = [&](size_t n, std::vector<ImgSig>& out) {
@@ -644,8 +699,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
             // ---- decode ----
             auto pick = [&]() -> int {
                 if (temp <= 0.f) return e.next_token_greedy();
-                e.q.memcpy(row, e.logits, static_cast<size_t>(V) * 4).wait();
-                return sample(row, static_cast<size_t>(V), temp, top_p, min_p, top_k, rng);
+                fetch_rows(1);
+                return sample_row(0, temp, top_p, min_p, top_k, rng);
             };
             int next = pick();
             int gen_cnt = 0;
@@ -661,8 +716,8 @@ int run_serve(Engine& e, const ServeOpts& so) {
                 Look lk;
                 const SpecOpts sop;
                 SpecRun R(e, lk, st, sop);
-                R.rows = row;
-                if (temp > 0.f) R.pick = [&](const float* r) -> int32_t { return sample(r, static_cast<size_t>(V), temp, top_p, min_p, top_k, rng); };
+                R.fetch = fetch_rows;
+                if (temp > 0.f) R.pick = [&](int r) -> int32_t { return sample_row(r, temp, top_p, min_p, top_k, rng); };
                 R.begin(ids.data(), n, next, mtp_req);
                 int32_t em[Engine::kHistSlots];
                 if (!stop_req()) {

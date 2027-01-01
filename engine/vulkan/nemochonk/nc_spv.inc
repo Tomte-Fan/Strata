@@ -180,5 +180,6 @@
 #include "nc_g1q_m8_r4_spv.h"
 #include "nc_vis_el_spv.h"
 #include "nc_wait_spv.h"
+#include "nc_cand_spv.h"
 #include "nc_vis_attn_spv.h"
 #include "nc_vis_attn_d2_spv.h"

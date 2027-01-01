@@ -646,6 +646,16 @@ void moe_route(Stream q, const float* logits, const float* bias, int32_t* idx, f
     struct { uint64_t logits, bias, idx, w; float scale; int32_t mode, V, pad; } pc{addr(logits), addr(bias), addr(idx), addr(w), scale, 0, T, 0};
     launch(q, pr, pc, cdiv(static_cast<size_t>(T), 8));
 }
+void cand_rows(Stream q, const float* logits, int V, uint32_t* work, uint32_t* res, int rows, int top, int cap) {
+    PIPE(pc_, "nc_cand");
+    strata::gpu::memset_async(work, 0, static_cast<size_t>(rows) * 264 * 4, q);
+    const uint32_t gx = (static_cast<uint32_t>(V) + 4095u) / 4096u;
+    for (int mode = 0; mode < 4; ++mode) {
+        struct { uint64_t logits, work, res; int32_t V, mode, top, cap; } pc{addr(logits), addr(work), addr(res), V, mode, top, cap};
+        launch(q, pc_, pc, mode == 2 ? 1u : gx, static_cast<uint32_t>(rows));
+    }
+}
+
 void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows) {
     PIPE(pr, "nc_route");
     struct { uint64_t logits, bias, idx, w; float scale; int32_t mode, V, pad; } pc{addr(logits), 0, addr(out), 0, 0.f, 1, V, 0};

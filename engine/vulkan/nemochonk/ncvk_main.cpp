@@ -392,6 +392,7 @@ static int strata_entry(int argc, char** argv) {
     try {
         Engine E;
         std::fprintf(stderr, "[ncvk] device %s\n", device_name().c_str());
+        o.logit_rows = Engine::kHistSlots;
         E.load(o);
         return run_serve(E, so);
     } catch (const std::exception& e) {

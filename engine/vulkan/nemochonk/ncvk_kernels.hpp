@@ -158,6 +158,8 @@ void moe_combine_rms1(Stream q, const float* eo, const float* w, float* zr, cons
 void moe_combine_rms_rows(Stream q, const float* eo, const float* w, float* zr, const float* nw, float* zn, float eps, int T);  // moe_combine_rms1 for T tokens
 void gather_rows(Stream q, const float* src, const int32_t* rows, float* dst, int R, int K);
 void scatter_rows(Stream q, const float* src, const int32_t* pos, float* dst, int R, int K);
+// the sampler's candidates of `rows` rows of logits (nc_cand.comp): `work` [rows][264] (zeroed here), `res` [rows][2 + 2 cap]
+void cand_rows(Stream q, const float* logits, int V, uint32_t* work, uint32_t* res, int rows, int top, int cap);
 void argmax_rows(Stream q, const float* logits, int V, int32_t* out, int rows);
 
 // ---- the DMTP-5 drafter (nc_mtp.comp; ncvk_mtp.cpp) ----------------------------------------------------------------------------------------
